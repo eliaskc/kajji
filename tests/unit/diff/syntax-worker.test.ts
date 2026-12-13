@@ -94,9 +94,13 @@ test("syntax worker carries lexer state across the lines of a block", async () =
 })
 
 test("every bundled Highlights theme is selectable and resolves in the worker", async () => {
-    // The themes module also exports helper functions, such as toCSS and getFontStyle.
+    // The themes module also exports helper functions, such as toCSS and getFontStyle,
+    // and `themes`, an array of every theme.
     const exported = Object.entries(bundledThemes)
-        .filter(([name, value]) => name !== "cssVariables" && typeof value !== "function")
+        .filter(
+            ([name, value]) =>
+                name !== "cssVariables" && typeof value !== "function" && !Array.isArray(value),
+        )
         .map(([name]) => name)
     const listed = syntaxThemeNames.map((name) =>
         name.replace(/-(\w)/g, (_, char: string) => char.toUpperCase()),
