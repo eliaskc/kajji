@@ -93,6 +93,58 @@ test("syntax worker carries lexer state across the lines of a block", async () =
     }
 })
 
+test("syntax worker highlights lines that end with a carriage return", async () => {
+    const worker = new Worker(new URL("../../../src/diff/syntax-worker.ts", import.meta.url).href)
+    const request = (message: object) =>
+        new Promise<{ type: string } & BlockTokens>((resolve, reject) => {
+            worker.onmessage = (event) => resolve(event.data)
+            worker.onerror = (event) => reject(new Error(event.message))
+            worker.postMessage(message)
+        })
+
+    try {
+        await request({ type: "init" })
+        // Diff lines from a CRLF file keep their "\r" once the parser's "\n" is removed.
+        const lines = ["const a = 1\r", "/* note\r", " */\r", "const b = 2\r"]
+        const block = await request({
+            type: "tokenize-block",
+            id: 1,
+            lines,
+            language: "typescript",
+            theme: "ayu-dark",
+        })
+        const lineTokens = (index: number) => {
+            const tokens: Array<{ text: string; color: string }> = []
+            let offset = 0
+            for (
+                let token = block.lineStarts[index]!;
+                token < block.lineStarts[index + 1]!;
+                token++
+            ) {
+                const length = block.lengths[token]!
+                tokens.push({
+                    text: lines[index]!.slice(offset, offset + length),
+                    color: block.colors[block.colorIds[token]!]!,
+                })
+                offset += length
+            }
+            expect(offset).toBe(lines[index]!.length)
+            return tokens
+        }
+        for (const index of lines.keys()) {
+            const tokens = lineTokens(index)
+            // Every line is highlighted, not one plain token, and "\r" is left uncolored.
+            expect(tokens.length).toBeGreaterThan(1)
+            expect(tokens.at(-1)).toEqual({ text: "\r", color: "" })
+        }
+        expect(lineTokens(0)[0]!.color).not.toBe("")
+        // Lexer state still carries across lines: the block comment spans two.
+        expect(lineTokens(2)[0]!.color).toBe(lineTokens(1)[0]!.color)
+    } finally {
+        worker.terminate()
+    }
+})
+
 test("every bundled Highlights theme is selectable and resolves in the worker", async () => {
     // The themes module also exports helper functions, such as toCSS and getFontStyle,
     // and `themes`, an array of every theme.

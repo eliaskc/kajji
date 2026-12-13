@@ -103,12 +103,15 @@ function tokenize(
  * Tokenize lines as one document so lexer state (block comments, multi-line
  * strings) carries from line to line. Every line's token lengths must add up
  * to the line's length; otherwise that line is reported as one plain token.
+ * A trailing "\r" (a CRLF file) is left out of tokenization and reported as
+ * its own uncolored token, since the highlighter treats "\r\n" as one break.
  */
 function tokenizeBlockLines(
-    lines: string[],
+    sourceLines: string[],
     language: SupportedLanguages,
     theme: SyntaxThemeName,
 ): BlockTokens {
+    const lines = sourceLines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
     let lineTokens: ThemedToken[][] | undefined
     if (isSupportedLanguage(language)) {
         try {
@@ -139,11 +142,13 @@ function tokenizeBlockLines(
     for (const [index, line] of lines.entries()) {
         lineStarts[index] = lengths.length
         const tokens = lineTokens?.[index] ?? []
+        const carriageReturn = sourceLines[index]!.length > line.length
         let total = 0
         for (const token of tokens) total += token.content.length
         if (total !== line.length || tokens.length === 0) {
-            if (line.length > 0) {
-                lengths.push(line.length)
+            const length = sourceLines[index]!.length
+            if (length > 0) {
+                lengths.push(length)
                 colorIds.push(0)
             }
             continue
@@ -160,6 +165,10 @@ function tokenizeBlockLines(
             }
             lengths.push(token.content.length)
             colorIds.push(colorId)
+        }
+        if (carriageReturn) {
+            lengths.push(1)
+            colorIds.push(0)
         }
     }
     lineStarts[lines.length] = lengths.length
