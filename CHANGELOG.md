@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.1
+
+### fixed
+- syntax highlighting now works for diff lines from files with crlf line endings ([`ec41ca0`](../../commit/ec41ca0))
+- deleted bookmarks now show without template errors ([`b60d18e`](../../commit/b60d18e))
+
 ## 0.20.0
 
 ### improved
