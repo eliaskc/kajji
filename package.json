@@ -56,8 +56,8 @@
     "dependencies": {
         "@babel/core": "^7.28.5",
         "@babel/preset-typescript": "^7.28.5",
-        "@opentui/core": "^0.9.7",
-        "@opentui/solid": "^0.9.7",
+        "@opentui/core": "^0.9.17",
+        "@opentui/solid": "^0.9.17",
         "@pierre/diffs": "^1.6.1",
         "@pierre/highlights": "0.5.2",
         "babel-preset-solid": "1.9.19",
