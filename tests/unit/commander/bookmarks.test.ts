@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { parseBookmarkOutput } from "../../../src/commander/bookmarks"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { BOOKMARK_TEMPLATE, parseBookmarkOutput } from "../../../src/commander/bookmarks"
 
 describe("parseBookmarkOutput", () => {
     test("parses local bookmark", () => {
@@ -98,5 +101,40 @@ __BJ__other__BJ__other__BJ____BJ__c2__BJ__k2__BJ__cfull2__BJ__kfull2__BJ__other 
 
         expect(result).toHaveLength(1)
         expect(result[0]?.name).toBe("feature/my-branch")
+    })
+})
+
+describe("BOOKMARK_TEMPLATE", () => {
+    test("renders a deleted bookmark that still tracks a remote without errors", async () => {
+        const root = await mkdtemp(join(tmpdir(), "kajji-bookmarks-"))
+        const jj = (cwd: string, ...args: string[]) => {
+            const result = Bun.spawnSync(["jj", "--config", "ui.color=never", ...args], {
+                cwd,
+                env: { ...process.env, JJ_USER: "Test", JJ_EMAIL: "test@example.com" },
+            })
+            if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+            return result.stdout.toString()
+        }
+        try {
+            const remote = join(root, "remote")
+            const local = join(root, "local")
+            jj(root, "git", "init", remote)
+            jj(remote, "commit", "-m", "first")
+            jj(remote, "bookmark", "create", "feature", "-r", "@-")
+            jj(root, "git", "clone", remote, local)
+            jj(local, "bookmark", "delete", "feature")
+
+            const output = jj(local, "bookmark", "list", "--all-remotes", "-T", BOOKMARK_TEMPLATE)
+            expect(output).not.toContain("Error")
+
+            const bookmarks = parseBookmarkOutput(output)
+            const deleted = bookmarks.find((b) => b.isLocal && b.name === "feature")
+            expect(deleted?.commitId).toBe("")
+            expect(deleted?.description).toBe("")
+            const tracked = bookmarks.find((b) => b.remote === "origin" && b.name === "feature")
+            expect(tracked?.description).toBe("(empty) first")
+        } finally {
+            await rm(root, { recursive: true, force: true })
+        }
     })
 })
