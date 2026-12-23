@@ -6,7 +6,7 @@ Blood is new: you have not seen it before, so do not guess syntax. Copy the patt
 
 ## Commands
 
-Run these from this directory (`blood/`). `blood` is at `~/.blood/bin/blood`: run `export PATH="$HOME/.blood/bin:$PATH"` first.
+Run these from this directory (`blood/`). `blood` is at `~/.blood/bin/blood`: run `export PATH="$HOME/.blood/bin:$PATH"` first. `package.blood` pins the compiler version (`toolchain`); `blood toolchain install VERSION` fetches it.
 
 ```sh
 blood check                      # types and ownership for the whole package, about 2 seconds
@@ -25,22 +25,22 @@ Several agents work here at the same time, each on its own files. A full `blood 
 To see the real app, build it and take a text screenshot (run from the repository root, one level up):
 
 ```sh
-bun scripts/blood-shot.ts --cols 120 --rows 36 type:jj press:Enter wait:500 shot type:v
-bun scripts/blood-shot.ts --ts --cols 120 --rows 36 type:jj press:Enter   # the TypeScript app, to compare
+bun blood/scripts/shot.ts --cols 120 --rows 36 type:jj press:Enter wait:500 shot type:v
+bun blood/scripts/shot.ts --ts --cols 120 --rows 36 type:jj press:Enter   # the TypeScript app, to compare
 ```
 
 Without `--cwd` the app opens this repository, which is real work: only look at it, never press keys that run jj commands in it (new, edit, describe, squash, abandon, rebase, undo, bookmark changes, fetch, push). To try those, make a scratch repository and point the app at it:
 
 ```sh
-sh scripts/blood-fixture.sh /private/var/folders/0x/943_f9_91vj6x_bf4nsd5lhc0000gn/T/opencode/scratch-$$
-bun scripts/blood-shot.ts --cwd THAT_DIR type:n wait:500
+sh blood/scripts/fixture.sh "$TMPDIR/kajji-scratch-$$"
+bun blood/scripts/shot.ts --cwd THAT_DIR type:n wait:500
 ```
 
-A ready-made one for looking only is at `/private/var/folders/0x/943_f9_91vj6x_bf4nsd5lhc0000gn/T/opencode/kajji-fixture` (five revisions, bookmarks `main` and `feature/greeting`, a side branch, a diff with added, changed and deleted files). Do not run `jj` or `git` commands that change this repository yourself either, and do not commit.
+The scratch repository has five revisions, bookmarks `main` and `feature/greeting`, a side branch, and a diff with added, changed and deleted files. Do not run `jj` or `git` commands that change this repository yourself either, and do not commit.
 
-Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. Screenshots have no colors, so test colors with unit tests on your data instead. There is no tmux.
+Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. `--svg FILE` saves the final screen with its colors (run with `env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor`). A `wait` never returns while an animation is on screen (the start screen, an empty revision, a running command). `bun blood/scripts/bench.ts --ts PATH_TO_TS_KAJJI --cwd REPO` measures startup, memory and CPU against the TypeScript build.
 
-Source of the packages we depend on is in `.blood/pkgs/*/` (read-only): `tui` (`view.blood`, `leaves.blood`, `style.blood`, `input.blood`, `harness.blood`, `README.md`), `terminal`, `ui.tokens`, `syntax`, `fuzzy`. Read it when you need to know how something behaves. A clone of the Blood repository at the matching version is at `/private/var/folders/0x/943_f9_91vj6x_bf4nsd5lhc0000gn/T/opencode/blood` (`skills/blood/SKILL.md`, `skills/blood/references/language.md` and `traps.md`, `docs/guide/`, `std/`).
+Source of the packages we depend on is in `.blood/pkgs/*/` (read-only): `tui` (`view.blood`, `leaves.blood`, `style.blood`, `input.blood`, `harness.blood`, `README.md`), `terminal`, `ui.tokens`, `syntax`, `fuzzy`. Read it when you need to know how something behaves. For the language itself, clone https://github.com/anomalyco/blood at the tag named by `toolchain` in `package.blood` into a temporary directory (`skills/blood/SKILL.md`, `skills/blood/references/language.md` and `traps.md`, `docs/guide/`, `std/`).
 
 ## Blood in two minutes
 
@@ -152,7 +152,12 @@ Keys in tests: `terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRES
 | `ansi.blood`, `jj.blood`, `diffparse.blood` | Reading what jj prints |
 | `log_panel.blood`, `bookmarks_panel.blood`, `detail_panel.blood`, `command_log_panel.blood`, `status_bar.blood` | The panels |
 | `modals.blood`, `actions.blood` | Modals, and what every action does |
-| `repos.blood`, `github.blood`, `bookmark_extras.blood` | Recent repositories, pull requests, comparing a bookmark with its remote |
+| `repos.blood`, `github.blood`, `github_data.blood`, `bookmark_extras.blood` | Recent repositories, opening and creating pull requests, pull request numbers, comparing a bookmark with its remote |
+| `files_view.blood`, `file_tree.blood` | The files layout (`enter` on a revision) and opening files in the editor |
+| `filter_bar.blood` | The `/` input row at the bottom of the revisions and bookmarks panels |
+| `start_screen.blood`, `empty_state.blood` | The wave screen outside a repository, the animation on an empty revision, and the animation ticker |
+| `auto_refresh.blood` | Reloading when files or jj operations change outside the app |
+| `config.blood` | The config file: theme mode, keybind overrides |
 
 The flow:
 
@@ -161,7 +166,8 @@ The flow:
 3. Nothing on the UI thread runs `jj`. Code pushes a `Req` to `s.outbox` (use `s.request_log()`, `s.request_detail(false)`, `s.request_refresh()`, `s.run_op(args)`), the worker thread runs it and sends back a `Msg`, and `app_update` stores the result and calls the panel's `*_loaded(mut s)`.
 4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`) to that module's `*_ran` function.
 5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.
-6. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
+6. Animations redraw on `Msg.Tick`, sent by a ticker thread that only runs while `animation_active(s)` is true. Draw functions take the time from `s.anim_ms`. An idle screen must not tick.
+7. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
 
 Rules that keep the app consistent (this is where we improve on the TypeScript app):
 

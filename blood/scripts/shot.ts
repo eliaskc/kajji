@@ -1,6 +1,6 @@
 // Drives the Blood build of kajji in a virtual terminal and prints its screen as text.
 //
-//   bun scripts/blood-shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
+//   bun blood/scripts/shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
 //
 // `--svg FILE` also saves the final screen as an SVG image, with its colors. The app follows
 // `NO_COLOR` and `TERM`, so unset `NO_COLOR` and set `TERM=xterm-256color` to see them.
@@ -15,7 +15,7 @@
 import { resolve } from "node:path"
 import { TerminalControl } from "@kitlangton/terminal-control"
 
-const root = resolve(import.meta.dir, "..")
+const root = resolve(import.meta.dir, "../..")
 let bin = resolve(root, "blood/kajji")
 let cwd = root
 let cols = 120

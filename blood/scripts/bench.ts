@@ -1,6 +1,6 @@
 // Compares the Blood build of kajji with a compiled TypeScript kajji: startup, memory and CPU.
 //
-//   bun scripts/blood-bench.ts --ts PATH_TO_KAJJI [--blood PATH] [--cwd REPO] [--runs N]
+//   bun blood/scripts/bench.ts --ts PATH_TO_KAJJI [--blood PATH] [--cwd REPO] [--runs N]
 //
 // Each run starts the app in a 120x36 virtual terminal, waits for the log and the detail panel,
 // idles for two seconds, then presses `j` 60 times. Times are from process start, in ms.
@@ -8,7 +8,7 @@
 import { resolve } from "node:path"
 import { TerminalControl } from "@kitlangton/terminal-control"
 
-const root = resolve(import.meta.dir, "..")
+const root = resolve(import.meta.dir, "../..")
 let blood = resolve(root, "blood/kajji")
 let ts = ""
 let cwd = root
