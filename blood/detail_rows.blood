@@ -52,6 +52,8 @@ pub struct DetailRowCache {
     split: bool = false
     wrap: bool = false
     width: u64 = 0
+    /// True in the files layout, which shows the diff without the commit header.
+    no_header: bool = false
     rows: Vec<DetailRow> = []
     num_w: u64 = 1
     max_unified: u64 = 0
@@ -349,37 +351,45 @@ priv fn detail_push_split_hunk(mut rows: Vec<DetailRow>, file: u32, hunk: u32, h
 
 /// Builds every row of the detail panel in display order.
 pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<DetailRow> {
-    let rows: Vec<DetailRow> = []
-    rows.push(DetailRow { kind: DetailRowKind.HeaderId })
-    let author_line = "Author: ${d.author} <${d.email}>"
-    let author_w = author_line.str_width()
-    let author_chunks: u64 = if width > 0 && author_w > width {
-        (author_w + width - 1) / width
-    } else { 1 }
-    for p in 0..author_chunks {
-        rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor, part: p.to_u32() })
-    }
-    rows.push(DetailRow { kind: DetailRowKind.Blank })
-    rows.push(DetailRow { kind: DetailRowKind.Description, index: 0 })
-    detail_push_body_rows(mut rows, d, width)
+    detail_build_rows_mode(d, split, wrap, width, false)
+}
 
+/// Like `detail_build_rows`; `no_header` leaves out the commit header and stat summary, as the
+/// files layout shows only the diff.
+pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no_header: bool) -> Vec<DetailRow> {
+    let rows: Vec<DetailRow> = []
     let n_files = d.files.len()
-    if n_files > 0 {
-        rows.push(DetailRow { kind: DetailRowKind.Blank })
-        let shown = std.num.min<u64>(n_files, detail_max_stat_rows)
-        for fi in 0..shown {
-            rows.push(DetailRow {
-                kind: DetailRowKind.Stat,
-                file: fi.to_u32(),
-                index: fi.to_u32(),
-            })
+    if !no_header {
+        rows.push(DetailRow { kind: DetailRowKind.HeaderId })
+        let author_line = "Author: ${d.author} <${d.email}>"
+        let author_w = author_line.str_width()
+        let author_chunks: u64 = if width > 0 && author_w > width {
+            (author_w + width - 1) / width
+        } else { 1 }
+        for p in 0..author_chunks {
+            rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor, part: p.to_u32() })
         }
-        if n_files > shown {
-            rows.push(DetailRow { kind: DetailRowKind.StatOverflow, index: shown.to_u32() })
-        }
-        rows.push(DetailRow { kind: DetailRowKind.StatSummary })
-        rows.push(DetailRow { kind: DetailRowKind.Rule })
         rows.push(DetailRow { kind: DetailRowKind.Blank })
+        rows.push(DetailRow { kind: DetailRowKind.Description, index: 0 })
+        detail_push_body_rows(mut rows, d, width)
+
+        if n_files > 0 {
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+            let shown = std.num.min<u64>(n_files, detail_max_stat_rows)
+            for fi in 0..shown {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Stat,
+                    file: fi.to_u32(),
+                    index: fi.to_u32(),
+                })
+            }
+            if n_files > shown {
+                rows.push(DetailRow { kind: DetailRowKind.StatOverflow, index: shown.to_u32() })
+            }
+            rows.push(DetailRow { kind: DetailRowKind.StatSummary })
+            rows.push(DetailRow { kind: DetailRowKind.Rule })
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+        }
     }
 
     let num_w = detail_diff_num_width(d)

@@ -236,14 +236,12 @@ test "files navigation skips folder and root rows and clamps" {
     assert s.file_sel == 0
     assert log_act(mut s, Act.NavDown)
     assert s.file_sel == 1
-    assert s.detail_path == "src/b.blood"
     assert log_act(mut s, Act.NavDown)
     assert s.file_sel == 1
     assert log_act(mut s, Act.NavUp)
     assert s.file_sel == 0
     assert log_act(mut s, Act.NavUp)
     assert s.file_sel == 2
-    assert s.detail_path == "README.md"
     assert log_act(mut s, Act.NavUp)
     assert s.file_sel == 2
     assert log_act(mut s, Act.NavBottom)
@@ -343,25 +341,25 @@ test "keys route to log actions" {
 test "draws revisions, loading, empty, error and revset footer" {
     let s = log_test_state(2)
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.row(0).contains("1 Revisions Oplog")
     assert app.contains("rev 0")
     assert app.contains("rev 1")
     assert !app.contains("No revisions")
     assert app.ansi_str().contains("48;2;50;50;100")
     s.revset = "::@"
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("::@")
     s.revset = ""
     s.commits.clear()
     s.log_loading = true
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("Loading…")
     s.log_loading = false
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("No revisions")
     s.log_error = "bad revset"
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("bad revset")
 }
 
@@ -369,14 +367,14 @@ test "unfocused selection uses the element background and marks are tinted" {
     let s = log_test_state(2)
     s.focus = Focus.Detail
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.ansi_str().contains("48;2;30;30;30")
     s.focus = Focus.Log
     s.marked = ["c1"]
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.ansi_str().contains("48;2;28;28;51")
     s.marked = ["c0"]
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.ansi_str().contains("48;2;71;71;112")
 }
 
@@ -385,7 +383,7 @@ test "the title bar right side stays empty in visual mode" {
     s.visual = true
     s.marked = ["c0"]
     let app = tui.TestApp.new<Msg>(90, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 90, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 90, h: 12 }) }
     assert app.row(0).contains("1 Revisions Oplog")
     assert !app.row(0).contains("VISUAL")
     assert !app.row(0).contains("selected")
@@ -399,12 +397,12 @@ test "draws the oplog view" {
         OpEntry { id: "op2", lines: [text_plain("operation two")] },
     ]
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.row(0).contains("1 Revisions Oplog")
     assert app.contains("operation one")
     assert app.contains("operation two")
     s.ops.clear()
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("No operations")
 }
 
@@ -418,7 +416,7 @@ test "draws files in tree, collapsed and flat modes" {
         FileChange { path: "README.md", status: FileStatus.Deleted },
     ]
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.row(0).contains("1 Files (aaaa)")
     assert app.row(0).contains("aaaa")
     assert !app.row(0).contains("Revisions")
@@ -429,18 +427,18 @@ test "draws files in tree, collapsed and flat modes" {
     assert app.contains("  D README.md")
     assert app.ansi_str().contains("48;2;50;50;100")
     s.collapsed = ["src"]
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("▶ src")
     assert !app.contains("main.blood")
     assert app.contains("README.md")
     s.collapsed = []
     s.file_tree = false
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("src/main.blood")
     assert app.contains("src/lib.blood")
     assert app.contains("README.md")
     s.files.clear()
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("No changed files")
 }
 
@@ -488,13 +486,13 @@ test "a list with more to load shows a loading more hint" {
     s.layout = layout_compute(100, 30, s)
     s.log_more = true
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("Loading more…")
     s.log_more = false
     s.log_tab = LogTab.Oplog
     s.ops = [OpEntry { id: "o0", lines: [text_plain("op 0")] }]
     s.op_more = true
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("Loading more…")
 }
 
@@ -503,17 +501,84 @@ test "the revset footer shows a rule, the filter and its error" {
     s.layout = layout_compute(100, 30, s)
     s.revset = "main"
     let app = tui.TestApp.new<Msg>(70, 12)
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("main")
     assert app.contains("───")
     s.log_error = "Error: Failed to parse revset: Syntax error"
     s.commits.clear()
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("Failed to parse revset: Syntax error")
     assert !app.contains("Error:")
     assert app.contains("nothing matching")
     s.revset = "mine()"
     s.log_error = ""
-    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
     assert app.contains("No matching revisions")
+}
+
+test "clicking a revision or an operation scrolls it fully into view" {
+    let s = log_test_state(30)
+    s.layout = layout_compute(100, 12, s)
+    let h = if s.layout.log.h > 1 { s.layout.log.h.to_u64() - 1 } else { 0 }
+    assert h > 1 && h < 30
+    let _ = app_update(mut s, Msg.PickCommit { index: 25 })
+    assert s.log_sel == 25
+    assert s.log_top <= 25 && 25 < s.log_top + h
+    let _ = app_update(mut s, Msg.PickCommit { index: 2 })
+    assert s.log_sel == 2
+    assert s.log_top <= 2 && 2 < s.log_top + h
+
+    s.ops.clear()
+    for i in 0..30 {
+        let id = "o${i}"
+        s.ops.push(OpEntry { id: id.clone(), lines: [text_plain("op ${i}")] })
+    }
+    s.log_tab = LogTab.Oplog
+    s.op_top = 0
+    let _ = app_update(mut s, Msg.PickOp { index: 25 })
+    assert s.op_sel == 25
+    assert s.op_top <= 25 && 25 < s.op_top + h
+    let _ = app_update(mut s, Msg.PickOp { index: 1 })
+    assert s.op_sel == 1
+    assert s.op_top <= 1 && 1 < s.op_top + h
+}
+
+test "long revision and operation rows clip hard without an ellipsis" {
+    let s = log_test_state(2)
+    let long = "rev 0123456789012345678901234567890123456789"
+    s.commits[0].lines = [text_plain(long)]
+    let app = tui.TestApp.new<Msg>(30, 8)
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 30, h: 8 }) }
+    let row = app.row(1)
+    assert !row.contains("…")
+    assert row.starts_with("rev 0123456789012345678901")
+
+    s.log_tab = LogTab.Oplog
+    s.ops = [OpEntry { id: "o0", lines: [text_plain(long)] }]
+    app.draw { mut v => log_draw(mut s, mut v, Rect { x: 0, y: 0, w: 30, h: 8 }) }
+    let op_row = app.row(1)
+    assert !op_row.contains("…")
+    assert op_row.starts_with("rev 0123456789012345678901")
+}
+
+test "the scrollbar thumb uses half cells at its ends" {
+    let pal = Palette.dark()
+    let app = tui.TestApp.new<Msg>(3, 10)
+    app.draw { mut v =>
+        v.col(tui.Box { width: .fixed(1), height: .fixed(10) }) { mut v =>
+            kit_scrollbar_for(mut v, pal, .None, 0, 60, 10)
+        }
+    }
+    assert app.row(0) == "█"
+    assert app.row(1) == "▀"
+    assert app.row(2) == ""
+    app.draw { mut v =>
+        v.col(tui.Box { width: .fixed(1), height: .fixed(10) }) { mut v =>
+            kit_scrollbar_for(mut v, pal, .None, 10, 60, 10)
+        }
+    }
+    assert app.row(0) == ""
+    assert app.row(1) == "▄"
+    assert app.row(2) == "█"
+    assert app.row(3) == ""
 }

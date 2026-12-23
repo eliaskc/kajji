@@ -3,7 +3,7 @@ namespace kajji
 
 /// The mode word at the left of the status bar.
 priv fn status_mode_word(s: State) -> str {
-    if s.files_open && s.focus == Focus.Log { "FILES" }
+    if s.files_open { "DIFF" }
     else if s.visual { "VISUAL" }
     else { "NORMAL" }
 }

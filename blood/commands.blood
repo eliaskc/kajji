@@ -56,10 +56,12 @@ pub fn commands() -> Vec<Command> {
         cmd(.PageUp, "ctrl+u,pageup", "page up", .Files),
         cmd(.NavTop, "g,home", "top", .Files),
         cmd(.NavBottom, "G,end", "bottom", .Files),
-        cmd_hint(.Enter, "enter", "toggle folder", .Files),
-        cmd_hint(.Escape, "escape", "back", .Files),
+        cmd(.Enter, "enter", "toggle folder", .Files),
+        cmd(.Escape, "escape", "back", .Files),
         cmd_hint(.JjRestore, "d", "discard", .Files),
         cmd_hint(.ToggleFileTree, "-", "tree/list", .Files),
+        cmd_hint(.OpenEditor, "e", "open", .Files),
+        cmd_hint(.OpenEditorAll, "E", "open all", .Files),
         cmd_hint(.ToggleDiffStyle, "v", "diff view", .Files),
         cmd_hint(.ToggleDiffWrap, "w", "wrap", .Files),
 
@@ -178,6 +180,8 @@ priv fn command_keybind_name(act: Act) -> str {
     else if act == Act.OpenRecent { "open_recent" }
     else if act == Act.OpenPr { "open" }
     else if act == Act.OpenPrDirect { "open_direct" }
+    else if act == Act.OpenEditor { "open_editor" }
+    else if act == Act.OpenEditorAll { "open_editor_all" }
     else if act == Act.BookmarkCompareOrigin { "bookmark_diff_origin" }
     else if act == Act.BookmarkResetOrigin { "bookmark_reset_origin" }
     else if act == Act.JjResolve { "jj_resolve" }

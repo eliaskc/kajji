@@ -59,6 +59,57 @@ pub fn kit_text_row(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions = tu
     }
 }
 
+/// The byte length of the longest prefix of `s` that fits in `width` terminal cells, cut on a
+/// grapheme cluster boundary.
+priv fn kit_clip_len(s: str, width: u64) -> u64 {
+    let n = s.len()
+    let i = 0u64
+    let w = 0u64
+    while i < n {
+        let end = std.text.cluster_bounded(s, i, n).end
+        if end <= i { break }
+        let cw = ui.tokens.cluster_width_with(s, i, end, ui.tokens.WidthMethod.Unicode)
+        if w + cw > width { break }
+        w += cw
+        i = end
+    }
+    i
+}
+
+/// `t` cut to at most `width` cells with no ellipsis, keeping its span colors.
+pub fn kit_text_clip(t: Text, width: u64) -> Text {
+    if text_width(t) <= width { return t.clone() }
+    let cut = kit_clip_len(t.s, width)
+    let text = if cut >= t.s.len() {
+        t.s.clone()
+    } else {
+        let part: view str = t.s[0..cut]
+        part.to_owned()
+    }
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let from = sp.off.to_u64()
+        if from >= cut { continue }
+        let to = from + sp.len.to_u64()
+        let end = if to > cut { cut } else { to }
+        if end > from {
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+    }
+    Text { s: text, spans }
+}
+
+/// Draws `t` as one row, hard-clipped to `width` cells: a row wider than its panel is cut at the
+/// edge rather than ending in `…`, matching the TypeScript lists.
+pub fn kit_text_row_clipped(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions, width: u64) {
+    if t.s.len() <= width || text_width(t) <= width {
+        kit_text_row(mut v, t, options)
+        return
+    }
+    let clipped = kit_text_clip(t, width)
+    kit_text_row(mut v, clipped, options)
+}
+
 /// The options for one row of a list: full width, and the selection colors when `selected`.
 pub fn kit_row_options(pal: Palette, selected: bool) -> tui.TextOptions {
     if selected {
@@ -113,16 +164,29 @@ pub fn kit_scrollbar(mut v: tui.View<Msg>, pal: Palette, top: u64, total: u64, h
 pub fn kit_scrollbar_for(mut v: tui.View<Msg>, pal: Palette, panel: Option<Focus>, top: u64, total: u64, height: u64) {
     if height == 0 { return }
     let fits = total <= height
-    let thumb = if fits { 0 } else { std.num.max<u64>(1, height * height / total) }
+    // Two virtual rows per cell, so the thumb's ends sit on half cells and show as ▀ or ▄.
+    let track = height * 2
+    let thumb = if fits { 0 } else { std.num.max<u64>(2, track * height / total) }
     let max_top = if fits { 1 } else { total - height }
-    let start = if fits { 0 } else { (height - thumb) * std.num.min<u64>(top, max_top) / max_top }
+    let start = if fits { 0 } else { (track - thumb) * std.num.min<u64>(top, max_top) / max_top }
     v.col(tui.Box { width: .fixed(1), height: .fixed(height.to_u16()) }) { mut v =>
         for i in 0..height {
-            if !fits && i >= start && i < start + thumb {
-                v.text("█", tui.TextOptions { foreground: pal.scrollbar_thumb })
+            let cell_start = i * 2
+            let cell_end = cell_start + 2
+            let ch: str = if !fits && start < cell_end && start + thumb > cell_start {
+                let lo = std.num.max<u64>(start, cell_start)
+                let hi = std.num.min<u64>(start + thumb, cell_end)
+                if hi - lo >= 2 {
+                    "█"
+                } else if lo == cell_start {
+                    "▀"
+                } else {
+                    "▄"
+                }
             } else {
-                v.text(" ")
+                " "
             }
+            v.text(ch, tui.TextOptions { foreground: pal.scrollbar_thumb })
             if !fits && panel is .Some(p) {
                 v.on_click(Msg.ScrollTo { panel: p, num: i, den: if height > 1 { height - 1 } else { 1 } })
             }

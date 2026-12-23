@@ -71,7 +71,7 @@ priv fn bookmark_wait_for_remotes(mut s: State, action: str) -> bool {
     }
     if !s.bookmarks_loading {
         s.bookmarks_loading = true
-        s.outbox.push(Req.Bookmarks { all: true })
+        s.outbox.push(Req.Bookmarks { all: true, quick: false, seq: s.bookmarks_seq })
     }
     false
 }

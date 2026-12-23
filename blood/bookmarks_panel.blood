@@ -1,28 +1,6 @@
 /// Panel 2: bookmarks.
 namespace kajji
 
-priv fn bookmarks_ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-/// Whether `hay` contains `needle`, ignoring ASCII case.
-priv fn bookmarks_contains_ci(hay: str, needle: str) -> bool {
-    let n = needle.len()
-    if n == 0 { return true }
-    let h = hay.len()
-    if n > h { return false }
-    for i in 0..(h - n + 1) {
-        let ok = true
-        for j in 0..n {
-            if bookmarks_ascii_lower(hay.byte(i + j)) != bookmarks_ascii_lower(needle.byte(j)) {
-                ok = false
-            }
-        }
-        if ok { return true }
-    }
-    false
-}
-
 priv fn bookmarks_has_local_name(s: State, name: str) -> bool {
     for i in 0..s.bookmarks.len() {
         if s.bookmarks[i].remote.is_empty() && s.bookmarks[i].name == name { return true }
@@ -30,22 +8,45 @@ priv fn bookmarks_has_local_name(s: State, name: str) -> bool {
     false
 }
 
-/// Indices into `s.bookmarks` of the bookmarks the panel currently lists.
+priv fn bookmarks_in_view(s: State, b: Bookmark) -> bool {
+    let is_local = b.remote.is_empty()
+    match s.bookmark_view {
+        .Local => is_local,
+        .Remote => if is_local { false } else { !bookmarks_has_local_name(s, b.name) },
+        .All => true,
+        .Deleted => is_local && b.change_id.is_empty(),
+    }
+}
+
+priv fn bookmarks_view_has_any(s: State) -> bool {
+    for i in 0..s.bookmarks.len() {
+        if bookmarks_in_view(s, s.bookmarks[i]) { return true }
+    }
+    false
+}
+
+/// Indices into `s.bookmarks` of the bookmarks the panel currently lists. A filter fuzzy-matches
+/// bookmark names and puts the best scores first, as `fuzzysort` does in the TypeScript panel.
 pub fn bookmarks_visible(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..s.bookmarks.len() {
-        let b = s.bookmarks[i]
-        let is_local = b.remote.is_empty()
-        let in_view = match s.bookmark_view {
-            .Local => is_local,
-            .Remote => if is_local { false } else { !bookmarks_has_local_name(s, b.name) },
-            .All => true,
-            .Deleted => is_local && b.change_id.is_empty(),
+    let q = s.bookmark_filter.trim()
+    if q.is_empty() {
+        for i in 0..s.bookmarks.len() {
+            if bookmarks_in_view(s, s.bookmarks[i]) { out.push(i) }
         }
-        if !in_view { continue }
-        if !s.bookmark_filter.is_empty() && !bookmarks_contains_ci(s.bookmarks[i].name, s.bookmark_filter) { continue }
-        out.push(i)
+        return out
     }
+    let ranked = Vec.with_capacity(s.bookmarks.len())
+    for i in 0..s.bookmarks.len() {
+        if !bookmarks_in_view(s, s.bookmarks[i]) { continue }
+        let score = tui.fuzzy_score(q, s.bookmarks[i].name)
+        if score is .Some(value) {
+            ranked.push((value, i))
+        }
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    let limit = std.num.min<u64>(ranked.len(), 100)
+    for k in 0..limit { out.push(ranked[k].1) }
     out
 }
 
@@ -61,30 +62,31 @@ priv fn bookmarks_pos(vis: Vec<u64>, sel: u64) -> u64 {
     0
 }
 
-priv fn bookmarks_list_height(s: State) -> u64 {
-    if s.layout.bookmarks.h > 1 { s.layout.bookmarks.h.to_u64() - 1 } else { 0 }
+priv fn bookmarks_footer_rows(s: State) -> u64 {
+    if filter_bar_is_open(s, Focus.Bookmarks) || !s.bookmark_filter.trim().is_empty() { 2 } else { 0 }
 }
 
-/// The note shown at the right of the title row: the view when not Local, and the filter.
+priv fn bookmarks_list_height(s: State) -> u64 {
+    if s.layout.bookmarks.h > 1 {
+        let h = s.layout.bookmarks.h.to_u64() - 1
+        let footer = bookmarks_footer_rows(s)
+        if h > footer { h - footer } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// The note shown at the right of the title row: the view when not Local.
 priv fn bookmarks_title_right(s: State) -> str {
-    let right = ""
-    let view = match s.bookmark_view {
+    match s.bookmark_view {
         .Local => "",
         .Remote => "remote only",
         .All => "all",
         .Deleted => "deleted only",
     }
-    if !view.is_empty() { right.push(view) }
-    if !s.bookmark_filter.is_empty() {
-        if !right.is_empty() { right.push(" ") }
-        right.push("/")
-        right.push(s.bookmark_filter)
-    }
-    right
 }
 
 priv fn bookmarks_empty_text(s: State) -> str {
-    if !s.bookmark_filter.is_empty() { return "No bookmarks match" }
     match s.bookmark_view {
         .Remote => "No remote-only bookmarks",
         .Deleted => "No deleted bookmarks",
@@ -114,6 +116,11 @@ priv fn bookmarks_append_parsed(mut t: Text, parsed: Text, fallback: tui.Color) 
 }
 
 pub fn bookmarks_row_text(b: Bookmark, pal: Palette, all: Vec<Bookmark>, active: bool) -> Text {
+    bookmarks_row_text_with_prs(b, pal, all, active, [])
+}
+
+/// Like `bookmarks_row_text`, with the `#N` pull request marker for the bookmark's branch.
+priv fn bookmarks_row_text_with_prs(b: Bookmark, pal: Palette, all: Vec<Bookmark>, active: bool, prs: Vec<GithubPr>) -> Text {
     let t = Text {}
     let plain_fg = if active { pal.selection_text } else { pal.text_muted }
     let name_fallback = if active { pal.selection_text } else { pal.text }
@@ -126,6 +133,10 @@ pub fn bookmarks_row_text(b: Bookmark, pal: Palette, all: Vec<Bookmark>, active:
         let deleted_fg = if active { pal.selection_text } else { pal.error }
         bookmarks_append(mut t, " –deleted ", deleted_fg)
         return t
+    }
+    if github_pr_marker(prs, b.name, active, pal) is .Some(marker) {
+        bookmarks_append(mut t, " ", pal.text_muted)
+        let _ = bookmarks_append_parsed(mut t, marker, plain_fg)
     }
     bookmarks_append(mut t, " ", pal.text_muted)
     if !b.change_display.is_empty() {
@@ -149,42 +160,81 @@ pub fn bookmarks_row_text(b: Bookmark, pal: Palette, all: Vec<Bookmark>, active:
     t
 }
 
-pub fn bookmarks_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
+pub fn bookmarks_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
     let focused = s.focus == Focus.Bookmarks
     v.col_keyed("bookmarks", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
         kit_title(mut v, s.pal, "2", ["Bookmarks"], 0, focused, bookmarks_title_right(s))
-        let height = if r.h > 1 { r.h.to_u64() - 1 } else { 0 }
-        if height == 0 { return }
-        let vis = bookmarks_visible(s)
-        if vis.len() == 0 {
-            if s.bookmarks_loading {
-                kit_empty(mut v, s.pal, "Loading…")
-            } else {
-                kit_empty(mut v, s.pal, bookmarks_empty_text(s))
-            }
-            return
+        let footer = bookmarks_footer_rows(s)
+        let height = if r.h > 1 {
+            let h = r.h.to_u64() - 1
+            if h > footer { h - footer } else { 0 }
+        } else {
+            0
         }
-        let sel_pos = bookmarks_pos(vis, s.bookmark_sel)
-        let top = kit_window(sel_pos, s.bookmark_top, vis.len(), height)
-        v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
-            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-                for k in top..std.num.min<u64>(vis.len(), top + height) {
-                    let bi = vis[k]
-                    let selected = bi == s.bookmark_sel
-                    let bg = if selected {
-                        if focused { s.pal.selection_background } else { s.pal.background_element }
+        let list_w: u16 = if r.w > 1 { r.w - 1 } else { r.w }
+        if height > 0 && r.w > 0 {
+            let vis = bookmarks_visible(s)
+            if vis.len() == 0 {
+                v.col(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+                    if !s.bookmark_filter.trim().is_empty() && bookmarks_view_has_any(s) {
+                        kit_empty(mut v, s.pal, "No matching bookmarks")
+                    } else if s.bookmarks_loading {
+                        kit_empty(mut v, s.pal, "Loading…")
                     } else {
-                        s.pal.background
-                    }
-                    let opts = tui.TextOptions { width: .Fill, background: bg }
-                    let text = bookmarks_row_text(s.bookmarks[bi], s.pal, s.bookmarks, selected && focused)
-                    v.indexed(k) { mut v =>
-                        kit_text_row(mut v, text, opts)
-                        v.on_click(Msg.PickBookmark { index: bi })
+                        kit_empty(mut v, s.pal, bookmarks_empty_text(s))
                     }
                 }
+            } else {
+                let sel_pos = bookmarks_pos(vis, s.bookmark_sel)
+                let top = kit_window(sel_pos, s.bookmark_top, vis.len(), height)
+                v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+                    v.col(tui.Box { width: .fixed(list_w), height: .fixed(height.to_u16()) }) { mut v =>
+                        for k in top..std.num.min<u64>(vis.len(), top + height) {
+                            let bi = vis[k]
+                            let selected = bi == s.bookmark_sel
+                            let bg = if selected {
+                                if focused { s.pal.selection_background } else { s.pal.background_element }
+                            } else {
+                                s.pal.background
+                            }
+                            let opts = tui.TextOptions { width: .Fill, background: bg }
+                            let text = if s.github_prs.len() == 0 {
+                        bookmarks_row_text(s.bookmarks[bi], s.pal, s.bookmarks, selected && focused)
+                    } else {
+                        bookmarks_row_text_with_prs(s.bookmarks[bi], s.pal, s.bookmarks, selected && focused, s.github_prs)
+                    }
+                            v.indexed(k) { mut v =>
+                                kit_text_row_clipped(mut v, text, opts, list_w.to_u64())
+                                v.on_click(Msg.PickBookmark { index: bi })
+                            }
+                        }
+                    }
+                    if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Bookmarks), top, vis.len(), height) }
+                }
             }
-            kit_scrollbar_for(mut v, s.pal, .Some(Focus.Bookmarks), top, vis.len(), height)
+        }
+        if footer > 0 && r.h.to_u64() >= 1 + footer {
+            filter_bar_rule(mut v, s.pal, r.w.to_u64())
+            if filter_bar_is_open(s, Focus.Bookmarks) {
+                let input_opts = tui.TextInputOptions {
+                    width: .Fill,
+                    height: .fixed(1),
+                    foreground: s.pal.text,
+                    background: s.pal.background,
+                    placeholder_color: s.pal.text_muted,
+                }
+                v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
+                    v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
+                    tui.text_input(mut v, "bookmarks-filter", mut s.filter_input, "Filter", input_opts)
+                }
+            } else {
+                let rest: u16 = if r.w > 1 { r.w - 1 } else { 0 }
+                let filter_text = text_plain(s.bookmark_filter)
+                v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
+                    v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
+                    kit_text_row_clipped(mut v, filter_text, tui.TextOptions { width: .Fill, foreground: s.pal.text, background: s.pal.background }, rest.to_u64())
+                }
+            }
         }
     }
     v.on_click(Msg.FocusPanel { focus: Focus.Bookmarks })
@@ -294,7 +344,7 @@ priv fn bookmarks_resume_pending(mut s: State) {
     if !s.bookmarks_all {
         if !s.bookmarks_loading {
             s.bookmarks_loading = true
-            s.outbox.push(Req.Bookmarks { all: true })
+            s.outbox.push(Req.Bookmarks { all: true, quick: false, seq: s.bookmarks_seq })
         }
         return
     }

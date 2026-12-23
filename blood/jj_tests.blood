@@ -174,7 +174,10 @@ test "jj argument builders include templates and limits" {
     assert rev_args[5] == "-r"
     assert rev_args[6] == "main"
     let marks = jj_bookmark_args(true)
-    assert marks[0] == "bookmark"
+    assert marks[0] == "--ignore-working-copy"
+    assert marks[1] == "bookmark"
+    assert !jj_bookmark_args_for(false, true)[6].contains("empty()")
+    assert marks[6].contains("empty()")
     assert marks.contains("--all-remotes")
     assert !jj_bookmark_args(false).contains("--all-remotes")
     assert marks.contains("-T")

@@ -1,0 +1,179 @@
+/// The inline filter bars at the bottom of the revisions and bookmarks panels: their state,
+/// keys, paste and live filtering.
+namespace kajji
+
+/// The muted horizontal rule above a filter bar or an applied filter, exactly `width` cells wide
+/// so it never ends in an ellipsis.
+pub fn filter_bar_rule(mut v: tui.View<Msg>, pal: Palette, width: u64) {
+    let rule = ""
+    for _i in 0..width { rule.push("─") }
+    v.text(rule, tui.TextOptions { width: .Fill, foreground: pal.text_muted })
+}
+
+/// Whether `panel`'s inline filter bar is open.
+pub fn filter_bar_is_open(s: State, panel: Focus) -> bool {
+    match s.filter_panel {
+        .Some(open) => open == panel,
+        .None => false,
+    }
+}
+
+/// Opens the inline filter bar for `panel`, prefilled with its current filter.
+pub fn filter_bar_open(mut s: State, panel: Focus) {
+    match panel {
+        .Log => {
+            s.filter_panel = .Some(Focus.Log)
+            s.filter_prev_revset = s.revset.clone()
+            s.filter_input = tui.TextInputState.single_line().with_text(s.revset.clone())
+        },
+        .Bookmarks => {
+            s.filter_panel = .Some(Focus.Bookmarks)
+            s.filter_input = tui.TextInputState.single_line().with_text(s.bookmark_filter.clone())
+        },
+        _ => {}
+    }
+}
+
+/// Handles an event while an inline filter bar is open. True when the screen should be drawn
+/// again. `bytes` is the raw input the event came from, for pasted text.
+pub fn filter_bar_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> bool {
+    if s.filter_panel is .None { return false }
+    if ev is terminal.Event.Paste { span } {
+        let off = span.off.to_u64()
+        let len = span.len.to_u64()
+        if off > bytes.len() || len > bytes.len() - off { return true }
+        let text = std.text.from_utf8_lossy(bytes[off..off + len])
+        if s.filter_input.paste(text) { filter_bar_changed(mut s) }
+        return true
+    }
+    if key_matches("escape", ev) {
+        filter_bar_cancel(mut s)
+        return true
+    }
+    if key_matches("up", ev) {
+        match s.filter_panel {
+            .Some(Focus.Log) => { let _ = log_act(mut s, Act.NavUp) },
+            .Some(Focus.Bookmarks) => { let _ = bookmarks_act(mut s, Act.NavUp) },
+            _ => {}
+        }
+        return true
+    }
+    if key_matches("down", ev) {
+        match s.filter_panel {
+            .Some(Focus.Log) => { let _ = log_act(mut s, Act.NavDown) },
+            .Some(Focus.Bookmarks) => { let _ = bookmarks_act(mut s, Act.NavDown) },
+            _ => {}
+        }
+        return true
+    }
+    if key_matches("enter", ev) {
+        filter_bar_apply(mut s)
+        return true
+    }
+    let .Key { code, mods, kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    let action = s.filter_input.handle_key(tui.KeyEvent { code, mods, kind })
+    match action {
+        .Changed => {
+            filter_bar_changed(mut s)
+            true
+        },
+        .Submit => {
+            filter_bar_apply(mut s)
+            true
+        },
+        .Cancel => {
+            filter_bar_cancel(mut s)
+            true
+        },
+        .None => true,
+    }
+}
+
+/// Escape: close the bar. The revisions bar puts the previous revset back; the bookmarks bar
+/// clears its filter, as the TypeScript panel does.
+priv fn filter_bar_cancel(mut s: State) {
+    let panel = s.filter_panel
+    match panel {
+        .Some(Focus.Log) => {
+            let prev = s.filter_prev_revset.clone()
+            s.filter_panel = .None
+            s.filter_input.clear()
+            if s.revset != prev {
+                s.revset = prev
+                s.log_error = ""
+                s.request_log()
+            }
+        },
+        .Some(Focus.Bookmarks) => {
+            s.filter_panel = .None
+            s.filter_input.clear()
+            if !s.bookmark_filter.is_empty() {
+                s.bookmark_filter = ""
+                bookmarks_loaded(mut s)
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Enter: commit the typed text as the panel's filter and close the bar.
+priv fn filter_bar_apply(mut s: State) {
+    let panel = s.filter_panel
+    match panel {
+        .Some(Focus.Log) => {
+            let query = s.filter_input.text().trim()
+            s.revset = query
+            s.filter_panel = .None
+            s.filter_input.clear()
+            s.log_error = ""
+            s.request_log()
+        },
+        .Some(Focus.Bookmarks) => {
+            let query = s.filter_input.text().trim()
+            if !query.is_empty() {
+                s.bookmark_filter = query
+                let vis = bookmarks_visible(s)
+                if vis.len() > 0 { s.bookmark_sel = vis[0] }
+            } else if !s.bookmark_filter.is_empty() {
+                s.bookmark_filter = ""
+            }
+            s.filter_panel = .None
+            s.filter_input.clear()
+            bookmarks_loaded(mut s)
+        },
+        _ => {}
+    }
+}
+
+/// The text changed: preview the revset in the log, or refilter the bookmarks list.
+priv fn filter_bar_changed(mut s: State) {
+    let panel = s.filter_panel
+    match panel {
+        .Some(Focus.Log) => {
+            let typed = s.filter_input.text().trim()
+            let next = if typed.is_empty() {
+                s.filter_prev_revset.clone()
+            } else {
+                typed
+            }
+            if next != s.revset {
+                s.revset = next
+                s.log_error = ""
+                s.request_log()
+            }
+        },
+        .Some(Focus.Bookmarks) => {
+            let typed = s.filter_input.text().trim()
+            if typed != s.bookmark_filter {
+                s.bookmark_filter = typed
+                if !s.bookmark_filter.is_empty() {
+                    let vis = bookmarks_visible(s)
+                    if vis.len() > 0 { s.bookmark_sel = vis[0] }
+                }
+                bookmarks_loaded(mut s)
+            }
+        },
+        _ => {}
+    }
+}

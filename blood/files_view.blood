@@ -1,0 +1,249 @@
+/// The files layout's pure logic: column weights, editor arguments and the shell command used
+/// to open changed files, including materialising historical revisions.
+namespace kajji
+
+/// Left/right weights of the files layout at `cols` columns, matching the TypeScript app's
+/// `getFilesLayoutWeights`.
+pub fn files_layout_weights(cols: u16) -> (u16, u16) {
+    let width = cols.to_u64()
+    if width >= 140 { (1, 4) }
+    else if width >= 100 { (3, 7) }
+    else if width >= 80 { (2, 3) }
+    else { (1, 1) }
+}
+
+/// Width of the left column (files and revisions) in the files layout.
+pub fn files_left_width(cols: u16) -> u16 {
+    let inner: u64 = if cols > 1 { (cols - 1).to_u64() } else { 0 }
+    let weights = files_layout_weights(cols)
+    let files_w = weights.0.to_u64()
+    let total = files_w + weights.1.to_u64()
+    ((inner * files_w + total / 2) / total).to_u16()
+}
+
+/// The editor command from `$VISUAL`, then `$EDITOR`, then "vi".
+pub fn files_editor_from_env() -> str needs { std.sys.Env } {
+    let visual = std.os.env("VISUAL") ?? ""
+    if !visual.is_empty() { return visual }
+    let editor = std.os.env("EDITOR") ?? ""
+    if !editor.is_empty() { return editor }
+    "vi".clone()
+}
+
+/// The basename of the first word of an editor command, lowercased.
+pub fn files_editor_name(editor: str) -> str {
+    let words = std.text.split_whitespace(editor.trim())
+    if words.len() == 0 { return "" }
+    let first = words[0].clone()
+    let slash = first.rfind("/") ?? first.len()
+    let base: str = if slash < first.len() {
+        let part: view str = first[slash + 1..first.len()]
+        part.to_owned()
+    } else { first.clone() }
+    std.text.lower(base)
+}
+
+/// How an editor takes a line number: "goto", "colon", "plus", "idea" or "none".
+pub fn files_editor_line_mode(editor: str, path_count: u64, line: u64) -> str {
+    if path_count != 1 || line < 1 { return "none" }
+    let name = files_editor_name(editor)
+    if name == "code" || name == "code-insiders" || name == "codium" || name == "cursor" { "goto" }
+    else if name == "hx" || name == "helix" || name == "micro" || name == "subl" || name == "zed" { "colon" }
+    else if name == "vi" || name == "vim" || name == "nvim" || name == "nano" || name == "pico" || name == "emacs" || name == "emacsclient" { "plus" }
+    else if name == "idea" || name == "webstorm" { "idea" }
+    else { "none" }
+}
+
+/// The arguments to the editor for `paths`, with `line` in the editor's syntax when it knows one.
+pub fn files_editor_args(editor: str, paths: Vec<str>, line: u64) -> Vec<str> {
+    if paths.len() == 0 { return [] }
+    let mode = files_editor_line_mode(editor, paths.len(), line)
+    if mode == "none" { return paths.clone() }
+    let path = paths[0].clone()
+    let ls = "${line}"
+    if mode == "goto" { return ["--goto".clone(), "${path}:${ls}".clone()] }
+    if mode == "colon" { return ["${path}:${ls}".clone()] }
+    if mode == "plus" { return ["+${ls}".clone(), path] }
+    if mode == "idea" { return ["--line".clone(), ls.clone(), path] }
+    paths.clone()
+}
+
+/// Shell-quotes one argument for `sh`, as the TypeScript app's shellEscape does.
+pub fn files_shell_quote(arg: str) -> str {
+    if arg.is_empty() { return "''".clone() }
+    let safe = true
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == '/' || b == ':' || b == '@' || b == '-'
+        if !ok { safe = false }
+    }
+    if safe { return arg.clone() }
+    let escaped = arg.replace("'", "'\\''")
+    "'${escaped}'"
+}
+
+/// Escapes text for use inside double quotes in `sh`.
+pub fn files_shell_double_quote(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    let out = out.replace("\"", "\\\"")
+    let out = out.replace("$", "\\$")
+    out.replace("`", "\\`")
+}
+
+pub fn files_parent_path(path: str) -> str {
+    let found = -1i64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = i.to_i64() }
+    }
+    if found <= 0 { return "" }
+    let end = found.to_u64()
+    let part: view str = path[0..end]
+    part.to_owned()
+}
+
+pub fn files_join_path(dir: str, path: str) -> str {
+    if dir.is_empty() { return path.clone() }
+    if dir.ends_with("/") { return "${dir}${path}" }
+    "${dir}/${path}"
+}
+
+/// What the command log and status notice call an editor launch.
+pub fn files_display_command(editor: str, paths: Vec<str>, line: u64) -> str {
+    let args = files_editor_args(editor, paths, line)
+    let out = editor.clone()
+    for a in args {
+        out.push(" ")
+        out.push(files_shell_quote(a))
+    }
+    out
+}
+
+/// The `sh -lc` script that opens `paths` in `editor`. A historical revision's files are
+/// materialised with `jj file show` under a temporary directory, as the TypeScript app does;
+/// working-copy files open in place.
+pub fn files_editor_script(editor: str, repo: str, rev: str, working: bool, paths: Vec<str>, line: u64) -> str {
+    let ed = if editor.trim().is_empty() { "vi".clone() } else { editor.trim().clone() }
+    let mode = files_editor_line_mode(ed, paths.len(), line)
+    let script = ""
+    if !working {
+        script.push("set -e\n")
+        script.push("d=\"$${TMPDIR:-/tmp}/kajji-revisions-$$$$\"\n")
+        script.push("mkdir -p \"$$d/0\"\n")
+        for p in paths {
+            let path = p.clone()
+            let parent = files_parent_path(path.clone())
+            if !parent.is_empty() {
+                let parent_dq = files_shell_double_quote(parent)
+                script.push("mkdir -p \"$$d/0/${parent_dq}\"\n")
+            }
+            let path_dq = files_shell_double_quote(path.clone())
+            script.push("jj file show -r ")
+            script.push(files_shell_quote(rev.clone()))
+            script.push(" ")
+            script.push(files_shell_quote(path.clone()))
+            script.push(" > \"$$d/0/${path_dq}\"\n")
+        }
+    }
+    let open_exprs: Vec<str> = []
+    for p in paths {
+        if working {
+            let abs = files_join_path(repo.clone(), p.clone())
+            open_exprs.push(files_shell_quote(abs))
+        } else {
+            let path_dq = files_shell_double_quote(p.clone())
+            open_exprs.push("\"$$d/0/${path_dq}\"".clone())
+        }
+    }
+    let line_mode = mode != "none" && open_exprs.len() == 1
+    if line_mode {
+        script.push("p=")
+        script.push(open_exprs[0].clone())
+        script.push("\n")
+    }
+    let call = "${ed}"
+    if line_mode {
+        if mode == "goto" {
+            call.push(" --goto \"$$p:${line}\"")
+        } else if mode == "colon" {
+            call.push(" \"$$p:${line}\"")
+        } else if mode == "plus" {
+            call.push(" \"+${line}\" \"$$p\"")
+        } else {
+            call.push(" --line \"${line}\" \"$$p\"")
+        }
+    } else {
+        for e in open_exprs { call.push(" "); call.push(e.clone()) }
+    }
+    if working {
+        script.push("exec ")
+        script.push(call)
+        script.push("\n")
+    } else {
+        script.push(call)
+        script.push("\n")
+        script.push("code=$$?\n")
+        script.push("rm -rf \"$$d\"\n")
+        script.push("exit $$code\n")
+    }
+    script
+}
+
+fn files_diff_is_binary(files: Vec<DiffFile>, path: str) -> bool {
+    for f in files {
+        if f.path == path || (!f.old_path.is_empty() && f.old_path == path) { return f.binary }
+    }
+    false
+}
+
+fn files_rev_is_working(s: State, rev: str) -> bool {
+    if rev.is_empty() { return false }
+    for c in s.commits {
+        if c.rev() == rev { return c.is_working_copy }
+    }
+    false
+}
+
+/// Opens the selected file (`e`) or every openable file (`E`) in the user's editor, handing
+/// the terminal over until the editor exits.
+pub fn files_open_editor(mut s: State, all: bool) {
+    if !s.files_open { return }
+    let editor = if s.editor.trim().is_empty() { "vi".clone() } else { s.editor.trim().clone() }
+    let paths: Vec<str> = []
+    let line: u64 = 0
+    if all {
+        for i in 0..s.files.len() {
+            let f = s.files[i]
+            if f.status == FileStatus.Deleted { continue }
+            if files_diff_is_binary(s.detail.files, f.path.clone()) { continue }
+            paths.push(f.path.clone())
+        }
+        if paths.len() == 0 {
+            s.set_notice("No openable files in this diff", true)
+            return
+        }
+    } else {
+        if s.file_sel >= s.files.len() {
+            s.set_notice("No openable files in this diff", true)
+            return
+        }
+        let path = s.files[s.file_sel].path.clone()
+        if files_diff_is_binary(s.detail.files, path.clone()) {
+            s.set_notice("Cannot open binary file: ${path}", true)
+            return
+        }
+        if s.files[s.file_sel].status == FileStatus.Deleted {
+            s.set_notice("Cannot open deleted file: ${path}", true)
+            return
+        }
+        paths.push(path.clone())
+        line = detail_current_line(mut s, path)
+    }
+    let rev = s.files_rev.clone()
+    let working = files_rev_is_working(s, rev.clone())
+    let script = files_editor_script(editor.clone(), s.repo.clone(), rev, working, paths.clone(), line)
+    let display = files_display_command(editor, paths, line)
+    s.run_interactive_program("sh", ["-lc".clone(), script], display)
+}

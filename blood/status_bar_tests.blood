@@ -40,7 +40,7 @@ test "status bar mode word changes with visual and files" {
     s2.focus = Focus.Log
     let app2 = tui.TestApp.new<Msg>(140, 30)
     app2.draw { mut v => status_draw(s2, mut v) }
-    assert app2.contains("FILES")
+    assert app2.contains("DIFF")
 }
 
 test "status bar drops hints to fit a narrow screen" {

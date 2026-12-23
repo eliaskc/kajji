@@ -47,7 +47,7 @@ priv const jj_bookmark_marker: str = "__BJ__"
 priv const jj_detail_marker: str = "__JD__"
 
 priv fn jj_log_template() -> str {
-    r#""__LJ__" ++ change_id ++ "__LJ__" ++ commit_id ++ "__LJ__" ++ parents.map(|c| c.commit_id()).join(",") ++ "__LJ__" ++ immutable ++ "__LJ__" ++ self.contained_in("::trunk()") ++ "__LJ__" ++ empty ++ "__LJ__" ++ divergent ++ "__LJ__" ++ conflict ++ "__LJ__" ++ if(empty, label("empty", "(empty) "), "") ++ if(description.first_line(), description.first_line(), label("description placeholder", "(no description set)")) ++ "__LJ__" ++ author.name() ++ "__LJ__" ++ author.email() ++ "__LJ__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ committer.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__LJ__" ++ working_copies.map(|wc| wc.name()).join(",") ++ "__LJ__" ++ builtin_log_compact"#
+    r#""__LJ__" ++ change_id ++ "__LJ__" ++ commit_id ++ "__LJ__" ++ parents.map(|c| c.commit_id()).join(",") ++ "__LJ__" ++ immutable ++ "__LJ__" ++ self.contained_in("::trunk()") ++ "__LJ__" ++ "" ++ "__LJ__" ++ divergent ++ "__LJ__" ++ conflict ++ "__LJ__" ++ description.first_line() ++ "__LJ__" ++ author.name() ++ "__LJ__" ++ author.email() ++ "__LJ__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ committer.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__LJ__" ++ working_copies.map(|wc| wc.name()).join(",") ++ "__LJ__" ++ builtin_log_compact"#
 }
 
 priv fn jj_bookmark_template() -> str {
@@ -97,7 +97,9 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
                     working_copies,
                     immutable: ansi_strip(parts[4]).trim() == "true",
                     in_trunk: ansi_strip(parts[5]).trim() == "true",
-                    empty: ansi_strip(parts[6]).trim() == "true",
+                    // Set from the "(empty)" label on the row's second line, below: asking the
+                    // template for `empty` again would make jj diff every revision once more.
+                    empty: false,
                     divergent: ansi_strip(parts[7]).trim() == "true",
                     conflict: ansi_strip(parts[8]).trim() == "true",
                     is_working_copy: gutter.contains("@"),
@@ -108,6 +110,7 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
         }
         if !mut_created && !l.trim().is_empty() && commits.len() > 0 {
             let last = commits.len() - 1
+            if commits[last].lines.len() == 1 && l.contains("(empty)") { commits[last].empty = true }
             commits[last].lines.push(ansi_parse(l))
         }
     }
@@ -116,7 +119,17 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
 
 /// The arguments for the bookmark list, newest first. `all` adds the bookmarks on remotes.
 pub fn jj_bookmark_args(all: bool) -> Vec<str> {
-    let args: Vec<str> = ["bookmark", "list", "--sort", "committer-date-", "-T", jj_bookmark_template()]
+    jj_bookmark_args_for(all, false)
+}
+
+/// `jj_bookmark_args`, where `quick` leaves out whether each target is empty. jj has to diff a
+/// revision to know that, which takes a second per thousand bookmarks; the rest is instant.
+pub fn jj_bookmark_args_for(all: bool, quick: bool) -> Vec<str> {
+    let template = jj_bookmark_template()
+    if quick {
+        template = template.replace("normal_target.empty()", "false").replace("c.empty()", "false")
+    }
+    let args: Vec<str> = ["--ignore-working-copy", "bookmark", "list", "--sort", "committer-date-", "-T", template]
     if all { args.push("--all-remotes") }
     args
 }
@@ -381,7 +394,7 @@ priv fn jj_body_from_description(description: str) -> str {
 /// The error is "" on success.
 pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
     let detail = Detail { rev: rev.clone() }
-    let log_args: Vec<str> = ["log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
+    let log_args: Vec<str> = ["--ignore-working-copy", "log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
     let log_out = jj_run(repo, log_args, true)
     if !log_out.ok { return (detail, log_out.stderr.clone()) }
     let parts = log_out.stdout.split(jj_detail_marker)
@@ -399,7 +412,7 @@ pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { s
         detail.subject = ansi_parse(jj_trim_end_ws(parts[9]))
         detail.body = jj_body_from_description(detail.description)
     }
-    let git_args: Vec<str> = ["diff", "--git", "-r", rev.clone()]
+    let git_args: Vec<str> = ["--ignore-working-copy", "diff", "--git", "-r", rev.clone()]
     if !path.is_empty() { git_args.push(path.clone()) }
     let git_out = jj_run(repo, git_args, false)
     if !git_out.ok { return (detail, git_out.stderr.clone()) }
