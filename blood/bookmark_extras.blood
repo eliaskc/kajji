@@ -1,0 +1,20 @@
+/// Comparing a bookmark with its copy on the remote, and resetting it to that copy.
+namespace kajji
+
+/// Shows how the selected bookmark differs from its remote copy.
+pub fn bookmark_compare_origin(mut s: State) {
+    s.set_notice("Not built yet", false)
+}
+
+/// Asks whether to move the selected bookmark back to where the remote has it.
+pub fn bookmark_reset_origin(mut s: State) {
+    s.set_notice("Not built yet", false)
+}
+
+/// The user confirmed. `subject` is what `bookmark_reset_origin` put in `ModalState.subject`.
+pub fn bookmark_reset_origin_submit(mut s: State, subject: Vec<str>) {
+}
+
+/// The answer to a `Req.Run` whose tag starts with "bookmark.".
+pub fn bookmark_extras_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+}

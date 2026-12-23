@@ -152,13 +152,16 @@ Keys in tests: `terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRES
 | `ansi.blood`, `jj.blood`, `diffparse.blood` | Reading what jj prints |
 | `log_panel.blood`, `bookmarks_panel.blood`, `detail_panel.blood`, `command_log_panel.blood`, `status_bar.blood` | The panels |
 | `modals.blood`, `actions.blood` | Modals, and what every action does |
+| `repos.blood`, `github.blood`, `bookmark_extras.blood` | Recent repositories, pull requests, comparing a bookmark with its remote |
 
 The flow:
 
 1. A key arrives in `app_event`. If a modal is open it goes to `modal_event`. Otherwise `command_for(s.ctx(), ev)` finds the `Act` and `perform(mut s, act)` runs it.
 2. `perform` offers the act to the focused panel first (`log_act`, `bookmarks_act`, `detail_act`, `command_log_act`). A panel returns `true` when it handled it. Panels handle moving around and changing the view. Everything else (jj commands, opening modals, focus, quit) is handled in `actions.blood`.
 3. Nothing on the UI thread runs `jj`. Code pushes a `Req` to `s.outbox` (use `s.request_log()`, `s.request_detail(false)`, `s.request_refresh()`, `s.run_op(args)`), the worker thread runs it and sends back a `Msg`, and `app_update` stores the result and calls the panel's `*_loaded(mut s)`.
-4. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
+4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`) to that module's `*_ran` function.
+5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.
+6. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
 
 Rules that keep the app consistent (this is where we improve on the TypeScript app):
 
@@ -168,3 +171,7 @@ Rules that keep the app consistent (this is where we improve on the TypeScript a
 - When the kit lacks something that two modules would need, say so in your report rather than adding a private copy.
 
 Function signatures in the stub files are the contract between modules. Keep them as they are. Add what you need beside them.
+
+## Working next to other agents
+
+Several agents edit this package at the same time, each owning some files. In files you don't own, make only small additions (a field, an enum case, a table row, one call), with the edit tool and a short unique anchor, never a rewrite, and read the file again right before you edit it. When `blood check` fails in a file you don't own, another agent is probably mid-edit: wait a little and run it again before you look into it. Never revert or "fix" code that isn't yours; report it.

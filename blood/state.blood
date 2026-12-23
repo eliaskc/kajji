@@ -75,6 +75,11 @@ pub enum Act {
     JjRedo
     JjRestore
     JjSplit
+    OpenRecent
+    OpenPr
+    OpenPrDirect
+    BookmarkCompareOrigin
+    BookmarkResetOrigin
     JjResolve
     GitFetch
     GitFetchMenu
@@ -137,6 +142,9 @@ pub enum Purpose {
     BookmarkMove
     BookmarkSet
     Palette
+    RecentRepos
+    BookmarkResetOrigin
+    PrBookmark
 }
 
 /// One row of a `Menu` or `Choose` modal, or one flag of a `Picker`.
@@ -203,6 +211,8 @@ pub struct State {
     /// A `jj` command that needs the terminal for itself (`jj split`, `jj resolve`). When set
     /// together with `quit`, the screen is handed to it and kajji comes back when it ends.
     interactive: Vec<str> = []
+    /// A directory to open instead of this repository. Set it together with `quit`.
+    switch_repo: str = ""
 
     // Log panel, revisions tab.
     log_tab: LogTab = LogTab.Revisions
@@ -313,6 +323,8 @@ pub enum Msg {
     DetailLoaded { gen: u64, detail: Detail, error: str }
     /// A command that changes the repository finished.
     OpDone { entry: CmdEntry }
+    /// The answer to `Req.Run`.
+    Ran { tag: str, ok: bool, stdout: str, stderr: str }
     Do { act: Act }
     FocusPanel { focus: Focus }
     PickTab { tab: LogTab }
@@ -335,6 +347,9 @@ pub enum Req {
     Detail { gen: u64, rev: str, path: str }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
     Op { command: str, args: Vec<str> }
+    /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
+    /// The tag's prefix up to the first "." names the module that gets the answer.
+    Run { tag: str, program: str, args: Vec<str> }
 }
 
 /// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.

@@ -1,0 +1,17 @@
+/// Opening pull requests on GitHub through the `gh` command.
+namespace kajji
+
+/// Opens the pull request of the selected revision or bookmark in the browser, creating it when
+/// there is none. `direct` skips GitHub's form.
+pub fn github_open(mut s: State, direct: bool) {
+    s.set_notice("Not built yet", false)
+}
+
+/// The user named the bookmark to open a pull request from. `subject` is what `github_open` put
+/// in `ModalState.subject`.
+pub fn github_submit(mut s: State, text: str, subject: Vec<str>) {
+}
+
+/// The answer to a `Req.Run` whose tag starts with "github.".
+pub fn github_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+}
