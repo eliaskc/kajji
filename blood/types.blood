@@ -29,6 +29,9 @@ pub struct Rect {
 
 /// One revision from `jj log`.
 pub struct Commit {
+    /// Width in cells of the graph in front of each of its lines. It stays put when the list
+    /// is scrolled sideways.
+    gutter: u64 = 0
     change_id: str = ""
     commit_id: str = ""
     parents: Vec<str> = []

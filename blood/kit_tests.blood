@@ -1,0 +1,39 @@
+namespace kajji
+
+test "a row scrolled sideways keeps its gutter and its colors" {
+    let red = tui.Color.hex(0xff0000)
+    let blue = tui.Color.hex(0x0000ff)
+    let t = Text { s: "│ ○ abcdefgh", spans: [Span { off: 0, len: 8, fg: red }, Span { off: 8, len: 8, fg: blue }] }
+    // "│ ○ " is 4 cells but 8 bytes.
+    let out = kit_text_scrolled(t, 4, 3)
+    assert out.s == "│ ○ defgh"
+    assert out.spans.len() == 2
+    assert out.spans[0].off == 0 && out.spans[0].len == 8 && out.spans[0].fg == red
+    assert out.spans[1].off == 8 && out.spans[1].len == 5 && out.spans[1].fg == blue
+    assert kit_text_scrolled(t, 4, 0).s == t.s
+    assert kit_text_scrolled(t, 4, 50).s == "│ ○ "
+    assert kit_text_scrolled(t, 0, 2).s == "○ abcdefgh"
+}
+
+test "sideways scrolling stops at the end of the widest row" {
+    assert kit_scroll_x(0, true, 100, 40) == 3
+    assert kit_scroll_x(59, true, 100, 40) == 60
+    assert kit_scroll_x(2, false, 100, 40) == 0
+    assert kit_scroll_x(10, true, 30, 40) == 0
+}
+
+test "the wheel with shift, or a sideways wheel, scrolls the revisions sideways" {
+    let s = State.new("/repo", "repo")
+    s.layout.log = Rect { x: 0, y: 0, w: 20, h: 10 }
+    s.commits = [Commit { change_id: "a", gutter: 3, lines: [text_plain("@  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), text_plain("│  short")] }]
+    let shifted = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 3, mods: terminal.MOD_SHIFT }
+    let _ = app_event(mut s, shifted, b"")
+    assert s.log_x == 3 && s.log_top == 0
+    let _ = app_event(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_RIGHT, button: 0, col: 5, row: 3, mods: 0 }, b"")
+    assert s.log_x == 6
+    let _ = app_event(mut s, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_LEFT, button: 0, col: 5, row: 3, mods: 0 }, b"")
+    assert s.log_x == 3
+    for _ in 0..40 { let _ = app_event(mut s, shifted, b"") }
+    // 42 cells of text in a 19 cell list.
+    assert s.log_x == 23
+}
