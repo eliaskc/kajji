@@ -51,6 +51,40 @@ pub fn Palette.from_mode(mode: ConfigThemeMode) -> Palette {
     }
 }
 
+/// The palette for `mode` on a terminal whose own background is `term_bg` (24-bit, when the
+/// terminal reported one) and reads as light when `term_light`. With a known background the
+/// app's three surface colors are built on it, so kajji sits in the terminal's theme instead
+/// of painting its own black or white over it.
+pub fn Palette.resolve(mode: ConfigThemeMode, term_light: bool, term_bg: Option<u32>) -> Palette {
+    let light = match mode {
+        .Light => true,
+        .Dark => false,
+        .System => term_light,
+    }
+    let pal = if light { Palette.light() } else { Palette.dark() }
+    // A mode forced against the terminal's own (dark colors on a light terminal) keeps the
+    // palette's background, or the text would not be readable.
+    if term_bg is .Some(bg) && light == term_light {
+        pal.background = tui.Color.hex(bg)
+        pal.background_secondary = tui.Color.hex(theme_shift(bg, 10, light))
+        pal.background_element = tui.Color.hex(theme_shift(bg, 20, light))
+        if !light { pal.title_text_focused = pal.background }
+    }
+    pal
+}
+
+/// `rgb` with every channel moved `amount` away from its ground: darker on a light terminal,
+/// lighter on a dark one.
+pub fn theme_shift(rgb: u32, amount: u32, light: bool) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let c = (rgb >> shift) & 255
+        let moved = if light { if c > amount { c - amount } else { 0 } } else { std.num.min<u32>(255, c + amount) }
+        out = out | (moved << shift)
+    }
+    out
+}
+
 pub fn Palette.dark() -> Palette {
     Palette {
         brand: tui.Color.hex(0x7FD962),

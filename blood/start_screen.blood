@@ -23,10 +23,9 @@ pub struct StartState {
     loaded: bool = false
 }
 
-/// Nanoseconds between animation ticks: 10 frames per second. The waves move slowly and an
-/// empty-revision particle field steps every 140 ms anyway, so 10 fps stays smooth while
-/// keeping the animated start screen to about two percent of a core.
-pub const start_screen_tick_ns: u64 = 100_000_000
+/// Nanoseconds between animation ticks: 15 frames per second, which costs about four percent
+/// of a core on the start screen.
+pub const start_screen_tick_ns: u64 = 66_666_667
 
 // ---------------------------------------------------------------------------
 // Wave background (ported from WaveBackground.tsx)
@@ -574,6 +573,7 @@ pub fn start_screen_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.
 /// Whether something on screen is animated and the ticker should run.
 pub fn animation_active(s: State) -> bool {
     if s.start_screen { return true }
+    if command_log_animating(s) { return true }
     empty_state_visible(s)
 }
 
@@ -599,6 +599,7 @@ pub fn start_screen_tick_apply(mut s: State, now_ns: u64) -> tui.Action {
     } else {
         0
     }
+    command_log_settle(mut s)
     if animation_active(s) { tui.Action.Redraw } else { tui.Action.None }
 }
 

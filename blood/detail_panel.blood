@@ -1451,6 +1451,7 @@ pub fn detail_wheel(mut s: State, down: bool) {
 /// A new `Detail` arrived.
 pub fn detail_loaded(mut s: State) {
     s.detail_cache.valid = false
+    files_reorder_detail(mut s)
     detail_clamp_top(mut s)
     if s.files_open {
         let path = if s.file_sel < s.files.len() { s.files[s.file_sel].path.clone() } else { "" }
@@ -1489,16 +1490,10 @@ pub fn detail_scroll_to_file(mut s: State, path: str) {
     let height = detail_live_height(mut s)
     detail_ensure_cache(mut s, width)
     let rows = s.detail_cache.rows
-    let target = 0u64
-    let found = false
-    for i in 0..rows.len() {
-        if rows[i].kind == DetailRowKind.FileHeader && rows[i].file == fi {
-            target = i
-            found = true
-            break
-        }
-    }
-    if found { s.detail_top = kit_scroll(target, 0, rows.len(), height) }
+    let target = for i in 0..rows.len() {
+        if rows[i].kind == DetailRowKind.FileHeader && rows[i].file == fi { break i }
+    } else { rows.len() }
+    if target < rows.len() { s.detail_top = kit_scroll(target, 0, rows.len(), height) }
 }
 
 /// The line number at the top of the diff for `path`, for opening the editor; 0 when unknown.

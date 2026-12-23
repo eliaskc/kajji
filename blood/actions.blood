@@ -421,7 +421,7 @@ priv fn act_open_push_menu(mut s: State) {
 pub fn perform(mut s: State, act: Act) {
     let handled = match s.focus {
         .Log => log_act(mut s, act),
-        .Bookmarks => bookmarks_act(mut s, act),
+        .Bookmarks => if s.files_open { log_act(mut s, act) } else { bookmarks_act(mut s, act) },
         .Detail => detail_act(mut s, act),
         .CommandLog => command_log_act(mut s, act),
     }
@@ -879,9 +879,18 @@ pub fn modal_submit(mut s: State) {
 pub fn op_done(mut s: State, move entry: CmdEntry) {
     if s.busy > 0 { s.busy -= 1 }
     let ok = entry.ok
-    let command = entry.command.clone()
+    entry.running = false
+    entry.flash = ok
+    entry.at_ms = s.anim_ms
+    // The answer takes the place of the line that showed the command running.
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == entry.command {
+            let _ = try s.command_log.remove(i)
+            break
+        }
+    }
     if ok {
-        s.set_notice(command, false)
+        s.set_notice("", false)
     } else {
         let msg = "command failed"
         for t in entry.output {
