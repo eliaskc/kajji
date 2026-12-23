@@ -333,6 +333,10 @@ pub struct State {
     /// Config applied to this state: theme mode (for terminal background reports) and the
     /// keybind overrides used by `commands()` callers.
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// The last answer to `Req.RepoState`, "" when there is no baseline (see `auto_refresh.blood`).
+    repo_state: str = ""
+    repo_checking: bool = false
+    repo_check_again: bool = false
     /// What the terminal last said about its own background: whether it is light, and its color.
     term_light: bool = false
     term_bg: Option<u32> = .None
@@ -416,6 +420,10 @@ pub enum Msg {
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
     /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
     Tick { now_ns: u64 }
+    /// The watcher saw files change (see `auto_refresh.blood`).
+    RepoChanged
+    /// The working copy's commit and the latest operation, or "" when `jj` failed.
+    RepoState { state: str }
     Do { act: Act }
     FocusPanel { focus: Focus }
     /// A press on a panel's scrollbar, `num` / `den` of the way down.
@@ -436,6 +444,8 @@ pub enum Req {
     /// `quick` skips the slow part of the list (see `jj_bookmark_args_for`). `seq` comes back
     /// in the answer.
     Bookmarks { all: bool, quick: bool, seq: u64 }
+    /// Answers `Msg.RepoState`.
+    RepoState
     Oplog { limit: u64 }
     Files { rev: str }
     /// `path` is "" for the whole revision. `from` diffs from that revision instead of the

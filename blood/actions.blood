@@ -915,5 +915,6 @@ pub fn op_done(mut s: State, move entry: CmdEntry) {
     s.marked.clear()
     s.visual = false
     s.request_refresh()
+    auto_refresh_rebase(mut s)
     github_prs_refresh(mut s)
 }
