@@ -1,0 +1,276 @@
+/// Shared helpers for the command-line subcommands: JSON output, terminal writes, ids.
+namespace kajji
+
+/// A JSON object being built, with members in the order they were added.
+pub struct CliJsonObj {
+    keys: Vec<str> = []
+    values: Vec<CliJson> = []
+}
+
+/// A JSON value the CLI writes. Numbers are non-negative integers, matching the TS output.
+pub enum CliJson {
+    Null
+    Bool { value: bool }
+    Num { value: u64 }
+    NumText { text: str }
+    Str { value: str }
+    Arr { items: Vec<CliJson> }
+    Obj { obj: CliJsonObj }
+}
+
+pub fn cli_json_null() -> CliJson {
+    CliJson.Null
+}
+
+pub fn cli_json_bool(value: bool) -> CliJson {
+    CliJson.Bool { value }
+}
+
+pub fn cli_json_num(value: u64) -> CliJson {
+    CliJson.Num { value }
+}
+
+pub fn cli_json_str(value: str) -> CliJson {
+    CliJson.Str { value: value.clone() }
+}
+
+pub fn cli_json_arr(move items: Vec<CliJson>) -> CliJson {
+    CliJson.Arr { items }
+}
+
+pub fn cli_json_obj() -> CliJsonObj {
+    CliJsonObj { keys: [], values: [] }
+}
+
+pub fn cli_json_add(mut o: CliJsonObj, key: str, move value: CliJson) {
+    o.keys.push(key.clone())
+    o.values.push(move value)
+}
+
+pub fn cli_json_add_str(mut o: CliJsonObj, key: str, value: str) {
+    cli_json_add(mut o, key, cli_json_str(value))
+}
+
+pub fn cli_json_add_num(mut o: CliJsonObj, key: str, value: u64) {
+    cli_json_add(mut o, key, cli_json_num(value))
+}
+
+pub fn cli_json_add_bool(mut o: CliJsonObj, key: str, value: bool) {
+    cli_json_add(mut o, key, cli_json_bool(value))
+}
+
+pub fn cli_json_add_obj(mut o: CliJsonObj, key: str, move value: CliJsonObj) {
+    cli_json_add(mut o, key, CliJson.Obj { obj: value })
+}
+
+pub fn cli_json_add_arr(mut o: CliJsonObj, key: str, move items: Vec<CliJson>) {
+    cli_json_add(mut o, key, CliJson.Arr { items })
+}
+
+/// `v` formatted like JavaScript's `JSON.stringify(v, null, 2)`, without a trailing newline.
+pub fn cli_json_pretty(v: CliJson) -> str {
+    cli_json_encode_depth(v, 0)
+}
+
+priv fn cli_json_indent(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth {
+        out.push("  ")
+    }
+    out
+}
+
+priv fn cli_json_encode_depth(v: CliJson, depth: u64) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Num { value } => "${value}",
+        .NumText { text } => text.clone(),
+        .Str { value } => cli_json_quote(value),
+        .Arr { items } => {
+            if items.len() == 0 { return "[]" }
+            let out = "["
+            let inner = cli_json_indent(depth + 1)
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push("\n")
+                out.push(inner)
+                out.push(cli_json_encode_depth(items[i].clone(), depth + 1))
+            }
+            out.push("\n")
+            out.push(cli_json_indent(depth))
+            out.push("]")
+            out
+        }
+        .Obj { obj } => {
+            if obj.keys.len() == 0 { return "{}" }
+            let out = "{"
+            let inner = cli_json_indent(depth + 1)
+            for i in 0..obj.keys.len() {
+                if i > 0 { out.push(",") }
+                out.push("\n")
+                out.push(inner)
+                out.push(cli_json_quote(obj.keys[i].clone()))
+                out.push(": ")
+                out.push(cli_json_encode_depth(obj.values[i].clone(), depth + 1))
+            }
+            out.push("\n")
+            out.push(cli_json_indent(depth))
+            out.push("}")
+            out
+        }
+    }
+}
+
+/// `s` as a double-quoted JSON string, escaped the way `JSON.stringify` escapes strings:
+/// quotes, backslashes and control characters, with non-ASCII left as UTF-8.
+pub fn cli_json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let n = s.len()
+    let digits = "0123456789abcdef"
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            let hi: u64 = (b >> 4).to_u64()
+            let lo: u64 = (b & 15).to_u64()
+            out.push_byte(digits.byte(hi))
+            out.push_byte(digits.byte(lo))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Writes `s` to standard output.
+pub fn cli_out(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Writes `s` and a newline to standard output.
+pub fn cli_outln(s: str) needs { std.sys.Stdio } {
+    cli_out("${s}\n")
+}
+
+/// Writes `s` and a newline to standard error.
+pub fn cli_errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Reads one line from standard input, without its line ending; `.None` at end of input.
+pub fn cli_read_line() -> Option<str> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let line: Option<str> = try {
+        reader.next_line()?
+    } catch {
+        std.io.TooLong { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    line
+}
+
+/// Eight characters from nanoid's URL-safe alphabet.
+pub fn cli_nanoid8() -> str needs { std.sys.Random } {
+    let alphabet = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+    let out = std.bytes.Bytes.with_capacity(8)
+    for _ in 0..8 {
+        let r = std.rand.below(64) ?? 0
+        out.push_byte(alphabet.byte(r))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// An error message reported by a command runner, plus whether the command is already done.
+pub struct CliStatus {
+    err: str = ""
+}
+
+pub fn cli_status_fail(mut status: CliStatus, msg: str) -> bool {
+    status.err = msg.clone()
+    false
+}
+
+/// Reproduces JavaScript's `s.split(sep)`: keeps empty pieces, including trailing ones.
+pub fn cli_split_keep(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == sep {
+            let part: view str = s[start..i]
+            parts.push(part.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = s[start..n]
+    parts.push(tail.to_owned())
+    parts
+}
+
+pub fn cli_join_strs(items: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i].clone())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// JS `Number(input)` for the line-number option, returning `-1` when not a positive integer.
+pub fn cli_parse_line_number(v: CliValue) -> i64 {
+    if v.kind == cli_val_absent { return -2 }
+    if v.kind == cli_val_bool {
+        if v.bool_val { return 1 }
+        return -1
+    }
+    let t = v.str_val.trim()
+    if t.is_empty() { return -1 }
+    // Only plain non-negative decimal integers are accepted as positive line numbers.
+    let mut_i: u64 = 0
+    let n = t.len()
+    let value: i64 = 0
+    while mut_i < n {
+        let b = t.byte(mut_i)
+        if b < '0' || b > '9' { return -1 }
+        value = value * 10 + (b - '0').to_i64()
+        if value > 1_000_000_000_000 { return -1 }
+        mut_i += 1
+    }
+    if value <= 0 { return -1 }
+    value
+}
+
+
+/// `true` when the message only needs the plain `error:` line (our deterministic stand-in
+/// for Bun's uncaught error stack, which includes machine-specific paths and source lines).
+pub fn cli_report_status(status: CliStatus) -> u8 needs { std.sys.Stdio } {
+    if !status.err.is_empty() { cli_errln("error: ${status.err}") }
+    1
+}

@@ -1,0 +1,92 @@
+/// Read-only jj queries used by the CLI subcommands. They run through the shared `jj_run`
+/// wrapper with the working directory left at the current process directory, matching the
+/// TypeScript CLI's `{ cwd: process.cwd() }` reads.
+namespace kajji
+
+pub struct CliRevision {
+    change_id: str = ""
+    commit_id: str = ""
+    description: str = ""
+}
+
+priv fn cli_jj_revision_template() -> str {
+    r#"change_id ++ "\t" ++ commit_id ++ "\t" ++ description.first_line() ++ "\n""#
+}
+
+/// Runs `jj log -r <revset>` and parses the change/commit/description columns.
+pub fn cli_jj_revisions(revset: str, mut status: CliStatus) -> Option<Vec<CliRevision>> needs { std.sys.Process } {
+    let args: Vec<str> = ["log", "-r", revset.clone(), "--no-graph", "-T", cli_jj_revision_template()]
+    let out = jj_run("", args, false)
+    if !out.ok {
+        let detail = out.stderr.trim()
+        if detail.is_empty() {
+            status.err = "jj log failed"
+        } else {
+            status.err = "jj log failed: ${detail}"
+        }
+        return .None
+    }
+    let revisions: Vec<CliRevision> = []
+    for line in out.stdout.split("\n") {
+        if line.trim().is_empty() { continue }
+        let parts = line.split("\t")
+        let change = if parts.len() > 0 { parts[0].clone() } else { "" }
+        let commit = if parts.len() > 1 { parts[1].clone() } else { "" }
+        let description = ""
+        if parts.len() > 2 {
+            for i in 2..parts.len() {
+                if i > 2 { description.push("\t") }
+                description.push(parts[i].clone())
+            }
+        }
+        if description.is_empty() { description = "(no description set)" }
+        revisions.push(CliRevision { change_id: change, commit_id: commit, description })
+    }
+    .Some(revisions)
+}
+
+/// Runs `jj diff --git -r <commit>` and returns the raw output.
+pub fn cli_jj_diff(commit_id: str, mut status: CliStatus) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["diff", "-r", commit_id.clone(), "--git"]
+    let out = jj_run("", args, false)
+    if !out.ok {
+        status.err = "jj diff failed: ${out.stderr}"
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+/// The current repository root, with the JjReadError message text on failure.
+pub fn cli_repo_root(mut status: CliStatus) -> Option<str> needs { std.sys.Process } {
+    let root = jj_root("")
+    if root.ok && !root.stdout.is_empty() {
+        return .Some(root.stdout)
+    }
+    if root.ok {
+        status.err = "Unable to resolve jj root"
+    } else {
+        let detail = root.stderr.trim()
+        if detail.is_empty() {
+            status.err = "Not a jj repository"
+        } else {
+            status.err = detail
+        }
+    }
+    .None
+}
+
+/// `jj file show -r <revision> <path>`, reporting the error message the comment command uses.
+pub fn cli_jj_file_show(revision: str, path: str, mut status: CliStatus) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["file", "show", "-r", revision.clone(), path.clone()]
+    let out = jj_run("", args, false)
+    if !out.ok {
+        let detail = out.stderr.trim()
+        if detail.is_empty() {
+            status.err = "Unable to read ${path}"
+        } else {
+            status.err = detail
+        }
+        return .None
+    }
+    .Some(out.stdout)
+}

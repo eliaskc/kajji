@@ -1,0 +1,522 @@
+namespace kajji
+
+priv fn recovery_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn recovery_test_state() -> State {
+    let s = State.new("/work/repo", "repo")
+    s.start.home = "/Users/me"
+    s.anim_ms = 0
+    s
+}
+
+priv fn recovery_test_stale_text() -> str {
+    "Error: The working copy is stale (not updated since operation acd110afe62d).\nHint: Run `jj workspace update-stale` to update it.\nSee https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information.\n"
+}
+
+test "parsing a stale error keeps the title, hint and url" {
+    let parsed = recovery_parse_error(recovery_test_stale_text())
+    assert parsed.title == "The working copy is stale (not updated since operation acd110afe62d)."
+    assert parsed.hints.len() == 1
+    assert parsed.hints[0] == "Run `jj workspace update-stale` to update it."
+    assert parsed.details.len() == 1
+    assert parsed.details[0] == "See https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy for more information."
+    assert parsed.urls.len() == 1
+    assert parsed.urls[0] == "https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy"
+    assert parsed.stale
+    assert parsed.fix_command == "jj workspace update-stale"
+}
+
+test "parsing removes jj prefixes and parenthetical titles" {
+    let parsed = recovery_parse_error("jj log failed: Error: Something broke (detail)\nCaused by:\n  missing file\nHint: Try again\n")
+    assert parsed.title == "Something broke"
+    assert parsed.details.len() == 2
+    assert parsed.details[0] == "Caused by:"
+    assert parsed.details[1] == "  missing file"
+    assert parsed.hints.len() == 1
+    assert parsed.hints[0] == "Try again"
+    assert !parsed.stale
+    assert parsed.fix_command.is_empty()
+
+    // A trailing period stops the parenthetical from matching, as in JSON output.
+    let kept = recovery_parse_error("Error: The working copy is stale (not updated since operation abc).")
+    assert kept.title == "The working copy is stale (not updated since operation abc)."
+
+    let bare = recovery_parse_error("Error: Broken (really)")
+    assert bare.title == "Broken"
+
+    let no_prefix = recovery_parse_error("Something else broke")
+    assert no_prefix.title == "Something else broke"
+}
+
+test "parsing splits hint lines from details and extracts http urls" {
+    let parsed = recovery_parse_error("Error: Failed\n  detail line  \nHINT:   do this  \nSee http://example.com/a and https://example.com/b)\n")
+    assert parsed.title == "Failed"
+    assert parsed.details.len() == 2
+    assert parsed.details[0] == "  detail line"
+    assert parsed.hints.len() == 1
+    assert parsed.hints[0] == "do this"
+    assert parsed.urls.len() == 2
+    assert parsed.urls[0] == "http://example.com/a"
+    assert parsed.urls[1] == "https://example.com/b"
+}
+
+test "stale and broken patterns match case-insensitively" {
+    assert recovery_is_stale_error("The Working Copy Is Stale")
+    assert recovery_is_stale_error("STALE WORKING COPY")
+    assert recovery_is_stale_error("Working-copy is behind")
+    assert recovery_is_stale_error("Could not read working copy's operation")
+    assert !recovery_is_stale_error("something else")
+
+    assert recovery_is_broken_error("Internal error: The repository appears broken or inaccessible")
+    assert recovery_is_broken_error("Failed to read commit backend type")
+    assert !recovery_is_broken_error("working copy is stale")
+}
+
+test "the stale error screen offers the fix and runs it through the worker" {
+    let s = recovery_test_state()
+    assert recovery_on_log_error(mut s, recovery_test_stale_text())
+    assert s.screen == AppScreen.Recovery
+    assert s.recovery.kind == RecoveryKind.Stale
+    s.outbox.clear()
+
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("Error")
+    assert app.contains("The working copy is stale")
+    assert app.contains("not updated since operation")
+    assert app.contains("Run `jj workspace update-stale` to update it.")
+    assert app.contains("More info:")
+    assert app.contains("https://docs.jj-vcs.dev/latest/working-copy/#stale-working-copy")
+    assert app.contains("jj workspace update-stale")
+    assert app.contains("f")
+    assert app.contains("enter run • q quit")
+    // Details stay hidden when there is a fix.
+    assert !app.contains("See https://docs.jj-vcs.dev/latest/working-copy/")
+
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    assert s.recovery.fixing
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "recovery.fix"
+        assert program == "jj"
+        assert args.len() == 2
+        assert args[0] == "workspace" && args[1] == "update-stale"
+    } else {
+        assert false
+    }
+
+    let running = tui.TestApp.new<Msg>(100, 30)
+    running.draw { mut v => recovery_draw(s, mut v) }
+    assert running.contains("Running...")
+    assert running.contains("q quit")
+
+    // While fixing, keys do nothing.
+    let before = s.outbox.len()
+    let _ = recovery_event(mut s, recovery_test_key('q'), b"")
+    assert !s.quit && s.outbox.len() == before
+}
+
+test "a successful fix switches back to the repository and quits" {
+    let s = recovery_test_state()
+    let _ = recovery_on_log_error(mut s, recovery_test_stale_text())
+    let _ = recovery_event(mut s, recovery_test_key('f'), b"")
+    recovery_ran(mut s, "recovery.fix", true, "", "")
+    assert s.switch_repo == "/work/repo"
+    assert s.quit
+    assert !s.recovery.fixing
+}
+
+test "a failed fix keeps the screen and increments attempts" {
+    let s = recovery_test_state()
+    let _ = recovery_on_log_error(mut s, recovery_test_stale_text())
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    recovery_ran(mut s, "recovery.fix", false, "", "Error: The working copy is stale (not updated since operation def).\nHint: Run `jj workspace update-stale` to update it.\n")
+    assert !s.recovery.fixing
+    assert s.recovery.attempts == 2
+    assert !s.quit
+    assert s.screen == AppScreen.Recovery
+    assert s.recovery.fixing == false
+
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("[2]")
+}
+
+test "an unknown error shows details and no fix, and enter or q quits" {
+    let s = recovery_test_state()
+    let _ = recovery_on_log_error(mut s, "Error: Unknown failure\nCaused by:\n  something\nhttp://example.com/help\n")
+    assert s.screen == AppScreen.Recovery
+    assert s.recovery.kind == RecoveryKind.Error
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("Error")
+    assert app.contains("Unknown failure")
+    assert app.contains("Caused by:")
+    assert app.contains("something")
+    assert !app.contains("More info:")
+    assert !app.contains("Running...")
+    assert app.contains("enter/q quit")
+
+    let s2 = recovery_test_state()
+    let _ = recovery_on_log_error(mut s2, "Error: Unknown failure")
+    let fix = tui.TestApp.new<Msg>(100, 30)
+    fix.draw { mut v => recovery_draw(s2, mut v) }
+    assert !fix.contains("http://example.com/help")
+    let _ = recovery_event(mut s2, recovery_test_key('q'), b"")
+    assert s2.quit
+    let s3 = recovery_test_state()
+    let _ = recovery_on_log_error(mut s3, "Error: Unknown failure")
+    let _ = recovery_event(mut s3, recovery_test_key(terminal.KEY_ENTER), b"")
+    assert s3.quit
+}
+
+test "stale errors are shown even with loaded commits, other errors only without data" {
+    let s = State.new("/repo", "repo")
+    s.log_loading = false
+    s.commits = [Commit { change_id: "aaaa", lines: [] }]
+    let committed = s.commits.len()
+    assert committed == 1
+    // A stale error later is critical even after data loaded.
+    let stale = Msg.LogLoaded { gen: s.log_gen, commits: s.commits.clone(), more: false, error: recovery_test_stale_text() }
+    s.outbox.clear()
+    let _ = app_update(mut s, stale)
+    assert s.screen == AppScreen.Recovery
+    assert s.recovery.kind == RecoveryKind.Stale
+    assert s.commits.len() == 1
+
+    // An unknown error after data loaded leaves the normal screen up.
+    let s2 = test_state()
+    let commits = s2.commits.len()
+    let unknown = Msg.LogLoaded { gen: s2.log_gen, commits: [], more: false, error: "Error: something odd" }
+    let _ = app_update(mut s2, unknown)
+    assert s2.screen == AppScreen.Main
+    assert s2.commits.len() == commits
+    assert s2.log_error == "Error: something odd"
+
+    // At startup with no commits, an unknown error shows the error screen.
+    let s3 = State.new("/repo", "repo")
+    let unknown3 = Msg.LogLoaded { gen: s3.log_gen, commits: [], more: false, error: "Error: startup trouble" }
+    let _ = app_update(mut s3, unknown3)
+    assert s3.screen == AppScreen.Recovery
+    assert s3.recovery.kind == RecoveryKind.Error
+}
+
+test "broken metadata defaults and choices match the repository recovery screen" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: true, has_git: false }
+    assert recovery_show_broken(mut s, info)
+    assert s.screen == AppScreen.Recovery
+    assert s.recovery.kind == RecoveryKind.Broken
+    assert !s.recovery.mode_remove
+    assert s.recovery.colocate
+    assert s.recovery.focus == 0
+    assert s.repo == "/work/repo"
+    assert s.repo_name == "repo"
+
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("Broken repository metadata")
+    assert app.contains("Cannot open .jj and .git in /work/repo.")
+    assert app.contains("Kajji makes a new, empty repository here.")
+    assert app.contains("Your files stay as they are")
+    assert app.contains("commit history is not recovered")
+    assert app.contains("What should happen to the old metadata?")
+    assert app.contains("● Back up")
+    assert app.contains("Kept in .jj/kajji-backups")
+    assert app.contains("○ Delete")
+    assert app.contains("esc quit • ↑↓ choose • enter next")
+
+    // Move down selects delete, up selects backup again.
+    let _ = recovery_event(mut s, recovery_test_key('j'), b"")
+    assert s.recovery.mode_remove
+    assert recovery_draw_contains(s, "● Delete")
+    assert recovery_draw_contains(s, "○ Back up")
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_UP), b"")
+    assert !s.recovery.mode_remove
+
+    // Enter moves to the init command choice; earlier choice is locked.
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    assert s.recovery.focus == 1
+    let second = tui.TestApp.new<Msg>(100, 30)
+    second.draw { mut v => recovery_draw(s, mut v) }
+    assert second.contains("○ $ jj git init")
+    assert second.contains("● $ jj git init --colocate")
+    assert second.contains("esc back • ↑↓ choose • enter run")
+    // The answered choice stays visible above the current one.
+    assert second.contains("What should happen to the old metadata?")
+
+    // Change the command to plain init.
+    let _ = recovery_event(mut s, recovery_test_key('k'), b"")
+    assert !s.recovery.colocate
+    assert recovery_draw_contains(s, "● $ jj git init")
+    assert recovery_draw_contains(s, "○ $ jj git init --colocate")
+
+    // Esc goes back to the first choice, then to quit.
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ESCAPE), b"")
+    assert s.recovery.focus == 0
+    assert !s.quit
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ESCAPE), b"")
+    assert s.quit
+}
+
+priv fn recovery_draw_contains(s: State, needle: str) -> bool {
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    app.contains(needle)
+}
+
+test "broken metadata with a healthy .git keeps git and offers only colocate" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: false, has_git: true }
+    assert recovery_show_broken(mut s, info)
+    assert recovery_draw_contains(s, "Kajji makes a new jj repository from the existing")
+    assert recovery_draw_contains(s, "history stay as they are.")
+    let _ = recovery_event(mut s, recovery_test_key('l'), b"")
+    // Right arrow advances to the only command choice.
+    assert s.recovery.focus == 0
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_RIGHT), b"")
+    assert s.recovery.focus == 1
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("● $ jj git init --colocate")
+    assert app.contains("esc back • enter run")
+    assert !app.contains("↑↓ choose")
+
+    // Running sends the script with the right mode and flag.
+    s.outbox.clear()
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    assert s.recovery.running
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "recovery.broken"
+        assert program == "/bin/sh"
+        assert args.len() == 7
+        assert args[0] == "-c"
+        assert args[2] == "sh"
+        assert args[3] == "backup"
+        assert args[4] == "1"
+        assert args[5] == "1"
+        assert args[6] == "0"
+    } else {
+        assert false
+    }
+    let running = tui.TestApp.new<Msg>(100, 30)
+    running.draw { mut v => recovery_draw(s, mut v) }
+    assert running.contains("Recovering repository")
+    assert running.contains("Preparing recovery")
+}
+
+test "broken metadata choices send remove mode and the chosen init" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: true, has_git: false }
+    let _ = recovery_show_broken(mut s, info)
+    let _ = recovery_event(mut s, recovery_test_key('j'), b"")
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    let _ = recovery_event(mut s, recovery_test_key('k'), b"")
+    s.outbox.clear()
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    if s.outbox[0] is Req.Run { args, .. } {
+        assert args.len() == 7
+        assert args[3] == "remove"
+        assert args[4] == "0"
+        assert args[5] == "1"
+        assert args[6] == "1"
+    } else {
+        assert false
+    }
+}
+
+test "recovery output parses steps, info, raw output and errors" {
+    let out = "@@STEP Move .jj aside\tstep\tok\n@@STEP jj git init --colocate\tjj\tfail\nfatal: init broke\nmore\n@@INFO\tinfo\tRecovered repository\n@@ERR\tCould not move .jj\n@@ERR\tNothing was changed.\n@@RESULT fail\n"
+    let (entries, err) = recovery_parse_output(out)
+    assert entries.len() == 3
+    assert entries[0].label == "Move .jj aside"
+    assert entries[0].ok
+    assert entries[1].kind == "jj"
+    assert !entries[1].ok
+    assert entries[1].output == "fatal: init broke\nmore"
+    assert entries[2].kind == "info"
+    assert entries[2].label == "Recovered repository"
+    assert err == "Could not move .jj\nNothing was changed."
+    assert recovery_unreported_error(err, entries) == "Could not move .jj\nNothing was changed."
+}
+
+test "a successful broken recovery logs the steps and returns to the repository" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: true, has_git: false }
+    let _ = recovery_show_broken(mut s, info)
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    s.outbox.clear()
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    let out = "@@STEP Move .jj and .git aside\tstep\tok\n@@STEP jj git init --colocate\tjj\tok\n@@STEP Back up old metadata\tstep\tok\n.jj/kajji-backups/1/\n@@STEP Check new repository\tstep\tok\n@@INFO\tinfo\tRecovered repository. Old metadata is in .jj/kajji-backups/1\n@@RESULT ok\n"
+    recovery_ran(mut s, "recovery.broken", true, out, "")
+    assert !s.recovery.running
+    assert s.recovery.log.len() == 5
+    assert s.switch_repo == "/work/repo"
+    assert s.quit
+}
+
+test "a failed broken recovery shows the log and error, and esc goes back" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: false, has_git: true }
+    let _ = recovery_show_broken(mut s, info)
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    s.outbox.clear()
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    let out = "@@STEP jj git init --colocate\tjj\tfail\nCould not lock\n@@STEP Restore old metadata\tstep\tok\n@@ERR\tCould not lock\n@@ERR\tNothing was changed.\n@@RESULT fail\n"
+    recovery_ran(mut s, "recovery.broken", false, out, "")
+    assert !s.recovery.running
+    assert !s.quit
+    assert s.recovery.recovery_error == "Could not lock\nNothing was changed."
+    assert s.recovery.log.len() == 2
+    assert recovery_show_log(s)
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => recovery_draw(s, mut v) }
+    assert app.contains("Recovery failed")
+    assert app.contains("Could not lock")
+    assert app.contains("Nothing was changed.")
+    assert app.contains("esc back")
+    // Lines already in the failing step output are not repeated as unreported error.
+    assert recovery_unreported_error("Could not lock\nNothing was changed.", s.recovery.log) == "Nothing was changed."
+    assert recovery_unreported_error("Could not lock", s.recovery.log) == ""
+
+    // Esc leaves the log for the choices, keeping the selections.
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ESCAPE), b"")
+    assert s.recovery.recovery_error.is_empty()
+    assert s.recovery.focus == 1
+    assert recovery_draw_contains(s, "Broken repository metadata")
+
+    // A failed run with no structured error falls back to stderr, then a generic message.
+    let s2 = recovery_test_state()
+    let info2 = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: false, has_git: true }
+    let _ = recovery_show_broken(mut s2, info2)
+    let _ = recovery_event(mut s2, recovery_test_key(terminal.KEY_ENTER), b"")
+    let _ = recovery_event(mut s2, recovery_test_key(terminal.KEY_ENTER), b"")
+    recovery_ran(mut s2, "recovery.broken", false, "", "raw failure\n")
+    assert s2.recovery.recovery_error == "raw failure"
+    let s3 = recovery_test_state()
+    let _ = recovery_show_broken(mut s3, info2)
+    let _ = recovery_event(mut s3, recovery_test_key(terminal.KEY_ENTER), b"")
+    let _ = recovery_event(mut s3, recovery_test_key(terminal.KEY_ENTER), b"")
+    recovery_ran(mut s3, "recovery.broken", false, "", "")
+    assert s3.recovery.recovery_error == "Repository recovery failed"
+}
+
+test "broken metadata marker checks inspect .jj and .git directories" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let base = "/tmp/kajji-blood-recovery-markers"
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/healthy/.jj/repo/store")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.write_text("${base}/healthy/.jj/repo/store/type", "local")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/broken/.jj/repo")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/workspace/.jj")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.write_text("${base}/workspace/.jj/repo", "/main/.jj/repo")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/broken/.git")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/healthy/.git")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = try {
+            std.sys.write_text("${base}/healthy/.git/HEAD", "ref: refs/heads/main")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+
+        assert !recovery_has_broken_jj_marker("${base}/healthy")
+        assert recovery_has_broken_jj_marker("${base}/broken")
+        assert !recovery_has_broken_jj_marker("${base}/workspace")
+        assert !recovery_git_healthy("${base}/broken")
+        assert recovery_has_broken_git_marker("${base}/broken")
+        assert recovery_git_healthy("${base}/healthy")
+        assert !recovery_has_broken_git_marker("${base}/healthy")
+
+        let resolved = try {
+            std.path.resolve(base)?
+        } catch {
+            std.sys.IoError { .. } => base.clone(),
+        }
+        // With jj root failing, a parent directory holding .jj is inspected.
+        let info = recovery_inspect_dir("${base}/broken", false, "")
+        assert info.broken_jj
+        assert info.broken_git
+        assert !info.has_git
+        assert info.path == "${resolved}/broken"
+
+        let healthy = recovery_inspect_dir("${base}/healthy", true, "${resolved}/healthy")
+        assert !healthy.broken_jj
+        assert !healthy.broken_git
+        assert healthy.has_git
+        assert healthy.path == "${resolved}/healthy"
+
+        // A child of a broken repository finds the metadata root above it.
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/broken/sub/dir")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let up = recovery_inspect_dir("${base}/broken/sub/dir", false, "")
+        assert up.path == "${resolved}/broken"
+        assert up.broken_jj
+
+        // A secondary worktree `.git` file counts as healthy git metadata.
+        let _ = try {
+            std.sys.write_text("${base}/healthy/.git-file", "gitdir: x")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "recovery_show_broken ignores healthy directories" {
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: false, broken_git: false, has_git: false }
+    assert !recovery_show_broken(mut s, info)
+    assert s.screen == AppScreen.Main
+    assert s.recovery.kind == RecoveryKind.None
+}
+
+test "the embedded recovery script has the expected steps and shell variables" {
+    // The script is embedded in the recovery request; check its key steps and escaping.
+    let s = recovery_test_state()
+    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: true, has_git: false }
+    let _ = recovery_show_broken(mut s, info)
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
+    if s.outbox[0] is Req.Run { args, .. } {
+        let script = args[1].clone()
+        assert script.contains("jj git init --colocate")
+        assert script.contains("kajji-backups")
+        assert script.contains("Nothing was changed.")
+        assert script.contains("Delete old metadata")
+        assert script.contains("@@RESULT")
+        assert !script.contains("$$$$mode")
+        assert script.contains("$$mode")
+    } else {
+        assert false
+    }
+}

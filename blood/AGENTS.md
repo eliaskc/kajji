@@ -156,6 +156,9 @@ Keys in tests: `terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRES
 | `files_view.blood`, `file_tree.blood` | The files layout (`enter` on a revision) and opening files in the editor |
 | `filter_bar.blood` | The `/` input row at the bottom of the revisions and bookmarks panels |
 | `start_screen.blood`, `empty_state.blood` | The wave screen outside a repository, the animation on an empty revision, and the animation ticker |
+| `structural.blood` | The Difftastic diff engine: running `difft`, parsing its JSON, turning it into `DiffFile`s |
+| `wave.blood`, `recovery_screen.blood`, `whats_new.blood` | The shared wave background, the screen for a broken or stale repository, the release notes screen |
+| `cli.blood`, `cli_*.blood` | The subcommands (`changes`, `comment`, `uninstall`), dispatched at the top of `main` |
 | `auto_refresh.blood` | Reloading when files or jj operations change outside the app |
 | `config.blood` | The config file: theme mode, keybind overrides |
 

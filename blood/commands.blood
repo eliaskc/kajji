@@ -107,6 +107,7 @@ pub fn commands() -> Vec<Command> {
         cmd(.ScrollRight, "l,right", "scroll right", .Detail),
         cmd_hint(.ToggleDiffStyle, "v", "diff view", .Detail),
         cmd_hint(.ToggleDiffWrap, "w", "wrap", .Detail),
+        cmd_hint(.CycleDiffEngine, "-", "diff engine", .Detail),
         cmd_hint(.PrevHunk, "[", "previous hunk", .Detail),
         cmd_hint(.NextHunk, "]", "next hunk", .Detail),
         cmd_hint(.PrevFile, "{", "previous file", .Detail),
@@ -127,6 +128,7 @@ pub fn commands() -> Vec<Command> {
         cmd(.FocusDetail, "3", "focus detail panel", .Global),
         cmd(.FocusCommandLog, "4", "command log", .Global),
         cmd(.Palette, "ctrl+p,?", "commands", .Global),
+        cmd(.CycleDiffEngineGlobal, "ctrl+e", "diff engine", .Global),
         cmd(.Refresh, "ctrl+r", "refresh", .Global),
         cmd(.OpenRecent, "ctrl+o", "switch repo", .Global),
         cmd(.ToggleFocusMode, "ctrl+x", "layout", .Global),
@@ -199,6 +201,8 @@ priv fn command_keybind_name(act: Act) -> str {
     else if act == Act.ToggleFileTree { "toggle_file_tree" }
     else if act == Act.ToggleDiffStyle { "toggle_diff_style" }
     else if act == Act.ToggleDiffWrap { "toggle_diff_wrap" }
+    else if act == Act.CycleDiffEngine { "cycle_diff_engine" }
+    else if act == Act.CycleDiffEngineGlobal { "cycle_diff_engine_global" }
     else if act == Act.ScrollLeft { "diff_scroll_left" }
     else if act == Act.ScrollRight { "diff_scroll_right" }
     else if act == Act.PrevHunk { "nav_prev_hunk" }

@@ -103,7 +103,7 @@ pub enum LineKind {
 
 /// One line of a hunk. `old_no` and `new_no` are 1-based line numbers, 0 on the side the line
 /// isn't on. `emph_len > 0` marks bytes `emph_off..emph_off + emph_len` of `text` as the part
-/// that changed within the line.
+/// that changed within the line. `emph` holds the structural engine's emphasis spans when set.
 pub struct DiffLine {
     kind: LineKind = LineKind.Context
     old_no: u32 = 0
@@ -111,6 +111,17 @@ pub struct DiffLine {
     text: str = ""
     emph_off: u32 = 0
     emph_len: u32 = 0
+    emph: Vec<DiffEmph> = []
+    /// Structural engine: a left-side context line kept for split view only, skipped in unified.
+    hidden: bool = false
+}
+
+/// One pre-aligned split-view row of a structural hunk: indices into `Hunk.lines`, -1 for a
+/// missing side.
+@derive(Copy, Eq, Show)
+pub struct HunkRow {
+    left: i64 = -1
+    right: i64 = -1
 }
 
 pub struct Hunk {
@@ -121,6 +132,10 @@ pub struct Hunk {
     /// The text after the second `@@`, often the enclosing function.
     header: str = ""
     lines: Vec<DiffLine> = []
+    /// True when the hunk came from the structural (Difftastic) engine.
+    structural: bool = false
+    /// Split-view alignment precomputed by the structural engine; empty for textual hunks.
+    aligned: Vec<HunkRow> = []
 }
 
 /// One file of a diff.

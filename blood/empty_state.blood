@@ -148,7 +148,7 @@ priv fn empty_state_row(
 /// Whether the detail panel is currently showing the animated empty-revision state. Kept in step
 /// with `detail_draw` so the app only runs the animation ticker while it is on screen.
 pub fn empty_state_visible(s: State) -> bool {
-    if s.start_screen { return false }
+    if s.screen != AppScreen.Main { return false }
     if !s.detail_error.is_empty() || s.detail.rev.is_empty() || s.detail_loading { return false }
     if s.detail.files.len() != 0 { return false }
     s.layout.detail.h > 1

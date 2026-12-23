@@ -1,0 +1,234 @@
+/// `kajji changes`: list revisions with addressable hunk IDs, optionally as JSON or with the
+/// unified diff of every hunk.
+namespace kajji
+
+pub struct CliChangesHunk {
+    id: str = ""
+    old_start: u64 = 0
+    old_count: u64 = 0
+    new_start: u64 = 0
+    new_count: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+    diff: Option<str> = .None
+}
+
+pub struct CliChangesFile {
+    path: str = ""
+    status: FileStatus = FileStatus.Modified
+    binary: bool = false
+    hunks: Vec<CliChangesHunk> = []
+}
+
+pub struct CliChangesRevision {
+    change_id: str = ""
+    commit_id: str = ""
+    description: str = ""
+    files: Vec<CliChangesFile> = []
+}
+
+pub fn cli_format_line_range(old_start: u64, old_count: u64, new_start: u64, new_count: u64) -> str {
+    let use_new = new_count > 0
+    let start = if use_new { new_start } else { old_start }
+    let count = if use_new { new_count } else { old_count }
+    let span = if count > 1 { count } else { 1 }
+    let end = std.num.max(start, start + span - 1)
+    "${start}-${end}"
+}
+
+pub fn cli_changes_status_name(status: FileStatus) -> str {
+    match status {
+        FileStatus.Added => "added",
+        FileStatus.Deleted => "deleted",
+        FileStatus.Renamed => "renamed",
+        FileStatus.Modified => "modified",
+        FileStatus.Copied => "modified",
+    }
+}
+
+pub fn cli_changes_indicator(status: FileStatus) -> str {
+    match status {
+        FileStatus.Added => "A",
+        FileStatus.Deleted => "D",
+        FileStatus.Renamed => "R",
+        FileStatus.Modified => "M",
+        FileStatus.Copied => "M",
+    }
+}
+
+/// `@pierre/diffs`' `buildHunkDiff` as used by the `changes --diff` command.
+pub fn cli_build_hunk_diff(file: CliDiffFile, hunk: CliHunk) -> str {
+    let out = "@@ -${hunk.old_start},${hunk.deleted} +${hunk.new_start},${hunk.added} @@"
+    if !hunk.header.is_empty() {
+        out.push(" ")
+        out.push(hunk.header)
+    }
+    for content in hunk.content {
+        if content.kind == CliContentKind.Context {
+            for i in 0..content.lines {
+                let idx = content.addition_index + i
+                let line = if idx < file.addition_lines.len() { file.addition_lines[idx].clone() } else { "" }
+                out.push("\n ")
+                out.push(line)
+            }
+            continue
+        }
+        for i in 0..content.deletions {
+            let idx = content.deletion_index + i
+            let line = if idx < file.deletion_lines.len() { file.deletion_lines[idx].clone() } else { "" }
+            out.push("\n-")
+            out.push(line)
+        }
+        for i in 0..content.additions {
+            let idx = content.addition_index + i
+            let line = if idx < file.addition_lines.len() { file.addition_lines[idx].clone() } else { "" }
+            out.push("\n+")
+            out.push(line)
+        }
+    }
+    out
+}
+
+pub fn cli_changes_json(revisions: Vec<CliChangesRevision>) -> CliJson {
+    let rev_values: Vec<CliJson> = []
+    for rev in revisions {
+        let rev_obj = cli_json_obj()
+        cli_json_add_str(mut rev_obj, "changeId", rev.change_id)
+        cli_json_add_str(mut rev_obj, "commitId", rev.commit_id)
+        cli_json_add_str(mut rev_obj, "description", rev.description)
+        let file_values: Vec<CliJson> = []
+        for file in rev.files {
+            let file_obj = cli_json_obj()
+            cli_json_add_str(mut file_obj, "path", file.path)
+            cli_json_add_str(mut file_obj, "status", cli_changes_status_name(file.status))
+            cli_json_add_bool(mut file_obj, "isBinary", file.binary)
+            let hunk_values: Vec<CliJson> = []
+            for hunk in file.hunks {
+                let hunk_obj = cli_json_obj()
+                cli_json_add_str(mut hunk_obj, "id", hunk.id.clone())
+                cli_json_add_num(mut hunk_obj, "oldStart", hunk.old_start)
+                cli_json_add_num(mut hunk_obj, "oldCount", hunk.old_count)
+                cli_json_add_num(mut hunk_obj, "newStart", hunk.new_start)
+                cli_json_add_num(mut hunk_obj, "newCount", hunk.new_count)
+                cli_json_add_num(mut hunk_obj, "added", hunk.added)
+                cli_json_add_num(mut hunk_obj, "removed", hunk.removed)
+                if hunk.diff is .Some(text) {
+                    let diff_text = match hunk.diff {
+                        .Some(t) => t,
+                        .None => "",
+                    }
+                    cli_json_add_str(mut hunk_obj, "diff", diff_text)
+                }
+                hunk_values.push(CliJson.Obj { obj: hunk_obj })
+            }
+            cli_json_add_arr(mut file_obj, "hunks", hunk_values)
+            file_values.push(CliJson.Obj { obj: file_obj })
+        }
+        cli_json_add_arr(mut rev_obj, "files", file_values)
+        rev_values.push(CliJson.Obj { obj: rev_obj })
+    }
+    let root = cli_json_obj()
+    cli_json_add_arr(mut root, "revisions", rev_values)
+    CliJson.Obj { obj: root }
+}
+
+pub fn cli_changes_text(revisions: Vec<CliChangesRevision>, with_diff: bool) -> str {
+    if revisions.len() == 0 { return "No changes found\n" }
+    let out = ""
+    for rev in revisions {
+        out.push("${rev.change_id} - \"${rev.description}\"\n")
+        for file in rev.files {
+            out.push("  ${file.path} (${cli_changes_indicator(file.status)})\n")
+            for hunk in file.hunks {
+                let range = cli_format_line_range(hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count)
+                out.push("    ${hunk.id}  lines ${range}   +${hunk.added} -${hunk.removed}\n")
+                if with_diff {
+                    if hunk.diff is .Some(text) {
+                        let diff_text = match hunk.diff {
+                            .Some(t) => t,
+                            .None => "",
+                        }
+                        for line in diff_text.split("\n") {
+                            out.push("      ${line}\n")
+                        }
+                    }
+                }
+            }
+        }
+        if revisions.len() > 1 {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn cli_changes_build(revisions: Vec<CliRevision>, with_diff: bool, mut status: CliStatus) -> Option<Vec<CliChangesRevision>> needs { std.sys.Process } {
+    let output: Vec<CliChangesRevision> = []
+    for rev in revisions {
+        let diff_text = match cli_jj_diff(rev.commit_id, mut status) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        let files = cli_diff_parse(diff_text)
+        let mut_hunk_counter: u64 = 0
+        let file_outputs: Vec<CliChangesFile> = []
+        for file in files {
+            let hunks: Vec<CliChangesHunk> = []
+            for hunk in file.hunks {
+                mut_hunk_counter += 1
+                let diff: Option<str> = if with_diff { .Some(cli_build_hunk_diff(file, hunk)) } else { .None }
+                hunks.push(CliChangesHunk {
+                    id: "h${mut_hunk_counter}",
+                    old_start: hunk.old_start,
+                    old_count: hunk.deleted,
+                    new_start: hunk.new_start,
+                    new_count: hunk.added,
+                    added: hunk.new_count,
+                    removed: hunk.old_count,
+                    diff,
+                })
+            }
+            file_outputs.push(CliChangesFile {
+                path: file.path.clone(),
+                status: file.status,
+                binary: file.binary,
+                hunks,
+            })
+        }
+        output.push(CliChangesRevision {
+            change_id: rev.change_id.clone(),
+            commit_id: rev.commit_id.clone(),
+            description: rev.description.clone(),
+            files: file_outputs,
+        })
+    }
+    .Some(output)
+}
+
+pub fn cli_changes_run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let defs: Vec<CliOptionDef> = [
+        cli_option_string("revisions", "r", .Some("@")),
+        cli_option_bool_absent("json", ""),
+        cli_option_bool_absent("diff", ""),
+    ]
+    let parsed = cli_parse_args(args, defs)
+    let revset = cli_value_or(cli_parsed_get(parsed, "revisions"), "@")
+    let as_json = cli_parsed_flag(parsed, "json")
+    let with_diff = cli_parsed_flag(parsed, "diff")
+    let status = CliStatus {}
+    let revisions = match cli_jj_revisions(revset, mut status) {
+        .Some(v) => v,
+        .None => return cli_report_status(status),
+    }
+    let output = match cli_changes_build(revisions, with_diff, mut status) {
+        .Some(v) => v,
+        .None => return cli_report_status(status),
+    }
+    if as_json {
+        cli_out(cli_json_pretty(cli_changes_json(output)))
+        cli_out("\n")
+        return 0
+    }
+    cli_out(cli_changes_text(output, with_diff))
+    0
+}

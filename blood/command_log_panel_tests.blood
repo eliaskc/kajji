@@ -128,3 +128,20 @@ test "a command runs lit in the log, then stays lit briefly and fades" {
     assert failed.s == "$$ jj new zz  [failed]"
     assert failed.spans[0].fg == pal.error
 }
+
+test "a running command's output appears line by line" {
+    let s = test_state()
+    s.run_op(["git", "fetch"])
+    let _ = app_update(mut s, Msg.OpOutput { command: "jj git fetch", lines: [text_plain("Fetching from origin")] })
+    let _ = app_update(mut s, Msg.OpOutput { command: "jj other", lines: [text_plain("not mine")] })
+    assert s.command_log[0].running
+    assert s.command_log[0].output.len() == 1
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Fetching from origin")
+    assert !app.contains("not mine")
+    // The final answer replaces the streamed lines instead of adding to them.
+    op_done(mut s, CmdEntry { command: "jj git fetch", ok: true, output: [text_plain("Fetching from origin"), text_plain("Nothing changed.")] })
+    assert s.command_log.len() == 1
+    assert s.command_log[0].output.len() == 2
+}

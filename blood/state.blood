@@ -1,6 +1,15 @@
 /// The whole app state, the messages that change it and the requests the worker serves.
 namespace kajji
 
+/// Which full-screen view is showing above the wave background, if any.
+@derive(Copy, Eq, Show)
+pub enum AppScreen {
+    Main
+    Start
+    Recovery
+    WhatsNew
+}
+
 @derive(Copy, Eq, Show)
 pub enum Focus {
     Log
@@ -98,6 +107,8 @@ pub enum Act {
     ToggleFileTree
     ToggleDiffStyle
     ToggleDiffWrap
+    CycleDiffEngine
+    CycleDiffEngineGlobal
     ScrollLeft
     ScrollRight
     PrevHunk
@@ -318,6 +329,10 @@ pub struct State {
     diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
     /// `diff.autoSwitchWidth`: switch to split when the effective panel width reaches it.
     diff_auto_switch_width: u64 = 120
+    /// `diff.engine`: textual or structural (jj-formatter falls back to textual here).
+    diff_engine: ConfigDiffEngine = ConfigDiffEngine.Textual
+    /// True once the missing-difft command log entry was added.
+    difft_missing_notified: bool = false
     /// Cached row layout and measurements of `detail`.
     detail_cache: DetailRowCache = DetailRowCache {}
 
@@ -361,10 +376,15 @@ pub struct State {
     /// True once `main` started the background PR fetch; tests leave it off.
     github_prs_enabled: bool = false
 
-    /// True while the startup screen replaces the panels (the directory is not a jj repo).
-    start_screen: bool = false
+    /// Which full-screen view replaces the panels: the main app, start screen, recovery screen
+    /// or what's-new screen.
+    screen: AppScreen = AppScreen.Main
     /// What the startup screen shows: recent repositories, selection and init details.
     start: StartState = StartState {}
+    /// The recovery screen's error, broken-metadata choices and recovery log.
+    recovery: RecoveryState = RecoveryState {}
+    /// The what's-new screen's parsed changes, scroll position and confirmation state.
+    whats: WhatsNewState = WhatsNewState {}
     /// Animation clock in milliseconds since `anim_origin_ns`, and its monotonic origin.
     anim_ms: u64 = 0
     anim_origin_ns: u64 = 0
@@ -413,9 +433,11 @@ pub enum Msg {
     BookmarksLoaded { all: bool, quick: bool, seq: u64, bookmarks: Vec<Bookmark> }
     OplogLoaded { ops: Vec<OpEntry>, more: bool }
     FilesLoaded { rev: str, files: Vec<FileChange> }
-    DetailLoaded { gen: u64, detail: Detail, error: str }
+    DetailLoaded { gen: u64, detail: Detail, error: str, difft_missing: bool = false }
     /// A command that changes the repository finished.
     OpDone { entry: CmdEntry }
+    /// More lines printed by the command that is still running.
+    OpOutput { command: str, lines: Vec<Text> }
     /// The answer to `Req.Run`.
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
     /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
@@ -449,8 +471,9 @@ pub enum Req {
     Oplog { limit: u64 }
     Files { rev: str }
     /// `path` is "" for the whole revision. `from` diffs from that revision instead of the
-    /// revision's parent, for comparing a bookmark with its origin copy.
-    Detail { gen: u64, rev: str, path: str, from: str }
+    /// revision's parent, for comparing a bookmark with its origin copy. `engine` picks the
+    /// diff engine the worker builds the detail with.
+    Detail { gen: u64, rev: str, path: str, from: str, engine: ConfigDiffEngine = ConfigDiffEngine.Textual }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
     Op { command: str, args: Vec<str> }
     /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
@@ -588,7 +611,7 @@ pub fn State.request_detail(mut s: State, force: bool) {
     s.detail_error = ""
     s.detail_gen += 1
     s.detail_loading = true
-    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from })
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from, engine: s.diff_engine })
 }
 
 /// Asks for the working copy's diff without waiting for the log, so both arrive together when
@@ -599,7 +622,7 @@ pub fn State.request_start_detail(mut s: State) {
     s.detail_from = ""
     s.detail_gen += 1
     s.detail_loading = true
-    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "" })
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "", engine: s.diff_engine })
 }
 
 /// Reloads the diff when it shows an older commit of the selected revision than the log has.

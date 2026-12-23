@@ -1,0 +1,609 @@
+namespace kajji
+
+priv fn structural_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn structural_test_change(start: u64, end: u64, content: str) -> StructuralChange {
+    StructuralChange { start, end, content: content.clone() }
+}
+
+priv fn structural_test_side(line_number: u64, move changes: Vec<StructuralChange>) -> StructuralSide {
+    StructuralSide { line_number, changes }
+}
+
+priv fn structural_test_line(
+    has_lhs: bool,
+    move lhs: StructuralSide,
+    has_rhs: bool,
+    move rhs: StructuralSide,
+) -> StructuralLine {
+    StructuralLine { has_lhs, lhs, has_rhs, rhs }
+}
+
+priv fn structural_test_file(name: str) -> DiffFile {
+    DiffFile {
+        path: name.clone(),
+        old_path: "",
+        status: FileStatus.Modified,
+        binary: false,
+        adds: 1,
+        dels: 1,
+        hunks: [],
+    }
+}
+
+priv fn structural_test_structural(move result: StructuralFlattenResult) -> DiffFile {
+    match move result {
+        .Structural { file } => file,
+        _ => {
+            assert false
+            DiffFile {}
+        },
+    }
+}
+
+priv fn structural_test_emph_texts(line: DiffLine) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in line.emph {
+        let a = e.off.to_u64()
+        let b = a + e.len.to_u64()
+        assert b <= line.text.len()
+        let piece: view str = line.text[a..b]
+        out.push(piece.to_owned())
+    }
+    out
+}
+
+// Real `difft --display json` output (Difftastic 0.72.0) for one changed TypeScript file.
+priv fn structural_test_real_json() -> str {
+    r#"[{"aligned_lines":[[0,0],[1,1],[2,2]],"chunks":[[{"lhs":{"line_number":0,"changes":[{"start":17,"end":18,"content":"\"","highlight":"string"},{"start":18,"end":23,"content":"hello","highlight":"string"},{"start":23,"end":24,"content":"\"","highlight":"string"}]},"rhs":{"line_number":0,"changes":[{"start":17,"end":18,"content":"\"","highlight":"string"},{"start":18,"end":23,"content":"hello","highlight":"string"},{"start":24,"end":29,"content":"world","highlight":"string"},{"start":29,"end":30,"content":"\"","highlight":"string"}]}},{"lhs":{"line_number":1,"changes":[{"start":10,"end":11,"content":"1","highlight":"normal"}]},"rhs":{"line_number":1,"changes":[{"start":11,"end":12,"content":"2","highlight":"normal"}]}}]],"language":"TypeScript","path":"src/a.ts","status":"changed"}]
+"#
+}
+
+test "structural parses real difft JSON" {
+    let parsed = structural_parse_difft(structural_test_real_json())
+    assert parsed is .Some(_)
+    let files = parsed ?? []
+    assert files.len() == 1
+    let f = files[0]
+    assert f.path == "src/a.ts"
+    assert f.language == "TypeScript"
+    assert f.status == StructuralStatus.Changed
+    assert f.has_aligned && f.aligned_lines.len() == 3
+    assert f.aligned_lines[0].old == 0 && f.aligned_lines[0].new == 0
+    assert f.aligned_lines[2].old == 2 && f.aligned_lines[2].new == 2
+    assert f.has_chunks && f.chunks.len() == 1
+    assert f.chunks[0].len() == 2
+    let first = f.chunks[0][0]
+    assert first.has_lhs && first.has_rhs
+    assert first.lhs.line_number == 0
+    assert first.lhs.changes.len() == 3
+    assert first.lhs.changes[0].start == 17 && first.lhs.changes[0].end == 18
+    assert first.lhs.changes[0].content == "\""
+    assert first.rhs.changes.len() == 4
+    assert first.rhs.changes[2].start == 24 && first.rhs.changes[2].content == "world"
+}
+
+test "structural JSON parser rejects malformed or unexpected shapes" {
+    assert structural_parse_difft("not json") is .None
+    assert structural_parse_difft("{}") is .None
+    assert structural_parse_difft("[{}]") is .None
+    assert structural_parse_difft(r#"[{"path":"a","language":"Text","status":"weird"}]"#) is .None
+    assert structural_parse_difft(r#"[{"language":"Text","status":"changed"}]"#) is .None
+    // Unknown extra fields such as "highlight" are ignored, like the zod schema strips them.
+    let ok = structural_parse_difft(r#"[{"path":"a","language":"Text","status":"unchanged","extra":1}]"#)
+    assert ok is .Some(_)
+    let xs = ok ?? []
+    assert xs.len() == 1 && xs[0].status == StructuralStatus.Unchanged
+    // A malformed aligned tuple invalidates the whole output.
+    assert structural_parse_difft(r#"[{"path":"a","language":"Text","status":"changed","aligned_lines":[[0]]}]"#) is .None
+    assert structural_parse_difft(r#"[{"path":"a","language":"Text","status":"changed","aligned_lines":[[0,"x"]]}]"#) is .None
+    // Missing required change fields invalidate the whole output.
+    assert structural_parse_difft(r#"[{"path":"a","language":"Text","status":"changed","chunks":[[{"lhs":{"line_number":0,"changes":[{"start":0}]}}]]}]"#) is .None
+}
+
+test "structural flattens real difft JSON with alignment, context and emphasis" {
+    let old = "const greeting = \"hello\"\nconst n = 1\n"
+    let new = "const greeting = \"hello world\"\nconst n  = 2\n"
+    let parsed = structural_parse_difft(structural_test_real_json()) ?? []
+    let file = structural_test_file("src/a.ts")
+    let flattened = structural_test_structural(structural_flatten_file(file, old, new, parsed[0]))
+    assert flattened.adds == 1 && flattened.dels == 1
+    assert flattened.hunks.len() == 1
+    let h = flattened.hunks[0]
+    assert h.structural
+    assert h.old_start == 1 && h.old_count == 3
+    assert h.new_start == 1 && h.new_count == 3
+    assert h.lines.len() == 5
+    assert h.aligned.len() == 3
+    // Pair 0: changed string atom, both sides shown in unified order.
+    assert h.lines[0].kind == LineKind.Del && h.lines[0].old_no == 1
+    assert h.lines[0].text == "const greeting = \"hello\""
+    assert h.lines[1].kind == LineKind.Add && h.lines[1].new_no == 1
+    assert h.lines[1].text == "const greeting = \"hello world\""
+    assert structural_test_emph_texts(h.lines[0]) == ["\"hello\""]
+    // Difftastic marks both string atoms as changed; the unchanged space splits the spans.
+    assert structural_test_emph_texts(h.lines[1]) == ["\"hello", "world\""]
+    // Pair 1: single-token change.
+    assert h.lines[2].kind == LineKind.Del && h.lines[2].old_no == 2
+    assert h.lines[3].kind == LineKind.Add && h.lines[3].new_no == 2
+    assert structural_test_emph_texts(h.lines[2]) == ["1"]
+    assert structural_test_emph_texts(h.lines[3]) == ["2"]
+    // Pair 2: identical trailing empty line is neutral context used by both sides.
+    assert h.lines[4].kind == LineKind.Context && h.lines[4].old_no == 3 && h.lines[4].new_no == 3
+    assert h.aligned[0].left == 0 && h.aligned[0].right == 1
+    assert h.aligned[1].left == 2 && h.aligned[1].right == 3
+    assert h.aligned[2].left == 4 && h.aligned[2].right == 4
+}
+
+test "structural keeps matched syntax neutral and emphasizes partial changes" {
+    let old_lines = [
+        "            diagnosticsLog(success ? \"info\" : \"error\", \"jj command finished\", {",
+        "                command: \"jj git fetch\",",
+    ]
+    let new_lines = [
+        "        diagnosticsLog(success ? \"info\" : \"error\", \"jj command finished\", {",
+        "            command: result.command,",
+    ]
+    let old_text = old_lines[1].clone()
+    let new_text = new_lines[1].clone()
+    let old_at = old_text.find("\"jj git fetch\"") ?? 0
+    let new_at = new_text.find("result.command") ?? 0
+    let result = StructuralFile {
+        path: "client.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [
+            StructuralAlign { old: 0, new: 0 },
+            StructuralAlign { old: 1, new: 1 },
+        ],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(1, [
+                        structural_test_change(old_at, old_at + "\"jj git fetch\"".len(), "\"jj git fetch\""),
+                    ]),
+                    true,
+                    structural_test_side(1, [
+                        structural_test_change(new_at, new_at + "result.command".len(), "result.command"),
+                    ]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_file("client.ts")
+    let old_first = old_lines[0].clone()
+    let new_first = new_lines[0].clone()
+    let old_content = "${old_first}\n${old_text}"
+    let new_content = "${new_first}\n${new_text}"
+    let flattened = structural_test_structural(
+        structural_flatten_file(file, old_content, new_content, result),
+    )
+    let h = flattened.hunks[0]
+    // Reindented, structurally unchanged pair: the left side is kept for split view only
+    // (hidden from unified), and unified shows the new side once as context.
+    assert h.lines[0].kind == LineKind.Context && h.lines[0].hidden
+    assert h.lines[0].text == old_lines[0]
+    assert h.lines[1].kind == LineKind.Context && !h.lines[1].hidden
+    assert h.lines[1].text == new_lines[0]
+    assert h.lines[1].emph.len() == 0
+    // Split view keeps both sides of the reindented pair as neutral context.
+    assert h.aligned[0].left == 0 && h.aligned[0].right == 1
+    // Changed line below is deletion then addition with structural emphasis.
+    assert h.lines[2].kind == LineKind.Del
+    assert structural_test_emph_texts(h.lines[2]) == ["\"jj git fetch\""]
+    assert h.lines[3].kind == LineKind.Add
+    assert structural_test_emph_texts(h.lines[3]) == ["result.command"]
+    assert h.aligned[1].left == 2 && h.aligned[1].right == 3
+}
+
+test "structural does not emphasize one-sided additions" {
+    let content = "const added = true"
+    let result = StructuralFile {
+        path: "added.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [StructuralAlign { old: -1, new: 0 }],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    false,
+                    StructuralSide {},
+                    true,
+                    structural_test_side(0, [
+                        structural_test_change(0, content.len(), content),
+                    ]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_file("added.ts")
+    let flattened = structural_test_structural(structural_flatten_file(file, "", content, result))
+    let h = flattened.hunks[0]
+    assert h.lines[0].kind == LineKind.Add
+    assert h.lines[0].emph.len() == 0
+    assert h.aligned[0].left == -1 && h.aligned[0].right == 0
+}
+
+test "structural does not emphasize fully novel aligned lines" {
+    let old = "\n// old comment"
+    let new = "const wordDiff = props.row.wordDiff\nconst emphasisType = added"
+    let old_a = "// old comment"
+    let new_a = "const wordDiff = props.row.wordDiff"
+    let new_b = "const emphasisType = added"
+    let result = StructuralFile {
+        path: "filled-alignment.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [
+            StructuralAlign { old: 0, new: 0 },
+            StructuralAlign { old: 1, new: 1 },
+        ],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(0, []),
+                    true,
+                    structural_test_side(0, [structural_test_change(0, new_a.len(), new_a)]),
+                ),
+                structural_test_line(
+                    true,
+                    structural_test_side(1, [structural_test_change(0, old_a.len(), old_a)]),
+                    true,
+                    structural_test_side(1, [structural_test_change(0, new_b.len(), new_b)]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_file("filled-alignment.ts")
+    let flattened = structural_test_structural(structural_flatten_file(file, old, new, result))
+    for h in flattened.hunks {
+        for l in h.lines {
+            assert l.emph.len() == 0
+        }
+    }
+}
+
+test "structural demotes identical lines inside changed string atoms to context" {
+    let old = "const sql = `\n  id TEXT,\n  channel TEXT CHECK,\n`"
+    let new = "const sql = `\n  id TEXT,\n  channel TEXT,\n`"
+    let old_lines = old.split("\n")
+    let new_lines = new.split("\n")
+    let chunk: Vec<StructuralLine> = []
+    for i in 0..4u64 {
+        let old_text = old_lines[i].clone()
+        let new_text = new_lines[i].clone()
+        chunk.push(structural_test_line(
+            true,
+            structural_test_side(i, [structural_test_change(0, old_text.len(), old_text)]),
+            true,
+            structural_test_side(i, [structural_test_change(0, new_text.len(), new_text)]),
+        ))
+    }
+    let result = StructuralFile {
+        path: "atom.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [
+            StructuralAlign { old: 0, new: 0 },
+            StructuralAlign { old: 1, new: 1 },
+            StructuralAlign { old: 2, new: 2 },
+            StructuralAlign { old: 3, new: 3 },
+        ],
+        has_chunks: true,
+        chunks: [chunk],
+    }
+    let file = structural_test_file("atom.ts")
+    let flattened = structural_test_structural(structural_flatten_file(file, old, new, result))
+    let changed: Vec<(LineKind, str)> = []
+    let context: Vec<str> = []
+    for h in flattened.hunks {
+        for l in h.lines {
+            if l.kind == LineKind.Context {
+                context.push(l.text.clone())
+            } else {
+                changed.push((l.kind, l.text.clone()))
+            }
+        }
+    }
+    assert changed.len() == 2
+    assert changed[0].0 == LineKind.Del && changed[0].1 == "  channel TEXT CHECK,"
+    assert changed[1].0 == LineKind.Add && changed[1].1 == "  channel TEXT,"
+    assert context.len() == 3
+    assert context[0] == "const sql = `"
+    assert context[1] == "  id TEXT,"
+    assert context[2] == "`"
+}
+
+test "structural keeps reindented context visible in split and hidden in unified" {
+    let old_first = "                    old context line"
+    let new_first = "  new context line"
+    let old = "${old_first}\n  changed old\n"
+    let new = "${new_first}\n      changed new\n"
+    let old_b = "  changed old"
+    let new_b = "      changed new"
+    let result = StructuralFile {
+        path: "reindent.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [
+            StructuralAlign { old: 0, new: 0 },
+            StructuralAlign { old: 1, new: 1 },
+        ],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(1, [structural_test_change(0, old_b.len(), old_b)]),
+                    true,
+                    structural_test_side(1, [structural_test_change(0, new_b.len(), new_b)]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_structural(structural_flatten_file(structural_test_file("reindent.ts"), old, new, result))
+    let measure = detail_measure_widths(Detail { rev: "aaaa", files: [file.clone()] })
+    // Unified width ignores the hidden old-left context line; split still measures the left.
+    assert measure.0 == new_first.len()
+    assert measure.1 == old_first.len()
+    let d = Detail { rev: "aaaa", files: [file] }
+    let unified: Vec<DetailRow> = []
+    for r in detail_build_rows(d, false, false, 80) {
+        if r.kind == DetailRowKind.Line { unified.push(r) }
+    }
+    assert unified.len() == 3
+    let split: Vec<DetailRow> = []
+    for r in detail_build_rows(d, true, false, 80) {
+        if r.kind == DetailRowKind.Line { split.push(r) }
+    }
+    assert split.len() == 2
+    // Split row 0 keeps both sides of the reindented context pair.
+    assert split[0].line == 0 && split[0].line_right == 1
+    assert split[0].has_left && split[0].has_right
+    // Split row 1 pairs the changed deletion and addition.
+    assert split[1].line == 2 && split[1].line_right == 3
+    assert split[1].raw_left && split[1].raw_right
+}
+
+test "structural reports formatting-only files without hiding them" {
+    let result = StructuralFile {
+        path: "format.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Unchanged,
+    }
+    let file = structural_test_file("format.ts")
+    let flattened = structural_flatten_file(file, "function f(){return 1}\n", "function f() {\n    return 1\n}\n", result)
+    assert flattened is StructuralFlattenResult.FormattingOnly
+}
+
+test "structural falls back to textual when alignment data is missing" {
+    let result = StructuralFile {
+        path: "created.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Created,
+    }
+    let file = structural_test_file("created.ts")
+    let flattened = structural_flatten_file(file, "", "const a = 1\n", result)
+    assert flattened is StructuralFlattenResult.Textual
+}
+
+test "structural expands tabs consistently across emphasis spans" {
+    let old_raw = "\tconst a = old"
+    let new_raw = "\tconst a = updated"
+    let old_at = old_raw.find("old") ?? 0
+    let new_at = new_raw.find("updated") ?? 0
+    let result = StructuralFile {
+        path: "tabs.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [StructuralAlign { old: 0, new: 0 }],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(0, [structural_test_change(old_at, old_at + 3u64, "old")]),
+                    true,
+                    structural_test_side(0, [structural_test_change(new_at, new_at + 7u64, "updated")]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_file("tabs.ts")
+    let flattened = structural_test_structural(structural_flatten_file(file, old_raw, new_raw, result))
+    let line = flattened.hunks[0].lines[0]
+    assert line.text == "    const a = old"
+    assert line.emph.len() == 1
+    assert line.emph[0].off == 14 && line.emph[0].len == 3
+    let added = flattened.hunks[0].lines[1]
+    assert added.text == "    const a = updated"
+    assert structural_test_emph_texts(added) == ["updated"]
+}
+
+test "structural candidates exclude binary, added and deleted files" {
+    let f = structural_test_file("a.ts")
+    assert structural_candidate(f)
+    f.binary = true
+    assert !structural_candidate(f)
+    f.binary = false
+    f.status = FileStatus.Added
+    assert !structural_candidate(f)
+    f.status = FileStatus.Deleted
+    assert !structural_candidate(f)
+    f.status = FileStatus.Renamed
+    f.old_path = "old.ts"
+    assert structural_candidate(f)
+}
+
+test "structural split rows follow the precomputed alignment" {
+    let old = "a\nb\nc\n"
+    let new = "a\nB\nc\n"
+    let result = StructuralFile {
+        path: "s.txt",
+        language: "Text",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [
+            StructuralAlign { old: 0, new: 0 },
+            StructuralAlign { old: 1, new: 1 },
+            StructuralAlign { old: 2, new: 2 },
+        ],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(1, [structural_test_change(0, 1, "b")]),
+                    true,
+                    structural_test_side(1, [structural_test_change(0, 1, "B")]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_file("s.txt")
+    let f = structural_test_structural(structural_flatten_file(file, old, new, result))
+    let d = Detail { rev: "r", files: [f] }
+    let rows = detail_build_rows(d, true, false, 80)
+    let lines: Vec<DetailRow> = []
+    for r in rows {
+        if r.kind == DetailRowKind.Line { lines.push(r) }
+    }
+    assert lines.len() == 3
+    // Context row pairs the same line; changed row pairs the deletion with the addition.
+    assert lines[0].line == 0 && lines[0].line_right == 0 && lines[0].raw_left && lines[0].raw_right
+    assert lines[1].line == 1 && lines[1].line_right == 2 && lines[1].raw_left && lines[1].raw_right
+    assert lines[2].line == 3 && lines[2].line_right == 3 && lines[2].raw_left && lines[2].raw_right
+}
+
+test "diff engine config selects structural and defaults to textual" {
+    let def = Config {}
+    assert def.diff_engine == ConfigDiffEngine.Textual
+    let cfg = config_parse("{\"diff\":{\"engine\":\"structural\"}}")
+    assert cfg.notice.is_empty()
+    assert cfg.diff_engine == ConfigDiffEngine.Structural
+    let cfg2 = config_parse("{\"diff\":{\"engine\":\"jj-formatter\"}}")
+    assert cfg2.notice.is_empty()
+    assert cfg2.diff_engine == ConfigDiffEngine.JjFormatter
+    let bad = config_parse("{\"diff\":{\"engine\":\"bogus\"}}")
+    assert !bad.notice.is_empty()
+    assert bad.diff_engine == ConfigDiffEngine.Textual
+    let s = test_state()
+    config_apply(mut s, cfg)
+    assert s.diff_engine == ConfigDiffEngine.Structural
+}
+
+test "the diff engine command cycles the engine and requests a fresh detail" {
+    let s = test_state()
+    s.outbox.clear()
+    assert command_for(Ctx.Detail, structural_test_key('-', 0)) == .Some(Act.CycleDiffEngine)
+    assert command_for(Ctx.Global, structural_test_key('e', terminal.MOD_CTRL)) == .Some(Act.CycleDiffEngineGlobal)
+    perform(mut s, Act.CycleDiffEngine)
+    assert s.diff_engine == ConfigDiffEngine.Structural
+    assert s.detail_loading
+    assert s.outbox[s.outbox.len() - 1] is Req.Detail { rev: "aaaa", engine, .. } && engine == ConfigDiffEngine.Structural
+    perform(mut s, Act.CycleDiffEngine)
+    assert s.diff_engine == ConfigDiffEngine.JjFormatter
+    perform(mut s, Act.CycleDiffEngine)
+    assert s.diff_engine == ConfigDiffEngine.Textual
+}
+
+test "the diff engine keybind name can be overridden" {
+    let cfg = config_parse("{\"keybinds\":{\"cycle_diff_engine\":\"x\",\"cycle_diff_engine_global\":\"ctrl+y\"}}")
+    let s = test_state()
+    config_apply(mut s, cfg)
+    s.focus = Focus.Detail
+    assert s.command_for_event(structural_test_key('x', 0)) == .Some(Act.CycleDiffEngine)
+    assert s.command_for_event(structural_test_key('-', 0)) == .None
+    s.focus = Focus.Log
+    assert s.command_for_event(structural_test_key('y', terminal.MOD_CTRL)) == .Some(Act.CycleDiffEngineGlobal)
+}
+
+test "structural shows the active engine in the title and status bar hints" {
+    let s = test_state()
+    s.diff_engine = ConfigDiffEngine.Structural
+    s.focus = Focus.Detail
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("DIFFTASTIC repo")
+    assert app.contains("- diff engine")
+}
+
+test "structural unified rows render Difftastic emphasis spans" {
+    let old_raw = "const greeting = \"hello\""
+    let new_raw = "const greeting = \"hello world\""
+    let old_at = old_raw.find("\"hello\"") ?? 0
+    let new_at = new_raw.find("\"hello world\"") ?? 0
+    let result = StructuralFile {
+        path: "src/a.ts",
+        language: "TypeScript",
+        status: StructuralStatus.Changed,
+        has_aligned: true,
+        aligned_lines: [StructuralAlign { old: 0, new: 0 }],
+        has_chunks: true,
+        chunks: [
+            [
+                structural_test_line(
+                    true,
+                    structural_test_side(0, [structural_test_change(old_at, old_at + 7u64, "\"hello\"")]),
+                    true,
+                    structural_test_side(0, [structural_test_change(new_at, new_at + 13u64, "\"hello world\"")]),
+                ),
+            ],
+        ],
+    }
+    let file = structural_test_structural(structural_flatten_file(structural_test_file("src/a.ts"), old_raw, new_raw, result))
+    let s = test_state()
+    s.diff_engine = ConfigDiffEngine.Structural
+    s.diff_layout = ConfigDiffLayout.Unified
+    s.detail = Detail { rev: "aaaa", files: [file] }
+    let app = tui.TestApp.new<Msg>(140, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let ansi = app.ansi_str()
+    assert app.contains("const greeting = \"hello\"")
+    assert ansi.contains("48;2;26;90;42") // addition emphasis
+    assert ansi.contains("48;2;90;26;26") // deletion emphasis
+}
+
+test "missing difft falls back to the textual detail and logs the message once" {
+    let s = test_state()
+    s.detail_gen = 1
+    let file = structural_test_file("a.txt")
+    file.hunks = [Hunk { lines: [DiffLine { kind: LineKind.Add, new_no: 1, text: "hello" }] }]
+    let _ = app_update(mut s, Msg.DetailLoaded {
+        gen: 1,
+        detail: Detail { rev: "aaaa", files: [file] },
+        error: "",
+        difft_missing: true,
+    })
+    // The textual detail stays on screen.
+    assert s.detail.files.len() == 1
+    assert s.detail.files[0].hunks.len() == 1
+    assert s.detail.files[0].hunks[0].lines[0].text == "hello"
+    assert !s.detail.files[0].hunks[0].structural
+    // The command log gets the exact TS message, once.
+    assert s.command_log.len() == 1
+    assert s.command_log[0].command == "difft"
+    assert !s.command_log[0].ok
+    assert s.command_log[0].output.len() == 1
+    assert s.command_log[0].output[0].s == "difft not found on PATH — structural diffs unavailable (install difftastic)"
+    let _ = app_update(mut s, Msg.DetailLoaded {
+        gen: 1,
+        detail: s.detail.clone(),
+        error: "",
+        difft_missing: true,
+    })
+    assert s.command_log.len() == 1
+}

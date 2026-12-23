@@ -9,7 +9,7 @@ pub struct JjOutput {
 }
 
 /// Runs `jj` in `repo` with `args` and waits for it. `color` asks jj for ANSI colors.
-pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sys.Process } {
+pub fn jj_command(repo: str, args: Vec<str>, color: bool) -> std.sys.Command {
     let cmd = std.sys.command("jj")
     let full: Vec<str> = ["--no-pager", "--color", if color { "always" } else { "never" }]
     if !repo.is_empty() {
@@ -20,6 +20,11 @@ pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sy
     cmd.args = full
     // Run inside the repository, so the paths jj prints are relative to its root.
     cmd.cwd = repo.clone()
+    cmd
+}
+
+pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sys.Process } {
+    let cmd = jj_command(repo, args, color)
     let out = try { std.sys.run_bytes(cmd, 0)? } catch {
         std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
     }

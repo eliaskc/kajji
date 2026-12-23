@@ -1,0 +1,512 @@
+namespace kajji
+
+priv fn whats_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn whats_test_wheel(kind: u8) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col: 0, row: 0, mods: 0 }
+}
+
+priv fn whats_test_read(path: str) -> str needs { std.sys.Fs } {
+    let got: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match got {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+priv fn whats_test_changelog() -> str {
+    "# Changelog\n\n## 0.21.0\n### Added\n- New [thing](https://example.com) with [`code`](https://x) and ( ) spacing  , ok\n- Another item\n### Fixed\n- A bug\n\n## 0.20.1\n### Fixed\n- Patch fix\n\n## 0.20.0\n### Added\n- Feature A\n"
+}
+
+priv fn whats_test_state_text() -> str {
+    "{\n  \"recentRepos\": [],\n  \"lastSeenVersion\": \"0.20.0\",\n  \"lastUpdateCheck\": \"2026-01-01\",\n  \"dismissedVersion\": null,\n  \"terminalBackground\": \"#101010\"\n}"
+}
+
+priv fn whats_test_events_state() -> State {
+    let s = test_state()
+    s.version = "0.21.0"
+    s.screen = AppScreen.WhatsNew
+    s.layout.cols = 100
+    s.layout.rows = 40
+    let blocks = whats_new_parse_changelog(whats_test_changelog())
+    s.whats.changes = whats_new_changes_since(blocks, "0.20.0")
+    s.whats.top = 0
+    s.whats.confirm = WhatsNewConfirm.None
+    s
+}
+
+priv fn whats_test_many_state() -> State {
+    let s = test_state()
+    s.version = "1.0.0"
+    s.screen = AppScreen.WhatsNew
+    s.layout.cols = 100
+    s.layout.rows = 40
+    let entries: Vec<WhatsNewEntry> = []
+    for i in 0..30 {
+        entries.push(WhatsNewEntry { category: "added", text: "Item ${i}" })
+    }
+    s.whats.changes = [WhatsNewBlock { version: "1.0.0", entries }]
+    s
+}
+
+test "version comparison compares the first three parts" {
+    assert whats_new_compare_versions("0.21.0", "0.20.1") == 1
+    assert whats_new_compare_versions("0.20.1", "0.21.0") == -1
+    assert whats_new_compare_versions("0.20.0", "0.20.0") == 0
+    assert whats_new_compare_versions("1.0", "1.0.0") == 0
+    assert whats_new_compare_versions("1.0.1", "1.0") == 1
+    assert whats_new_compare_versions("2.0.0", "10.0.0") == -1
+    // Only the first three parts count.
+    assert whats_new_compare_versions("1.2.3.4", "1.2.3") == 0
+}
+
+test "major or minor update ignores patch versions" {
+    assert whats_new_major_or_minor_update("0.21.0", "0.20.0")
+    assert whats_new_major_or_minor_update("1.0.0", "0.21.0")
+    assert whats_new_major_or_minor_update("0.20.0", "1.0.0")
+    assert !whats_new_major_or_minor_update("0.20.1", "0.20.0")
+    assert !whats_new_major_or_minor_update("0.20.0", "0.20.0")
+    assert whats_new_major_or_minor_update("1", "0.9.9")
+}
+
+test "strip links removes code links, unwraps links and normalises spacing" {
+    assert whats_new_strip_links("New [thing](https://example.com) with [`code`](https://x) and ( ) spacing  , ok")
+        == "New thing with and spacing, ok"
+    assert whats_new_strip_links("Use [the docs](https://example.com/a) (,) now") == "Use the docs now"
+    assert whats_new_strip_links("Keep (this) and [link](url).") == "Keep (this) and link."
+    assert whats_new_strip_links("A [`only`](u) b") == "A b"
+    assert whats_new_strip_links("  space   and\t tabs  ") == "space and tabs"
+    assert whats_new_strip_links("") == ""
+}
+
+test "changelog parsing reads versions, categories and entries" {
+    let blocks = whats_new_parse_changelog(whats_test_changelog())
+    assert blocks.len() == 3
+    assert blocks[0].version == "0.21.0"
+    assert blocks[0].entries.len() == 3
+    assert blocks[0].entries[0].category == "added"
+    assert blocks[0].entries[0].text == "New thing with and spacing, ok"
+    assert blocks[0].entries[1].text == "Another item"
+    assert blocks[0].entries[2].category == "fixed"
+    assert blocks[0].entries[2].text == "A bug"
+    assert blocks[1].version == "0.20.1"
+    assert blocks[1].entries[0].text == "Patch fix"
+    assert blocks[2].version == "0.20.0"
+    assert blocks[2].entries[0].text == "Feature A"
+
+    // An entry before any category or version is ignored, as are headings without text.
+    let edge = whats_new_parse_changelog("- orphan\n### Added\n- before version\n## 1.0.0\n- before category\n### Fixed\n-\n- Real\n")
+    assert edge.len() == 1
+    assert edge[0].entries.len() == 1
+    assert edge[0].entries[0].text == "Real"
+    assert edge[0].entries[0].category == "fixed"
+
+    // CRLF line endings parse the same.
+    let crlf = whats_new_parse_changelog("## 1.0.0\r\n### Added\r\n- One\r\n")
+    assert crlf.len() == 1
+    assert crlf[0].version == "1.0.0"
+    assert crlf[0].entries.len() == 1
+    assert crlf[0].entries[0].text == "One"
+}
+
+test "changes since returns only newer blocks" {
+    let blocks = whats_new_parse_changelog(whats_test_changelog())
+    let changes = whats_new_changes_since(blocks, "0.20.0")
+    assert changes.len() == 2
+    assert changes[0].version == "0.21.0"
+    assert changes[1].version == "0.20.1"
+
+    let none = whats_new_changes_since(whats_new_parse_changelog(whats_test_changelog()), "0.21.0")
+    assert none.len() == 0
+}
+
+test "the startup decision matches the TypeScript what's-new rules" {
+    let changelog = whats_test_changelog()
+    // First run with no lastSeenVersion: never show, record the version.
+    let first = whats_new_evaluate(changelog, "{}", false, "0.21.0")
+    assert !first.show && first.mark_seen
+    let empty = whats_new_evaluate(changelog, "", false, "0.21.0")
+    assert !empty.show && empty.mark_seen
+    let blank = whats_new_evaluate(changelog, "{\"lastSeenVersion\": \"\"}", false, "0.21.0")
+    assert !blank.show && blank.mark_seen
+    // Even with 0.0.0, a missing lastSeenVersion is still first run.
+    let firstZero = whats_new_evaluate(changelog, "{}", false, "0.0.0")
+    assert !firstZero.show && firstZero.mark_seen
+
+    // Major or minor update with changes shows the newer blocks.
+    let shown = whats_new_evaluate(changelog, whats_test_state_text(), false, "0.21.0")
+    assert shown.show && !shown.mark_seen
+    assert shown.changes.len() == 2
+    assert shown.changes[0].version == "0.21.0"
+    assert shown.changes[1].version == "0.20.1"
+
+    // Disabled wins over a qualifying update and does not write state.
+    let disabled = whats_new_evaluate(changelog, whats_test_state_text(), true, "0.21.0")
+    assert !disabled.show && !disabled.mark_seen
+
+    // Version 0.0.0 (development) never shows or writes.
+    let dev = whats_new_evaluate(changelog, whats_test_state_text(), false, "0.0.0")
+    assert !dev.show && !dev.mark_seen
+
+    // Same version does nothing; patch updates do nothing (not even mark seen).
+    let same = whats_new_evaluate(changelog, whats_test_state_text(), false, "0.20.0")
+    assert !same.show && !same.mark_seen
+    let patch = whats_new_evaluate(changelog, "{\"lastSeenVersion\": \"0.21.0\"}", false, "0.21.1")
+    assert !patch.show && !patch.mark_seen
+
+    // A qualifying update with no matching changelog entries records the version.
+    let noChanges = whats_new_evaluate("# Changelog\n\n## 0.20.0\n### Added\n- Old\n", whats_test_state_text(), false, "0.21.0")
+    assert !noChanges.show && noChanges.mark_seen
+
+    // A major update also qualifies.
+    let major = whats_new_evaluate(changelog, "{\"lastSeenVersion\": \"0.5.0\"}", false, "1.0.0")
+    assert major.show
+}
+
+test "what's new lines group categories and wrap entries" {
+    let blocks = whats_new_parse_changelog("## 1.0.0\n### added\n- One\n- Two\n### fixed\n- Fix\n### added\n- Three\n")
+    let lines = whats_new_lines(blocks, 40)
+    assert lines.len() == 8
+    assert lines[0].kind == 0 && lines[0].text == "v1.0.0"
+    assert lines[1].kind == 1 && lines[1].text == " Added:"
+    assert lines[2].kind == 2 && lines[2].text == "   - One"
+    assert lines[3].kind == 2 && lines[3].text == "   - Two"
+    assert lines[4].kind == 2 && lines[4].text == "   - Three"
+    assert lines[5].kind == 1 && lines[5].text == " Fixed:"
+    assert lines[6].kind == 2 && lines[6].text == "   - Fix"
+    assert lines[7].kind == 3 && lines[7].text == ""
+
+    // A long entry wraps under itself, leaving 5 cells for the `   - ` prefix.
+    let long = whats_new_parse_changelog("## 1.0.0\n### added\n- alpha beta gamma delta epsilon zeta eta theta\n")
+    let wrapped = whats_new_lines(long, 20)
+    assert wrapped.len() > 4
+    assert wrapped[2].text.starts_with("   - ")
+    for i in 2..wrapped.len() {
+        if wrapped[i].kind == 2 {
+            assert wrapped[i].text.str_width() <= 20
+        }
+    }
+    assert wrapped[2].text == "   - alpha beta"
+    assert wrapped[3].text == "     gamma delta"
+
+    // Hyphenated words break after the hyphen to fill the line, like the TypeScript app.
+    let hyphen = whats_new_parse_changelog("## 1.0.0\n### improved\n- theming: diff syntax highlighting carries state across lines, so multi-line strings and comments in hunks are colored correctly\n")
+    let hyphen_lines = whats_new_lines(hyphen, 76)
+    assert hyphen_lines[2].text == "   - theming: diff syntax highlighting carries state across lines, so multi-"
+    assert hyphen_lines[3].text == "     line strings and comments in hunks are colored correctly"
+}
+
+test "what's new panel width is 80% capped at 80 columns" {
+    assert whats_new_panel_width(100) == 80
+    assert whats_new_panel_width(200) == 80
+    assert whats_new_panel_width(50) == 40
+    assert whats_new_panel_width(80) == 64
+    assert whats_new_panel_width(81) == 64
+    assert whats_new_panel_width(10) == 8
+    assert whats_new_panel_width(2) == 1
+    assert whats_new_panel_width(1) == 1
+}
+
+test "what's new unwraps the load output markers" {
+    let out = "/home/me\nBEGIN_STATE\n{\n  \"lastSeenVersion\": \"0.20.0\"\n}\nEND_STATE\nBEGIN_CHANGELOG\n# Changelog\n\n## 0.21.0\n### Added\n- One\nEND_CHANGELOG\n"
+    let (home, state, changelog) = whats_new_unwrap(out)
+    assert home == "/home/me"
+    assert state == "{\n  \"lastSeenVersion\": \"0.20.0\"\n}"
+    assert changelog == "# Changelog\n\n## 0.21.0\n### Added\n- One"
+    let (_, empty_state, empty_log) = whats_new_unwrap("/home/me\nBEGIN_STATE\n\nEND_STATE\nBEGIN_CHANGELOG\nEND_CHANGELOG\n")
+    assert empty_state == ""
+    assert empty_log == ""
+}
+
+test "whats_new_request asks the worker to load state and changelog" {
+    let s = test_state()
+    s.outbox.clear()
+    whats_new_request(mut s)
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "whatsnew.load"
+        assert program == "/bin/sh"
+        assert args.len() == 2
+        assert args[0] == "-c"
+        let script = args[1].clone()
+        assert script.contains("BEGIN_STATE") && script.contains("END_STATE")
+        assert script.contains("BEGIN_CHANGELOG") && script.contains("END_CHANGELOG")
+        assert script.contains("\"$$HOME/.local/state/kajji/state.json\"")
+        assert script.contains("KAJJI_CHANGELOG")
+        assert !script.contains("$$$$HOME")
+    } else {
+        assert false
+    }
+}
+
+test "whats_new_ran shows the screen for a qualifying update" {
+    let s = test_state()
+    s.version = "0.21.0"
+    s.outbox.clear()
+    let stdout = "/home/me\nBEGIN_STATE\n${whats_test_state_text()}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
+    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    assert s.screen == AppScreen.WhatsNew
+    assert s.whats.loaded
+    assert s.whats.changes.len() == 2
+    assert s.whats.top == 0
+    assert !s.whats.save_state
+    assert s.start.home == "/home/me"
+}
+
+test "whats_new_ran marks first runs and keeps the main screen" {
+    let s = test_state()
+    s.version = "0.21.0"
+    let stdout = "/home/me\nBEGIN_STATE\n{}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
+    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    assert s.screen == AppScreen.Main
+    assert s.whats.save_state
+    assert s.whats.changes.len() == 0
+
+    let s2 = test_state()
+    s2.version = "0.21.0"
+    s2.whats.disabled = true
+    let disabled_stdout = "/home/me\nBEGIN_STATE\n${whats_test_state_text()}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
+    whats_new_ran(mut s2, "whatsnew.load", true, disabled_stdout, "")
+    assert s2.screen == AppScreen.Main
+    assert !s2.whats.save_state
+}
+
+test "what's new screen draws its title, versions, categories and hints" {
+    let s = whats_test_events_state()
+    let app = tui.TestApp.new<Msg>(100, 40)
+    app.draw { mut v => whats_new_draw(s, mut v) }
+    assert app.contains("What's New")
+    assert app.contains("v0.21.0")
+    assert app.contains("v0.20.1")
+    assert app.contains("Added:")
+    assert app.contains("Fixed:")
+    assert app.contains("   - New thing with and spacing, ok")
+    assert app.contains("d don't show again • u disable auto-updates • enter continue")
+    assert !app.contains("v0.20.0")
+    assert !app.contains("Feature A")
+}
+
+test "what's new keys close, confirm disables, and cancel" {
+    let s = whats_test_events_state()
+    let _ = whats_new_event(mut s, whats_test_key('d'), b"")
+    assert s.whats.confirm == WhatsNewConfirm.DisableWhatsNew
+    let app = tui.TestApp.new<Msg>(100, 40)
+    app.draw { mut v => whats_new_draw(s, mut v) }
+    assert app.contains("d confirm don't show again • esc cancel")
+    // Wrong confirm key does nothing.
+    let _ = whats_new_event(mut s, whats_test_key('u'), b"")
+    assert s.whats.confirm == WhatsNewConfirm.DisableWhatsNew
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_ESCAPE), b"")
+    assert s.whats.confirm == WhatsNewConfirm.None
+    assert s.screen == AppScreen.WhatsNew
+
+    let _ = whats_new_event(mut s, whats_test_key('u'), b"")
+    assert s.whats.confirm == WhatsNewConfirm.DisableAutoUpdates
+    let app2 = tui.TestApp.new<Msg>(100, 40)
+    app2.draw { mut v => whats_new_draw(s, mut v) }
+    assert app2.contains("u confirm disable auto-updates • esc cancel")
+    let _ = whats_new_event(mut s, whats_test_key('d'), b"")
+    assert s.whats.confirm == WhatsNewConfirm.DisableAutoUpdates
+    let _ = whats_new_event(mut s, whats_test_key('u'), b"")
+    assert s.screen == AppScreen.Main
+    assert s.whats.disable_auto_updates
+    assert s.whats.save_state
+    assert s.whats.confirm == WhatsNewConfirm.None
+
+    let s2 = whats_test_events_state()
+    let _ = whats_new_event(mut s2, whats_test_key('d'), b"")
+    let _ = whats_new_event(mut s2, whats_test_key('d'), b"")
+    assert s2.screen == AppScreen.Main
+    assert s2.whats.disable_whats_new
+    assert s2.whats.save_state
+    assert s2.whats.confirm == WhatsNewConfirm.None
+
+    for key in [terminal.KEY_ENTER, terminal.KEY_ESCAPE, 'q'] {
+        let s3 = whats_test_events_state()
+        let _ = whats_new_event(mut s3, whats_test_key(key), b"")
+        assert s3.screen == AppScreen.Main
+        assert s3.whats.save_state
+    }
+}
+
+test "what's new scrolling keys and wheel move through the capped viewport" {
+    let s = whats_test_many_state()
+    // The panel has 80 columns and 20 rows of scrollback; 33 lines gives max top 13.
+    let (_, total, viewport) = whats_new_viewport(s)
+    assert total == 33
+    assert viewport == 20
+
+    let top0 = tui.TestApp.new<Msg>(100, 40)
+    top0.draw { mut v => whats_new_draw(s, mut v) }
+    assert top0.contains("Item 0")
+    assert !top0.contains("Item 29")
+
+    let _ = whats_new_event(mut s, whats_test_key('j'), b"")
+    assert s.whats.top == 1
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_DOWN), b"")
+    assert s.whats.top == 2
+    let _ = whats_new_event(mut s, whats_test_key('k'), b"")
+    assert s.whats.top == 1
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_UP), b"")
+    assert s.whats.top == 0
+    // Scrolling up at the top stays there.
+    let _ = whats_new_event(mut s, whats_test_key('k'), b"")
+    assert s.whats.top == 0
+
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_PAGE_DOWN), b"")
+    assert s.whats.top == 13
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_PAGE_DOWN), b"")
+    assert s.whats.top == 13
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_PAGE_UP), b"")
+    assert s.whats.top == 0
+
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_END), b"")
+    assert s.whats.top == 13
+    let bottom = tui.TestApp.new<Msg>(100, 40)
+    bottom.draw { mut v => whats_new_draw(s, mut v) }
+    assert bottom.contains("Item 29")
+    assert !bottom.contains("Item 0")
+    let _ = whats_new_event(mut s, whats_test_key(terminal.KEY_HOME), b"")
+    assert s.whats.top == 0
+
+    let _ = whats_new_event(mut s, whats_test_wheel(terminal.MOUSE_SCROLL_DOWN), b"")
+    assert s.whats.top == 1
+    let _ = whats_new_event(mut s, whats_test_wheel(terminal.MOUSE_SCROLL_UP), b"")
+    assert s.whats.top == 0
+
+    // While confirming, scrolling does not move.
+    let _ = whats_new_event(mut s, whats_test_key('d'), b"")
+    let _ = whats_new_event(mut s, whats_test_key('j'), b"")
+    assert s.whats.top == 0
+    let _ = whats_new_event(mut s, whats_test_wheel(terminal.MOUSE_SCROLL_DOWN), b"")
+    assert s.whats.top == 0
+}
+
+test "whats_new_flush writes state and config while keeping other keys" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let base = "/tmp/kajji-blood-whatsnew"
+        std.sys.Env.Test.set("HOME", base)
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/.config/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let state_path = "${base}/.local/state/kajji/state.json"
+        let config_path = "${base}/.config/kajji/config.json"
+        let _ = try {
+            std.sys.write_text(state_path, whats_test_state_text())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let config_text = "{\n  \"ui\": { \"themeMode\": \"light\" },\n  \"custom\": 7,\n  \"whatsNewDisabled\": false\n}"
+        let _ = try {
+            std.sys.write_text(config_path, config_text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+
+        let s = test_state()
+        s.version = "0.21.0"
+        s.whats.save_state = true
+        s.whats.disable_whats_new = true
+        whats_new_flush(mut s)
+        assert !s.whats.save_state
+        assert !s.whats.disable_whats_new
+        assert !s.whats.disable_auto_updates
+
+        let state_read = whats_test_read(state_path)
+        assert state_read.contains("\"lastSeenVersion\": \"0.21.0\"")
+        assert state_read.contains("\"lastUpdateCheck\": \"2026-01-01\"")
+        assert state_read.contains("\"terminalBackground\": \"#101010\"")
+        assert !state_read.contains("\"lastSeenVersion\": \"0.20.0\"")
+        assert state_read.contains("\"dismissedVersion\"")
+
+        let config_read = whats_test_read(config_path)
+        assert config_read.contains("\"whatsNewDisabled\": true")
+        assert config_read.contains("\"themeMode\": \"light\"")
+        assert config_read.contains("\"custom\": 7")
+        assert !config_read.contains("//")
+
+        // Disabling auto-updates adds its key and replaces the old value once.
+        let s2 = test_state()
+        s2.version = "0.21.0"
+        s2.whats.save_state = true
+        s2.whats.disable_auto_updates = true
+        whats_new_flush(mut s2)
+        let config2 = whats_test_read(config_path)
+        assert config2.contains("\"autoUpdatesDisabled\": true")
+        assert config2.contains("\"whatsNewDisabled\": true")
+
+        // With no state file at all, a flush creates it with lastSeenVersion.
+        let _ = try {
+            std.sys.Fs.remove_tree("${base}/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let s3 = test_state()
+        s3.version = "0.21.0"
+        s3.whats.save_state = true
+        whats_new_flush(mut s3)
+        let created = whats_test_read(state_path)
+        assert created.contains("\"lastSeenVersion\": \"0.21.0\"")
+        assert created.contains("\"recentRepos\"")
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "config_set_bool_text keeps unrelated config keys" {
+    let text = "{\n  // comment\n  \"ui\": { \"theme\": \"x\" },\n  \"whatsNewDisabled\": false,\n  \"tail\": 1,\n}"
+    let out = config_set_bool_text(text, "whatsNewDisabled", true)
+    assert out.contains("\"theme\": \"x\"")
+    assert out.contains("\"whatsNewDisabled\": true")
+    assert out.contains("\"tail\": 1")
+    assert !out.contains("//")
+    let added = config_set_bool_text("{\"a\": 1}", "autoUpdatesDisabled", true)
+    assert added.contains("\"a\": 1")
+    assert added.contains("\"autoUpdatesDisabled\": true")
+    let fresh = config_set_bool_text("", "whatsNewDisabled", true)
+    assert fresh.contains("\"whatsNewDisabled\": true")
+}
+
+test "repos_set_string keeps other state keys and adds or replaces the value" {
+    let replaced = repos_set_string(whats_test_state_text(), "lastSeenVersion", "0.21.0")
+    assert replaced.contains("\"lastSeenVersion\": \"0.21.0\"")
+    assert !replaced.contains("\"lastSeenVersion\": \"0.20.0\"")
+    assert replaced.contains("\"recentRepos\"")
+    assert replaced.contains("\"lastUpdateCheck\": \"2026-01-01\"")
+    assert replaced.contains("\"dismissedVersion\": null")
+    let added = repos_set_string("{\"recentRepos\": []}", "lastSeenVersion", "1.0.0")
+    assert added.contains("\"lastSeenVersion\": \"1.0.0\"")
+    assert added.contains("\"recentRepos\"")
+    let fresh = repos_set_string("not json", "lastSeenVersion", "1.0.0")
+    assert fresh.contains("\"lastSeenVersion\": \"1.0.0\"")
+}

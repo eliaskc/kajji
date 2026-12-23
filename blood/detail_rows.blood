@@ -267,6 +267,40 @@ priv fn detail_push_body_rows(mut rows: Vec<DetailRow>, d: Detail, width: u64) {
 
 priv fn detail_push_split_hunk(mut rows: Vec<DetailRow>, file: u32, hunk: u32, h: Hunk, room: u64, wrap: bool) {
     let n = h.lines.len()
+    if h.aligned.len() > 0 {
+        for a in h.aligned {
+            let left_i: u64 = if a.left >= 0 { a.left.to_u64() } else { 0 }
+            let right_i: u64 = if a.right >= 0 { a.right.to_u64() } else { 0 }
+            let has_left_raw = a.left >= 0 && left_i < n
+            let has_right_raw = a.right >= 0 && right_i < n
+            let left_parts: u64 = if has_left_raw {
+                if wrap { detail_text_parts(h.lines[left_i].text, room) } else { 1 }
+            } else {
+                0
+            }
+            let right_parts: u64 = if has_right_raw {
+                if wrap { detail_text_parts(h.lines[right_i].text, room) } else { 1 }
+            } else {
+                0
+            }
+            let parts = std.num.max<u64>(1, std.num.max<u64>(left_parts, right_parts))
+            for p in 0..parts {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Line,
+                    file,
+                    hunk,
+                    line: left_i.to_u32(),
+                    line_right: right_i.to_u32(),
+                    has_left: has_left_raw && p < left_parts,
+                    has_right: has_right_raw && p < right_parts,
+                    raw_left: has_left_raw,
+                    raw_right: has_right_raw,
+                    part: p.to_u32(),
+                })
+            }
+        }
+        return
+    }
     let i: u64 = 0
     while i < n {
         let kind = h.lines[i].kind
@@ -432,6 +466,7 @@ pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no
             } else {
                 let n_lines = f.hunks[hi].lines.len()
                 for li in 0..n_lines {
+                    if f.hunks[hi].lines[li].hidden { continue }
                     let parts = if wrap {
                         detail_text_parts(f.hunks[hi].lines[li].text, room)
                     } else {
@@ -472,13 +507,15 @@ pub fn detail_measure_widths(d: Detail) -> (u64, u64, u64, u64) {
         for h in f.hunks {
             for l in h.lines {
                 let w = l.text.str_width()
-                if w > max_unified { max_unified = w }
-                if w > file_max { file_max = w }
+                if !l.hidden {
+                    if w > max_unified { max_unified = w }
+                    if w > file_max { file_max = w }
+                }
                 if l.kind != LineKind.Add { file_has_old = true }
                 if l.kind != LineKind.Del { file_has_new = true }
                 if l.kind == LineKind.Context {
                     if w > file_max_left { file_max_left = w }
-                    if w > file_max_right { file_max_right = w }
+                    if !l.hidden && w > file_max_right { file_max_right = w }
                 } else if l.kind == LineKind.Del {
                     if w > file_max_left { file_max_left = w }
                 } else {

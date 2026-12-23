@@ -1,0 +1,924 @@
+/// The full-screen recovery views: the error screen with a fix for a stale working copy, the
+/// recovered-metadata screen for a broken `.jj`/`.git`, and the parser and marker checks behind
+/// them. Ported from `ErrorScreen.tsx`, `RepositoryRecoveryScreen.tsx` and
+/// `repository-bootstrap.ts`.
+namespace kajji
+
+/// Which recovery view is showing.
+@derive(Copy, Eq, Show)
+pub enum RecoveryKind {
+    None
+    /// A stale working copy, with `jj workspace update-stale` offered.
+    Stale
+    /// An unknown startup error: the full jj output, no fix.
+    Error
+    /// Broken `.jj` or `.git` metadata, with backup/delete and init choices.
+    Broken
+}
+
+/// One answered step in the broken-metadata recovery log.
+pub struct RecoveryLogEntry {
+    label: str = ""
+    /// "step", "jj" (a command shown with a `$ ` prefix), or "info".
+    kind: str = "step"
+    ok: bool = true
+    output: str = ""
+}
+
+/// What the recovery screen knows and what the user has chosen.
+pub struct RecoveryState {
+    kind: RecoveryKind = RecoveryKind.None
+    path: str = ""
+    home: str = ""
+    broken_jj: bool = false
+    broken_git: bool = false
+    has_git: bool = false
+    /// The jj error on the `Error` screen (stale working copy or startup failure).
+    screen_error: str = ""
+    /// How many fix attempts finished; shown as `[n]` after the first.
+    attempts: u64 = 1
+    fixing: bool = false
+    /// Broken-metadata choices: old metadata removed instead of backed up.
+    mode_remove: bool = false
+    /// Broken-metadata choices: `jj git init --colocate` selected.
+    colocate: bool = true
+    /// Which broken-metadata choice has focus: 0 metadata fate, 1 init command.
+    focus: u64 = 0
+    running: bool = false
+    /// The failure of the last recovery attempt, empty when there was none.
+    recovery_error: str = ""
+    log: Vec<RecoveryLogEntry> = []
+}
+
+/// The structured form of a jj error message, as `parseJjError` builds it.
+pub struct RecoveryParsedError {
+    title: str = ""
+    details: Vec<str> = []
+    hints: Vec<str> = []
+    urls: Vec<str> = []
+    stale: bool = false
+    fix_command: str = ""
+}
+
+/// What inspecting a directory for broken repository metadata found.
+pub struct RecoveryInspect {
+    path: str = ""
+    broken_jj: bool = false
+    broken_git: bool = false
+    has_git: bool = false
+}
+
+/// True when the error text is one of the stale-working-copy patterns (case-insensitive).
+pub fn recovery_is_stale_error(error: str) -> bool {
+    let low = recovery_lower(error)
+    low.contains("working copy is stale")
+        || low.contains("stale working copy")
+        || low.contains("working-copy is behind")
+        || low.contains("could not read working copy's operation")
+}
+
+/// True when the error text is jj refusing to open broken repository metadata.
+pub fn recovery_is_broken_error(error: str) -> bool {
+    let low = recovery_lower(error)
+    low.contains("repository appears broken or inaccessible")
+        || low.contains("failed to read commit backend type")
+}
+
+priv fn recovery_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn recovery_trim_end(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1 } else { break }
+    }
+    let part: view str = s[0..end]
+    part.to_owned()
+}
+
+/// The first line with the `jj <verb> failed: ` and `Error: ` prefixes removed.
+priv fn recovery_error_title(raw: str) -> str {
+    let first = if raw.contains("\n") {
+        let nl = raw.find("\n") ?? raw.len()
+        let part: view str = raw[0..nl]
+        part.to_owned()
+    } else {
+        raw.clone()
+    }
+    let t = first.trim()
+    // `^jj\s+\w+\s+failed:\s*` (case-insensitive)
+    let low = recovery_lower(t)
+    if low.starts_with("jj ") || low.starts_with("jj\t") {
+        let n = t.len()
+        let i: u64 = 2
+        while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+        let word_start = i
+        while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' { i += 1 }
+        let word_end = i
+        let _ = word_start
+        while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+        let rest = if i <= n { let r: view str = t[i..] ; r.to_owned() } else { "" }
+        let rest_low = recovery_lower(rest)
+        if word_end > word_start && rest_low.starts_with("failed:") {
+            let after: view str = rest[7..]
+            t = after.trim()
+        }
+    }
+    let low2 = recovery_lower(t)
+    if low2.starts_with("error:") {
+        let after: view str = t[6..]
+        t = after.trim()
+    }
+    // Strip a trailing parenthetical from the title.
+    if t.ends_with(")") {
+        let idx = t.find("(") ?? t.len()
+        if idx > 0 && idx + 1 < t.len() - 1 {
+            let head: view str = t[0..idx]
+            t = head.trim()
+        }
+    }
+    t
+}
+
+priv fn recovery_extract_urls(message: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    let n = message.len()
+    let i: u64 = 0
+    while i < n {
+        let is_url = false
+        let len: u64 = 0
+        if i + 8 <= n {
+            let piece: view str = message[i..i + 8]
+            if piece == "https://" {
+                is_url = true
+                len = 8
+            }
+        }
+        if !is_url && i + 7 <= n {
+            let piece: view str = message[i..i + 7]
+            if piece == "http://" {
+                is_url = true
+                len = 7
+            }
+        }
+        if is_url {
+            let j = i + len
+            while j < n {
+                let b = message.byte(j)
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ')' { break }
+                j += 1
+            }
+            let part: view str = message[i..j]
+            urls.push(part.to_owned())
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    urls
+}
+
+/// Parses a jj error message into its title, details, hints, URLs and known fix.
+pub fn recovery_parse_error(message: str) -> RecoveryParsedError {
+    let out = RecoveryParsedError {}
+    out.title = recovery_error_title(message)
+    let lines = message.split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        let low = recovery_lower(line)
+        if low.starts_with("hint:") {
+            let rest: view str = line[5..]
+            let hint = rest.trim()
+            if !hint.is_empty() {
+                out.hints.push(hint.clone())
+                continue
+            }
+        }
+        out.details.push(recovery_trim_end(line))
+    }
+    out.urls = recovery_extract_urls(message)
+    out.stale = recovery_is_stale_error(message)
+    if out.stale { out.fix_command = "jj workspace update-stale" }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Broken-metadata inspection (the TypeScript app's repository-bootstrap inspect)
+// ---------------------------------------------------------------------------
+
+priv fn recovery_kind_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn recovery_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn recovery_find_metadata_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    loop (candidate: str = start.clone()) {
+        if recovery_kind_is_dir("${candidate}/.jj") { return .Some(candidate) }
+        let parent = try {
+            std.path.parent(candidate)?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        if parent == candidate { return .None }
+        continue(parent)
+    }
+}
+
+/// A directory `.jj` whose store type is missing, except a secondary workspace's `.jj/repo`
+/// file: its metadata lives elsewhere, so recovery here cannot prove anything.
+pub fn recovery_has_broken_jj_marker(repo: str) -> bool needs { std.sys.Fs } {
+    let marker = "${repo}/.jj"
+    if !recovery_kind_is_dir(marker) { return false }
+    let inner = "${marker}/repo"
+    if recovery_path_exists(inner) && !recovery_kind_is_dir(inner) { return false }
+    !recovery_path_exists("${inner}/store/type")
+}
+
+/// A directory `.git` without `HEAD`.
+pub fn recovery_has_broken_git_marker(repo: str) -> bool needs { std.sys.Fs } {
+    let marker = "${repo}/.git"
+    recovery_kind_is_dir(marker) && !recovery_path_exists("${marker}/HEAD")
+}
+
+/// Whether git can open this directory: a `.git` directory with `HEAD`, or a `.git` file
+/// pointing at a worktree or submodule's git directory.
+pub fn recovery_git_healthy(repo: str) -> bool needs { std.sys.Fs } {
+    let marker = "${repo}/.git"
+    if recovery_kind_is_dir(marker) { return recovery_path_exists("${marker}/HEAD") }
+    recovery_path_exists(marker)
+}
+
+/// Inspects a directory the way `repository-bootstrap.ts` does. `jj_root_ok` and `root_path`
+/// are the result of `jj root`: when it succeeded, `root_path` is the repository root; when it
+/// failed, a broken `.jj` in this directory or a parent is looked for.
+pub fn recovery_inspect_dir(
+    start: str,
+    jj_root_ok: bool,
+    root_path: str,
+) -> RecoveryInspect needs { std.sys.Fs } {
+    let base = if start.is_empty() { "." } else { start.clone() }
+    let inspected = try { std.path.resolve(base)? } catch { std.sys.IoError { .. } => base.clone() }
+    let repo_path = if jj_root_ok {
+        if root_path.is_empty() { inspected.clone() } else { root_path.clone() }
+    } else {
+        match recovery_find_metadata_root(inspected) {
+            .Some(root) => root,
+            .None => inspected.clone(),
+        }
+    }
+    let git_healthy = recovery_git_healthy(repo_path)
+    let broken_git = !git_healthy && recovery_has_broken_git_marker(repo_path)
+    RecoveryInspect {
+        path: repo_path.clone(),
+        broken_jj: recovery_has_broken_jj_marker(repo_path),
+        broken_git,
+        has_git: git_healthy,
+    }
+}
+
+/// Starts the broken-metadata screen for the inspection result, or returns false when the
+/// directory has no provably broken marker.
+pub fn recovery_show_broken(mut s: State, info: RecoveryInspect) -> bool {
+    if !info.broken_jj && !info.broken_git { return false }
+    let rec = RecoveryState {}
+    rec.kind = RecoveryKind.Broken
+    rec.path = info.path.clone()
+    rec.broken_jj = info.broken_jj
+    rec.broken_git = info.broken_git
+    rec.has_git = info.has_git
+    rec.home = s.start.home.clone()
+    rec.mode_remove = false
+    rec.colocate = true
+    rec.focus = 0
+    rec.running = false
+    rec.recovery_error = ""
+    rec.log = []
+    s.recovery = rec
+    s.screen = AppScreen.Recovery
+    if !info.path.is_empty() {
+        s.repo = info.path.clone()
+        s.repo_name = recovery_base_name(info.path)
+    }
+    true
+}
+
+priv fn recovery_base_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i].clone()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+/// Shows the error screen for `error` when it is an error the app knows how to present:
+/// a stale working copy or a broken metadata failure. Returns true when it switched screens.
+pub fn recovery_on_log_error(mut s: State, error: str) -> bool {
+    if s.screen != AppScreen.Main { return false }
+    if recovery_is_stale_error(error) {
+        let rec = RecoveryState {}
+        rec.kind = RecoveryKind.Stale
+        rec.screen_error = error.clone()
+        rec.attempts = 1
+        rec.fixing = false
+        if rec.path.is_empty() { rec.path = s.repo.clone() }
+        rec.home = s.start.home.clone()
+        s.recovery = rec
+        s.screen = AppScreen.Recovery
+        return true
+    }
+    if recovery_is_broken_error(error) && s.commits.len() == 0 {
+        // The startup inspection handles broken metadata for good markers; if jj still failed
+        // on an unknown error at startup, show the full output without a fix as the TS app does.
+        let rec = RecoveryState {}
+        rec.kind = RecoveryKind.Error
+        rec.screen_error = error.clone()
+        rec.attempts = 1
+        rec.fixing = false
+        s.recovery = rec
+        s.screen = AppScreen.Recovery
+        return true
+    }
+    if s.commits.len() == 0 && !error.trim().is_empty() {
+        let rec = RecoveryState {}
+        rec.kind = RecoveryKind.Error
+        rec.screen_error = error.clone()
+        rec.attempts = 1
+        rec.fixing = false
+        s.recovery = rec
+        s.screen = AppScreen.Recovery
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+priv fn recovery_error_text(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    text: str,
+    fg: tui.Color,
+    wrap: bool,
+) {
+    v.text_untrusted(text, tui.TextOptions {
+        width: .Fill,
+        foreground: fg,
+        background: pal.background,
+        wrap,
+    })
+}
+
+priv fn recovery_error_draw(s: State, pal: Palette, panel_w: u16, mut v: tui.View<Msg>) {
+    let parsed = recovery_parse_error(s.recovery.screen_error)
+    let can_fix = !parsed.fix_command.is_empty()
+    let title = parsed.title.clone()
+    let title_text = if s.recovery.attempts > 1 {
+        "${title} [${s.recovery.attempts}]"
+    } else {
+        title
+    }
+    wave_screen(pal, v.width().to_u64(), v.height().to_u64(), s.anim_ms, pal.error, 0.7, "recovery_panel", panel_w, mut v) { mut v =>
+        v.text("Error", tui.TextOptions {
+            width: .Fill,
+            foreground: pal.error,
+            background: pal.background,
+            bold: true,
+        })
+        recovery_error_text(mut v, pal, title_text, pal.error, true)
+        if !can_fix && parsed.details.len() > 0 {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                for line in parsed.details {
+                    recovery_error_text(mut v, pal, line.clone(), pal.text_muted, true)
+                }
+            }
+        }
+        if parsed.hints.len() > 0 {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                for hint_text in parsed.hints {
+                    recovery_error_text(mut v, pal, hint_text.clone(), pal.warning, true)
+                }
+            }
+        }
+        if can_fix && parsed.urls.len() > 0 {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                recovery_error_text(mut v, pal, "More info:", pal.text_muted, false)
+                for url in parsed.urls {
+                    v.text_untrusted(url.clone(), tui.TextOptions {
+                        width: .Fill,
+                        foreground: pal.brand,
+                        background: pal.background,
+                    })
+                }
+            }
+        }
+        if can_fix {
+            let bg = if s.recovery.fixing { pal.background } else { pal.selection_background }
+            v.row(tui.Box {
+                width: .Fill,
+                height: .fixed(1),
+                padding: tui.Insets { left: 1u8, right: 1u8 },
+                background: bg,
+            }) { mut v =>
+                let fg = if s.recovery.fixing { pal.text_muted } else { pal.text }
+                let label = if s.recovery.fixing { "Running..." } else { parsed.fix_command.clone() }
+                v.text(label, tui.TextOptions { foreground: fg, background: bg })
+                v.spacer(.Fill, .fixed(1))
+                v.text("f", tui.TextOptions { foreground: pal.brand, background: bg })
+            }
+        }
+        let hints: Vec<Hint> = if can_fix {
+            [hint("enter", "run"), hint("q", "quit")]
+        } else {
+            [hint("enter/q", "quit")]
+        }
+        wave_hints_row(mut v, pal, hints, panel_w)
+    }
+}
+
+priv fn recovery_marker_names(s: State) -> str {
+    let st = s.recovery
+    if st.broken_jj && st.broken_git { return ".jj and .git" }
+    if st.broken_jj { return ".jj" }
+    if st.broken_git { return ".git" }
+    ""
+}
+
+priv fn recovery_keeps_git(s: State) -> bool {
+    s.recovery.has_git && !s.recovery.broken_git
+}
+
+priv fn recovery_consequence(s: State) -> str {
+    if recovery_keeps_git(s) {
+        return "Kajji makes a new jj repository from the existing .git. Your files and Git history stay as they are."
+    }
+    let lost = if s.recovery.broken_git { "commit history" } else { "jj history" }
+    "Kajji makes a new, empty repository here. Your files stay as they are, but the old ${lost} is not recovered."
+}
+
+priv fn recovery_radio(checked: bool) -> str {
+    if checked { "●" } else { "○" }
+}
+
+priv fn recovery_option_row(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    label: str,
+    description: str,
+    command: bool,
+    danger: bool,
+    selected: bool,
+    locked: bool,
+) {
+    let bg = if selected && !locked { pal.selection_background } else { pal.background }
+    let fg = if locked && !selected {
+        pal.text_muted
+    } else if locked {
+        if danger { pal.error } else { pal.brand }
+    } else {
+        pal.text
+    }
+    v.row(tui.Box {
+        width: .Fill,
+        height: .fixed(1),
+        padding: tui.Insets { left: 1u8, right: 1u8 },
+        background: bg,
+    }) { mut v =>
+        v.rich(tui.TextOptions {
+            width: .fixed(28),
+            foreground: fg,
+            background: bg,
+        }) { mut v =>
+            v.span("${recovery_radio(selected)} ")
+            if command { v.span("$ ", tui.Style { foreground: pal.text_muted }) }
+            v.span(label)
+        }
+        if !description.is_empty() {
+            v.text_untrusted(description, tui.TextOptions {
+                foreground: pal.text_muted,
+                background: bg,
+            })
+        }
+    }
+}
+
+priv fn recovery_choice_draw(
+    s: State,
+    pal: Palette,
+    choice_index: u64,
+    locked: bool,
+    mut v: tui.View<Msg>,
+) {
+    let st = s.recovery
+    let keeps = recovery_keeps_git(s)
+    v.col(tui.Box { width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+        if choice_index == 0 {
+            v.text("What should happen to the old metadata?", tui.TextOptions {
+                width: .Fill,
+                foreground: if locked { pal.text_muted } else { pal.text },
+                background: pal.background,
+            })
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                recovery_option_row(
+                    mut v, pal, "Back up", "Kept in .jj/kajji-backups", false, false,
+                    !st.mode_remove, locked,
+                )
+                recovery_option_row(
+                    mut v, pal, "Delete", "", false, true,
+                    st.mode_remove, locked,
+                )
+            }
+        } else {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                if keeps {
+                    recovery_option_row(
+                        mut v, pal, "jj git init --colocate", "", true, false,
+                        true, locked,
+                    )
+                } else {
+                    recovery_option_row(
+                        mut v, pal, "jj git init", "", true, false,
+                        !st.colocate, locked,
+                    )
+                    recovery_option_row(
+                        mut v, pal, "jj git init --colocate", "", true, false,
+                        st.colocate, locked,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn recovery_spinner(s: State) -> str {
+    let frames: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let idx = (s.anim_ms / 80) % frames.len()
+    frames[idx].clone()
+}
+
+priv fn recovery_log_draw(s: State, pal: Palette, panel_w: u16, mut v: tui.View<Msg>) {
+    let st = s.recovery.clone()
+    v.col(tui.Box { width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+        if st.log.len() == 0 {
+            recovery_error_text(mut v, pal, "${recovery_spinner(s)} Preparing recovery…", pal.text_muted, false)
+        } else {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                for entry in st.log {
+                    let color = if entry.kind == "info" {
+                        pal.brand
+                    } else if !entry.ok {
+                        pal.error
+                    } else {
+                        pal.success
+                    }
+                    let icon = if entry.kind == "info" {
+                        recovery_spinner(s)
+                    } else if entry.ok {
+                        "✓"
+                    } else {
+                        "✕"
+                    }
+                    let prefix = if entry.kind == "jj" { "$ " } else { "" }
+                    v.text_untrusted("${icon} ${prefix}${entry.label}", tui.TextOptions {
+                        width: .Fill,
+                        foreground: color,
+                        background: pal.background,
+                    })
+                    let output = recovery_trim_end(entry.output)
+                    if !output.is_empty() {
+                        v.row(tui.Box {
+                            width: .Fill,
+                            height: .Hug,
+                            padding: tui.Insets { left: 2u8 },
+                        }) { mut v =>
+                            recovery_error_text(mut v, pal, output, pal.text_muted, true)
+                        }
+                    }
+                }
+            }
+        }
+        let unreported = recovery_unreported_error(st.recovery_error, st.log)
+        if !unreported.is_empty() {
+            recovery_error_text(mut v, pal, unreported, pal.error, true)
+        }
+        if !st.running && !st.recovery_error.is_empty() {
+            let hints: Vec<Hint> = [hint("esc", "back")]
+            wave_hints_row(mut v, pal, hints, panel_w)
+        }
+    }
+}
+
+/// The failure lines not already contained in a step's output, like the TS screen's
+/// `unreportedError`.
+pub fn recovery_unreported_error(error: str, log: Vec<RecoveryLogEntry>) -> str {
+    if error.is_empty() { return "" }
+    let out: Vec<str> = []
+    for line in error.split("\n") {
+        let reported = false
+        for entry in log {
+            let output = entry.output.trim()
+            if !output.is_empty() && line.contains(output) { reported = true }
+        }
+        if !reported { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether the broken-metadata screen currently shows the recovery log.
+pub fn recovery_show_log(s: State) -> bool {
+    s.recovery.running || !s.recovery.recovery_error.is_empty()
+}
+
+priv fn recovery_broken_draw(s: State, pal: Palette, panel_w: u16, mut v: tui.View<Msg>) {
+    let st = s.recovery.clone()
+    let showing_log = recovery_show_log(s)
+    let title = if showing_log {
+        if !st.recovery_error.is_empty() { "Recovery failed" } else { "Recovering repository" }
+    } else {
+        "Broken repository metadata"
+    }
+    let title_color = if showing_log && st.recovery_error.is_empty() { pal.brand } else { pal.error }
+    wave_screen(pal, v.width().to_u64(), v.height().to_u64(), s.anim_ms, pal.brand,
+        if start_screen_light(pal) { 0.85 } else { 0.5 }, "recovery_panel", panel_w, mut v) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+            v.text(title, tui.TextOptions {
+                width: .Fill,
+                foreground: title_color,
+                background: pal.background,
+                bold: true,
+            })
+        }
+        if !showing_log {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                let display = repos_abbrev(st.path, st.home)
+                recovery_error_text(
+                    mut v,
+                    pal,
+                    "Cannot open ${recovery_marker_names(s)} in ${display}.",
+                    pal.text,
+                    true,
+                )
+                let consequence = recovery_consequence(s)
+                recovery_error_text(mut v, pal, consequence, pal.text_muted, true)
+            }
+            for idx in 0..(st.focus + 1) {
+                recovery_choice_draw(s, pal, idx, idx < st.focus, mut v)
+            }
+            let on_last = st.focus >= 1
+            let has_choice = if on_last { !recovery_keeps_git(s) } else { true }
+            let hints: Vec<Hint> = if on_last {
+                if has_choice {
+                    [hint("esc", "back"), hint("↑↓", "choose"), hint("enter", "run")]
+                } else {
+                    [hint("esc", "back"), hint("enter", "run")]
+                }
+            } else {
+                [hint("esc", "quit"), hint("↑↓", "choose"), hint("enter", "next")]
+            }
+            wave_hints_row(mut v, pal, hints, panel_w)
+        } else {
+            let display = repos_abbrev(st.path, st.home)
+            recovery_error_text(mut v, pal, display, pal.text_muted, false)
+            recovery_log_draw(s, pal, panel_w, mut v)
+        }
+    }
+}
+
+/// Draws whichever recovery screen is up.
+pub fn recovery_draw(s: State, mut v: tui.View<Msg>) {
+    let pal = s.pal.clone()
+    let cols = v.width().to_u64()
+    if s.recovery.kind == RecoveryKind.Broken {
+        let panel_w = wave_panel_width(cols, 78)
+        recovery_broken_draw(s, pal, panel_w, mut v)
+    } else {
+        let panel_w = wave_panel_width(cols, 70)
+        recovery_error_draw(s, pal, panel_w, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys and worker requests
+// ---------------------------------------------------------------------------
+
+priv fn recovery_start_stale_fix(mut s: State) {
+    s.recovery.fixing = true
+    let args: Vec<str> = ["workspace", "update-stale"]
+    s.outbox.push(Req.Run { tag: "recovery.fix", program: "jj", args })
+}
+
+priv fn recovery_change_choice(mut st: RecoveryState, delta: i64) {
+    if st.focus == 0 {
+        let selected: i64 = if st.mode_remove { 1 } else { 0 }
+        let next = selected + delta
+        if next >= 0 && next < 2 { st.mode_remove = next == 1 }
+    } else {
+        let keeps = st.has_git && !st.broken_git
+        if keeps { return }
+        let selected: i64 = if st.colocate { 1 } else { 0 }
+        let next = selected + delta
+        if next >= 0 && next < 2 { st.colocate = next == 1 }
+    }
+}
+
+priv fn recovery_run_broken(mut s: State) {
+    s.recovery.running = true
+    s.recovery.recovery_error = ""
+    s.recovery.log = []
+    let keeps = recovery_keeps_git(s)
+    let colocate = keeps || s.recovery.colocate
+    let mode = if s.recovery.mode_remove { "remove" } else { "backup" }
+    let bjj = if s.recovery.broken_jj { "1" } else { "0" }
+    let bgit = if s.recovery.broken_git { "1" } else { "0" }
+    let col = if colocate { "1" } else { "0" }
+    let args: Vec<str> = ["-c", recovery_script(), "sh", mode, col, bjj, bgit]
+    s.outbox.push(Req.Run { tag: "recovery.broken", program: "/bin/sh", args })
+}
+
+/// Handles a key on the recovery screen.
+pub fn recovery_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    let _ = bytes
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return tui.Action.None }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let have = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if have != 0 { return tui.Action.None }
+    if s.recovery.kind == RecoveryKind.Broken {
+        if s.recovery.running { return tui.Action.None }
+        if recovery_show_log(s) {
+            if code == terminal.KEY_LEFT || code == terminal.KEY_ESCAPE {
+                s.recovery.recovery_error = ""
+                return tui.Action.Redraw
+            }
+            if key_matches("q", ev) {
+                s.quit = true
+                return tui.Action.Quit
+            }
+            return tui.Action.None
+        }
+        if key_matches("q", ev) {
+            s.quit = true
+            return tui.Action.Quit
+        }
+        if key_matches("j,down", ev) {
+            recovery_change_choice(mut s.recovery, 1i64)
+            return tui.Action.Redraw
+        }
+        if key_matches("k,up", ev) {
+            recovery_change_choice(mut s.recovery, -1i64)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            if s.recovery.focus == 0 {
+                s.recovery.focus = 1
+                return tui.Action.Redraw
+            }
+            recovery_run_broken(mut s)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_RIGHT && s.recovery.focus < 1 {
+            s.recovery.focus += 1
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ESCAPE || (code == terminal.KEY_LEFT && s.recovery.focus > 0) {
+            if s.recovery.focus == 0 {
+                s.quit = true
+                return tui.Action.Quit
+            }
+            s.recovery.focus -= 1
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    // Error / stale screen.
+    if s.recovery.fixing { return tui.Action.None }
+    let parsed = recovery_parse_error(s.recovery.screen_error)
+    let can_fix = !parsed.fix_command.is_empty()
+    if key_matches("q", ev) {
+        s.quit = true
+        return tui.Action.Quit
+    }
+    if can_fix && (code == terminal.KEY_ENTER || key_matches("f", ev)) {
+        recovery_start_stale_fix(mut s)
+        return tui.Action.Redraw
+    }
+    if !can_fix && code == terminal.KEY_ENTER {
+        s.quit = true
+        return tui.Action.Quit
+    }
+    tui.Action.None
+}
+
+/// Parses the recovery script's stdout into its log entries and final error.
+pub fn recovery_parse_output(stdout: str) -> (Vec<RecoveryLogEntry>, str) {
+    let entries: Vec<RecoveryLogEntry> = []
+    let err_lines: Vec<str> = []
+    for raw_line in stdout.lines() {
+        let line = raw_line.clone()
+        if line.starts_with("@@STEP ") {
+            let rest = line[7..].clone()
+            let parts = rest.split("\t")
+            if parts.len() >= 3 {
+                entries.push(RecoveryLogEntry {
+                    label: parts[0].clone(),
+                    kind: parts[1].clone(),
+                    ok: parts[2].trim() == "ok",
+                    output: "",
+                })
+            }
+        } else if line.starts_with("@@INFO\t") {
+            let rest = line[7..].clone()
+            let parts = rest.split("\t")
+            if parts.len() >= 2 {
+                entries.push(RecoveryLogEntry {
+                    label: parts[1].clone(),
+                    kind: "info",
+                    ok: true,
+                    output: "",
+                })
+            }
+        } else if line.starts_with("@@ERR\t") {
+            err_lines.push(line[6..].clone())
+        } else if line.starts_with("@@RESULT") {
+            // The exit status carries the result.
+        } else if entries.len() > 0 {
+            let last = entries.len() - 1
+            if !entries[last].output.is_empty() { entries[last].output.push("\n") }
+            entries[last].output.push(line)
+        }
+    }
+    // Add newline after any step output lines? Keep each output's own line breaks.
+    let err = std.text.join(err_lines, "\n").trim()
+    (entries, err)
+}
+
+/// The answer to a `Req.Run` whose tag starts with "recovery.".
+pub fn recovery_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag == "recovery.fix" {
+        s.recovery.fixing = false
+        s.recovery.attempts += 1
+        if ok {
+            let target = if !s.recovery.path.is_empty() {
+                s.recovery.path.clone()
+            } else if !s.repo.is_empty() {
+                s.repo.clone()
+            } else {
+                "."
+            }
+            s.switch_repo = target
+            s.quit = true
+            return
+        }
+        let combined = "${stdout}${stderr}"
+        let message = if combined.trim().is_empty() {
+            "jj workspace update-stale failed"
+        } else {
+            combined
+        }
+        s.recovery.screen_error = message
+        return
+    }
+    if tag == "recovery.broken" {
+        s.recovery.running = false
+        let (entries, err) = recovery_parse_output(stdout)
+        s.recovery.log = entries
+        if ok {
+            let target = s.recovery.path.clone()
+            if !target.is_empty() { s.switch_repo = target } else { s.switch_repo = s.repo.clone() }
+            s.quit = true
+            return
+        }
+        let message = err
+        if message.is_empty() {
+            let e = stderr.trim()
+            message = if e.is_empty() { "Repository recovery failed" } else { e }
+        }
+        s.recovery.recovery_error = message
+    }
+}
+
+priv fn recovery_script() -> str {
+    "mode=$$1\ncolocate=$$2\nbjj=$$3\nbgit=$$4\nid=\"$$(date -u +%Y%m%d-%H%M%S 2>/dev/null)\"\nrnd=\"$$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\nif [ -z \"$$rnd\" ]; then rnd=\"$$$$\"; fi\nif [ -z \"$$id\" ]; then id=\"recovery\"; fi\nid=\"$$id-$$rnd\"\n\nemit_step() {\n    printf '@@STEP %s\\t%s\\t%s\\n' \"$$1\" \"$$2\" \"$$3\"\n    if [ -n \"$$4\" ]; then printf '%s\\n' \"$$4\"; fi\n}\nemit_info() {\n    printf '@@INFO\\t%s\\t%s\\n' \"$$1\" \"$$2\"\n}\nemit_err() {\n    printf '%s\\n' \"$$1\" | while IFS= read -r line; do printf '@@ERR\\t%s\\n' \"$$line\"; done\n}\nfinish_fail() {\n    emit_err \"$$1\"\n    printf '@@RESULT fail\\n'\n    exit 1\n}\n\nmarkers=\"\"\nif [ \"$$bjj\" = \"1\" ]; then markers=\".jj\"; fi\nif [ \"$$bgit\" = \"1\" ]; then\n    if [ -n \"$$markers\" ]; then markers=\"$$markers and .git\"; else markers=\".git\"; fi\nfi\nif [ -z \"$$markers\" ]; then finish_fail \"No broken repository metadata was found\"; fi\n\nstage_jj=\"\"\nstage_git=\"\"\nif [ \"$$bjj\" = \"1\" ]; then stage_jj=\".jj.kajji-recovery-$$id\"; fi\nif [ \"$$bgit\" = \"1\" ]; then stage_git=\".git.kajji-recovery-$$id\"; fi\n\n# 1. Move markers aside\nmoverr=\"\"\nmoved_jj=0\nmoved_git=0\nif [ \"$$bjj\" = \"1\" ]; then\n    if err=$$(mv .jj \"$$stage_jj\" 2>&1); then moved_jj=1; else moverr=\"$$err\"; fi\nfi\nif [ -z \"$$moverr\" ] && [ \"$$bgit\" = \"1\" ]; then\n    if err=$$(mv .git \"$$stage_git\" 2>&1); then moved_git=1; else moverr=\"$$err\"; fi\nfi\nif [ -n \"$$moverr\" ]; then\n    if [ \"$$moved_git\" = \"1\" ]; then mv \"$$stage_git\" .git 2>/dev/null; fi\n    if [ \"$$moved_jj\" = \"1\" ]; then mv \"$$stage_jj\" .jj 2>/dev/null; fi\n    emit_step \"Move $$markers aside\" step fail \"$$moverr\"\n    finish_fail \"Could not move $$markers: $$moverr\nNothing was changed.\"\nfi\nemit_step \"Move $$markers aside\" step ok \"\"\n\nrestore_original() {\n    # move new markers out of the way, restore staged old markers\n    restore_err=\"\"\n    for name in jj git; do\n        case \"$$name\" in\n            jj) orig=\".jj\"; stage=\"$$stage_jj\"; active=\"$$bjj\" ;;\n            git) orig=\".git\"; stage=\"$$stage_git\"; active=\"$$bgit\" ;;\n        esac\n        if [ \"$$active\" != \"1\" ]; then continue; fi\n        temp=\"$$orig.kajji-new-$$id\"\n        if [ -e \"$$orig\" ] || [ -L \"$$orig\" ]; then\n            if ! err=$$(mv \"$$orig\" \"$$temp\" 2>&1); then\n                restore_err=\"$$err\"\n                break\n            fi\n        fi\n        if [ -e \"$$stage\" ] || [ -L \"$$stage\" ]; then\n            if ! err=$$(mv \"$$stage\" \"$$orig\" 2>&1); then\n                restore_err=\"$$err\"\n                break\n            fi\n        fi\n    done\n    for name in jj git; do\n        case \"$$name\" in\n            jj) orig=\".jj\" ;;\n            git) orig=\".git\" ;;\n        esac\n        rm -rf \"$$orig.kajji-new-$$id\" 2>/dev/null\n    done\n    if [ -n \"$$restore_err\" ]; then\n        emit_step \"Restore old metadata\" step fail \"$$restore_err\"\n        return 1\n    fi\n    emit_step \"Restore old metadata\" step ok \"\"\n    return 0\n}\n\n# 2. jj git init\nif [ \"$$colocate\" = \"1\" ]; then\n    init_cmd=\"jj git init --colocate\"\n    init_out=\"$$(jj git init --colocate 2>&1)\"\n    init_rc=$$?\nelse\n    init_cmd=\"jj git init\"\n    init_out=\"$$(jj git init 2>&1)\"\n    init_rc=$$?\nfi\nif [ \"$$init_rc\" != \"0\" ]; then\n    emit_step \"$$init_cmd\" jj fail \"$$init_out\"\n    cause=\"$$(printf '%s' \"$$init_out\" | sed -e 's/[[:space:]]*$$//')\"\n    if [ -z \"$$cause\" ]; then cause=\"jj git init failed\"; fi\n    resterr=\"\"\n    if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n    if [ -n \"$$resterr\" ]; then\n        finish_fail \"$$cause\n$$resterr\"\n    else\n        finish_fail \"$$cause\nNothing was changed.\"\n    fi\nfi\nemit_step \"$$init_cmd\" jj ok \"$$init_out\"\n\n# 3. Archive old metadata inside new .jj\nif [ \"$$mode\" = \"remove\" ]; then\n    archive_label=\"Keep old metadata until the check passes\"\nelse\n    archive_label=\"Back up old metadata\"\nfi\narchive_dir=\".jj/kajji-backups/$$id\"\narchive_err=\"\"\nif ! mkdir -p \"$$archive_dir\" 2>/dev/null; then\n    archive_err=\"could not create $$archive_dir\"\nfi\narchived_jj=0\narchived_git=0\nif [ -z \"$$archive_err\" ] && [ \"$$bjj\" = \"1\" ]; then\n    if err=$$(mv \"$$stage_jj\" \"$$archive_dir/jj\" 2>&1); then archived_jj=1; else archive_err=\"$$err\"; fi\nfi\nif [ -z \"$$archive_err\" ] && [ \"$$bgit\" = \"1\" ]; then\n    if err=$$(mv \"$$stage_git\" \"$$archive_dir/git\" 2>&1); then archived_git=1; else archive_err=\"$$err\"; fi\nfi\nif [ -n \"$$archive_err\" ]; then\n    if [ \"$$archived_git\" = \"1\" ]; then mv \"$$archive_dir/git\" \"$$stage_git\" 2>/dev/null; fi\n    if [ \"$$archived_jj\" = \"1\" ]; then mv \"$$archive_dir/jj\" \"$$stage_jj\" 2>/dev/null; fi\n    emit_step \"$$archive_label\" step fail \"$$archive_err\"\n    resterr=\"\"\n    if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n    if [ -n \"$$resterr\" ]; then\n        finish_fail \"Could not move the old metadata into .jj: $$archive_err\n$$resterr\"\n    else\n        finish_fail \"Could not move the old metadata into .jj: $$archive_err\nNothing was changed.\"\n    fi\nfi\nemit_step \"$$archive_label\" step ok \"$$archive_dir/\"\n\n# 4. Validate\nval_out=\"\"\nval_ok=0\nif val_root=\"$$(jj root 2>&1)\"; then\n    if val_log=\"$$(jj log --no-graph -r @ -T commit_id 2>&1)\"; then\n        val_ok=1\n        val_out=\"$$val_root\n$$val_log\"\n    else\n        val_out=\"$$val_log\"\n    fi\nelse\n    val_out=\"$$val_root\"\nfi\nif [ \"$$val_ok\" != \"1\" ]; then\n    emit_step \"Check new repository\" step fail \"$$val_out\"\n    val_err=\"$$(printf '%s' \"$$val_out\" | sed -e 's/[[:space:]]*$$//')\"\n    if [ -z \"$$val_err\" ]; then val_err=\"jj cannot open the new repository\"; fi\n    unarchive_err=\"\"\n    if [ \"$$archived_git\" = \"1\" ]; then\n        if ! err=$$(mv \"$$archive_dir/git\" \"$$stage_git\" 2>&1); then unarchive_err=\"$$err\"; fi\n    fi\n    if [ -z \"$$unarchive_err\" ] && [ \"$$archived_jj\" = \"1\" ]; then\n        if ! err=$$(mv \"$$archive_dir/jj\" \"$$stage_jj\" 2>&1); then unarchive_err=\"$$err\"; fi\n    fi\n    if [ -n \"$$unarchive_err\" ]; then\n        finish_fail \"$$val_err\nCould not restore the old metadata: $$unarchive_err\nThe old metadata is in $$archive_dir\"\n    else\n        rm -rf \"$$archive_dir\" 2>/dev/null\n        rmdir \".jj/kajji-backups\" 2>/dev/null\n        resterr=\"\"\n        if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n        if [ -n \"$$resterr\" ]; then\n            finish_fail \"$$val_err\n$$resterr\"\n        else\n            finish_fail \"$$val_err\nNothing was changed.\"\n        fi\n    fi\nfi\nemit_step \"Check new repository\" step ok \"\"\n\n# Success\nif [ \"$$mode\" = \"remove\" ]; then\n    rm_err=\"$$(rm -rf \".jj/kajji-backups/$$id\" 2>&1)\"\n    rmdir \".jj/kajji-backups\" 2>/dev/null\n    if [ -n \"$$rm_err\" ]; then\n        emit_step \"Delete old metadata\" step fail \"$$rm_err\"\n        emit_info info \"Warning: The new repository was created, but some old metadata could not be removed:\n$$rm_err\"\n    else\n        emit_step \"Delete old metadata\" step ok \"\"\n    fi\n    emit_info info \"Recovered repository\"\nelse\n    emit_info info \"Recovered repository. Old metadata is in .jj/kajji-backups/$$id\"\nfi\nprintf '@@RESULT ok\\n'\nexit 0\n"
+}

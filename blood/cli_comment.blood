@@ -1,0 +1,698 @@
+/// `kajji comment list`, `comment set` and `comment delete`: read and edit the comment state
+/// file, resolve the target revision, and print the same lines and JSON as the TypeScript CLI.
+namespace kajji
+
+pub struct CliListRevision {
+    change_id: str = ""
+    commit_id: str = ""
+    description: str = ""
+    anchors: Vec<CliCommentAnchor> = []
+}
+
+pub fn cli_plural_comments(count: u64) -> str {
+    if count == 1 { "1 comment" } else { "${count} comments" }
+}
+
+pub fn cli_comment_options_list() -> Vec<CliOptionDef> {
+    [
+        cli_option_string("revisions", "r", .Some("@")),
+        cli_option_bool_absent("json", ""),
+    ]
+}
+
+pub fn cli_comment_options_set() -> Vec<CliOptionDef> {
+    [
+        cli_option_string("revisions", "r", .Some("@")),
+        cli_option_string("hunk", "", .None),
+        cli_option_string("file", "", .None),
+        cli_option_string("line", "", .None),
+        cli_option_string("side", "", .None),
+        cli_option_string("message", "m", .None),
+        cli_option_string("author", "", .Some("human")),
+        cli_option_bool_absent("explanation", ""),
+        cli_option_string("type", "", .Some("feedback")),
+    ]
+}
+
+pub fn cli_comment_options_delete() -> Vec<CliOptionDef> {
+    [
+        cli_option_string("revisions", "r", .Some("@")),
+        cli_option_string("hunk", "", .None),
+        cli_option_string("file", "", .None),
+        cli_option_string("line", "", .None),
+        cli_option_string("side", "", .None),
+        cli_option_bool_absent("all", ""),
+        cli_option_bool_absent("yes", "y"),
+    ]
+}
+
+priv fn cli_resolve_single_revision(revset: str, mut status: CliStatus) -> Option<CliRevision> needs { std.sys.Process } {
+    let revs = match cli_jj_revisions(revset, mut status) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if revs.len() == 0 {
+        status.err = "No revisions found for revset: ${revset}"
+        return .None
+    }
+    if revs.len() > 1 {
+        status.err = "Revset '${revset}' resolves to multiple revisions"
+        return .None
+    }
+    .Some(revs[0].clone())
+}
+
+priv fn cli_confirm_delete(message: str, force: bool, mut status: CliStatus) -> Option<bool> needs { std.sys.Stdio } {
+    if force { return .Some(true) }
+    if !std.sys.Stdio.is_tty(0) {
+        status.err = "Confirmation required (use --yes to skip)"
+        return .None
+    }
+    cli_out("${message} [y]/n ")
+    loop {
+        let line = cli_read_line() ?? ""
+        if line.is_empty() {
+            cli_out(": ✓ Deleted\n")
+            return .Some(true)
+        }
+        let b = line.byte(0)
+        if b == 'y' || b == 'Y' {
+            cli_out(": ✓ Deleted\n")
+            return .Some(true)
+        }
+        if b == 'n' || b == 'N' {
+            cli_out(": ✗ Cancelled\n")
+            return .Some(false)
+        }
+        // Any other key is ignored, as the raw-mode reader waits for y/n/enter.
+    }
+    .Some(false)
+}
+
+priv fn cli_read_file_lines(rev: str, path: str, mut status: CliStatus) -> Option<Vec<str>> needs { std.sys.Process } {
+    let content = match cli_jj_file_show(rev, path, mut status) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let normalized = content.replace("\r\n", "\n")
+    let lines = cli_split_keep(normalized, '\n')
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() {
+        lines.truncate(lines.len() - 1)
+    }
+    .Some(lines)
+}
+
+priv fn cli_line_context(lines: Vec<str>, line_number: u64, mut status: CliStatus) -> Option<Vec<str>> {
+    if line_number == 0 || line_number > lines.len() {
+        status.err = "Line ${line_number} is out of range"
+        return .None
+    }
+    let index = line_number - 1
+    let start = if index > 2 { index - 2 } else { 0 }
+    let end = std.num.min<u64>(lines.len(), index + 3)
+    let result: Vec<str> = []
+    let i = start
+    while i < end {
+        if result.len() >= 5 { break }
+        let text = lines[i].trim()
+        if !text.is_empty() { result.push(text) }
+        i += 1
+    }
+    .Some(result)
+}
+
+priv fn cli_parse_line_value(v: CliValue, mut status: CliStatus) -> Option<u64> {
+    let parsed = cli_parse_line_number(v)
+    if parsed == -2 {
+        status.err = "Missing required option: --line"
+        return .None
+    }
+    if parsed < 0 {
+        status.err = "Invalid line number: ${cli_value_to_str(v)}"
+        return .None
+    }
+    .Some(parsed.to_u64())
+}
+
+priv fn cli_new_comment(message: str, author: str, explanation: bool, ctype: str) -> CliComment needs { std.sys.Clock, std.sys.Random } {
+    let id = "cmt_${cli_nanoid8()}"
+    let actual_type = if explanation { "explanation" } else { ctype }
+    let created = repos_iso_time(std.time.wall_ns())
+    CliComment {
+        id,
+        text: message.clone(),
+        author: author.clone(),
+        ctype: actual_type.clone(),
+        created_at: created,
+        reply_to: .Some(CliJson.Null),
+    }
+}
+
+priv fn cli_comment_set_run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let parsed = cli_parse_args(args, cli_comment_options_set())
+    let status = CliStatus {}
+    let message = cli_parsed_get(parsed, "message")
+    if cli_value_is_undefined(message) {
+        cli_out(cli_help_comment_set(cli_version()))
+        cli_errln("Missing required argument: --message")
+        return 1
+    }
+    if !cli_value_truthy(message) {
+        status.err = "Missing required option: --message"
+        return cli_report_status(status)
+    }
+    let hunk_val = cli_parsed_get(parsed, "hunk")
+    let file_val = cli_parsed_get(parsed, "file")
+    let line_val = cli_parsed_get(parsed, "line")
+    let side_val = cli_parsed_get(parsed, "side")
+    let rev_val = cli_parsed_get(parsed, "revisions")
+    let author_val = cli_parsed_get(parsed, "author")
+    let type_val = cli_parsed_get(parsed, "type")
+    let explanation = cli_parsed_flag(parsed, "explanation")
+
+    let hunk_present = cli_value_truthy(hunk_val)
+    let file_present = cli_value_truthy(file_val)
+    let line_present = cli_value_truthy(line_val)
+    let line_defined = !cli_value_is_undefined(line_val)
+    let side_present = cli_value_truthy(side_val)
+    let side_str = cli_value_to_str(side_val)
+
+    if hunk_present && (file_present || line_present) {
+        status.err = "Use either --hunk or --file/--line"
+        return cli_report_status(status)
+    }
+    if !hunk_present && (!file_present || !line_defined) {
+        status.err = "Provide --hunk or --file/--line"
+        return cli_report_status(status)
+    }
+    if side_present && side_str != "new" && side_str != "old" {
+        status.err = "--side must be 'new' or 'old'"
+        return cli_report_status(status)
+    }
+
+    let revset = cli_value_coalesce(rev_val, "@")
+    let revision = match cli_resolve_single_revision(revset, mut status) {
+        .Some(r) => r,
+        .None => return cli_report_status(status),
+    }
+    let repo_root = match cli_repo_root(mut status) {
+        .Some(r) => r,
+        .None => return cli_report_status(status),
+    }
+    let state = cli_comments_read(repo_root)
+    let mut_rev_index: u64 = 0
+    let rev_found = cli_state_find_revision(state, revision.change_id)
+    match rev_found {
+        .Some(i) => mut_rev_index = i,
+        .None => {
+            state.revisions.push(CliRevisionState {
+                change_id: revision.change_id.clone(),
+                commit_hash: revision.commit_id.clone(),
+                anchors: [],
+            })
+            mut_rev_index = state.revisions.len() - 1
+        }
+    }
+    state.revisions[mut_rev_index].commit_hash = revision.commit_id.clone()
+
+    if hunk_present {
+        let diff = match cli_jj_diff(revision.commit_id, mut status) {
+            .Some(d) => d,
+            .None => return cli_report_status(status),
+        }
+        let files = cli_diff_parse(diff)
+        let entries = cli_build_hunk_index(files)
+        let hunk_id = cli_value_to_str(hunk_val)
+        let mut_target: Option<CliHunkIndexEntry> = .None
+        for entry in entries {
+            if entry.id == hunk_id {
+                mut_target = .Some(entry.clone())
+                break
+            }
+        }
+        let target = match mut_target {
+            .Some(t) => t,
+            .None => {
+                status.err = "Hunk not found: ${hunk_id}"
+                return cli_report_status(status)
+            }
+        }
+        let mut_anchor = CliCommentAnchor {
+            id: target.id.clone(),
+            kind: "hunk",
+            file_path: target.file_path.clone(),
+            line_range: CliLineRange {
+                old_start: target.old_start,
+                old_count: target.old_count,
+                new_start: target.new_start,
+                new_count: target.new_count,
+            },
+            line_number: 0,
+            side: .None,
+            context_lines: target.context_lines.clone(),
+            comments: [],
+            stale: .None,
+        }
+        let comment = cli_new_comment(
+            cli_value_to_str(message),
+            cli_value_to_str(author_val),
+            explanation,
+            cli_value_to_str(type_val),
+        )
+        let existing: Option<u64> = .None
+        for i in 0..state.revisions[mut_rev_index].anchors.len() {
+            let a = state.revisions[mut_rev_index].anchors[i].clone()
+            if a.kind == "hunk" && a.id == hunk_id {
+                existing = .Some(i)
+                break
+            }
+        }
+        match existing {
+            .Some(i) => {
+                state.revisions[mut_rev_index].anchors[i].file_path = mut_anchor.file_path.clone()
+                state.revisions[mut_rev_index].anchors[i].line_range = mut_anchor.line_range
+                state.revisions[mut_rev_index].anchors[i].context_lines = mut_anchor.context_lines.clone()
+                state.revisions[mut_rev_index].anchors[i].stale = .Some(false)
+                state.revisions[mut_rev_index].anchors[i].comments.push(comment.clone())
+            }
+            .None => {
+                mut_anchor.comments.push(comment.clone())
+                mut_anchor.stale = .Some(false)
+                state.revisions[mut_rev_index].anchors.push(mut_anchor)
+            }
+        }
+        cli_comments_write(repo_root, state)
+        cli_out("Added comment ${comment.id} on ${hunk_id}\n")
+        return 0
+    }
+
+    let line_number = match cli_parse_line_value(line_val, mut status) {
+        .Some(n) => n,
+        .None => return cli_report_status(status),
+    }
+    let file_path = cli_value_to_str(file_val)
+    let file_lines = match cli_read_file_lines(revision.commit_id, file_path, mut status) {
+        .Some(l) => l,
+        .None => return cli_report_status(status),
+    }
+    let context = match cli_line_context(file_lines, line_number, mut status) {
+        .Some(c) => c,
+        .None => return cli_report_status(status),
+    }
+    let comment = cli_new_comment(
+        cli_value_to_str(message),
+        cli_value_to_str(author_val),
+        explanation,
+        cli_value_to_str(type_val),
+    )
+    let side: Option<str> = if cli_value_is_undefined(side_val) {
+        .None
+    } else {
+        .Some(cli_value_to_str(side_val))
+    }
+    let existing: Option<u64> = .None
+    for i in 0..state.revisions[mut_rev_index].anchors.len() {
+        let a = state.revisions[mut_rev_index].anchors[i].clone()
+        if a.kind != "line" { continue }
+        if a.file_path != file_path { continue }
+        if a.line_number != line_number { continue }
+        let matches_side = if side_present {
+            match a.side {
+                .Some(s) => s == side_str,
+                .None => false,
+            }
+        } else {
+            a.side is .None
+        }
+        if matches_side {
+            existing = .Some(i)
+            break
+        }
+    }
+    match existing {
+        .Some(i) => {
+            state.revisions[mut_rev_index].anchors[i].context_lines = context.clone()
+            state.revisions[mut_rev_index].anchors[i].stale = .Some(false)
+            state.revisions[mut_rev_index].anchors[i].comments.push(comment.clone())
+        }
+        .None => {
+            state.revisions[mut_rev_index].anchors.push(CliCommentAnchor {
+                id: "l_${cli_nanoid8()}",
+                kind: "line",
+                file_path: file_path.clone(),
+                line_range: CliLineRange {},
+                line_number,
+                side,
+                context_lines: context.clone(),
+                comments: [comment.clone()],
+                stale: .Some(false),
+            })
+        }
+    }
+    cli_comments_write(repo_root, state)
+    let side_label = if side_present { " (${side_str})" } else { "" }
+    cli_out("Added comment ${comment.id} on ${file_path}:${line_number}${side_label}\n")
+    0
+}
+
+priv fn cli_comment_delete_run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed = cli_parse_args(args, cli_comment_options_delete())
+    let status = CliStatus {}
+    let repo_root = match cli_repo_root(mut status) {
+        .Some(r) => r,
+        .None => return cli_report_status(status),
+    }
+    let state = cli_comments_read(repo_root)
+    let id = if parsed.positionals.len() > 0 { parsed.positionals[0].clone() } else { "" }
+    if !id.is_empty() {
+        let updated = false
+        let new_revs: Vec<CliRevisionState> = []
+        for rev in state.revisions {
+            let new_anchors: Vec<CliCommentAnchor> = []
+            for anchor in rev.anchors {
+                let filtered: Vec<CliComment> = []
+                let removed = false
+                for c in anchor.comments {
+                    if c.id != id {
+                        filtered.push(c.clone())
+                    } else {
+                        removed = true
+                    }
+                }
+                if removed { updated = true }
+                if filtered.len() > 0 {
+                    let mut_a = anchor.clone()
+                    mut_a.comments = filtered
+                    new_anchors.push(mut_a)
+                }
+            }
+            if new_anchors.len() > 0 {
+                let mut_rev = rev.clone()
+                mut_rev.anchors = new_anchors
+                new_revs.push(mut_rev)
+            }
+        }
+        if !updated {
+            status.err = "Comment not found: ${id}"
+            return cli_report_status(status)
+        }
+        state.revisions = new_revs
+        cli_comments_write(repo_root, state)
+        cli_out("Deleted comment ${id}\n")
+        return 0
+    }
+
+    let rev_val = cli_parsed_get(parsed, "revisions")
+    let hunk_val = cli_parsed_get(parsed, "hunk")
+    let file_val = cli_parsed_get(parsed, "file")
+    let line_val = cli_parsed_get(parsed, "line")
+    let side_val = cli_parsed_get(parsed, "side")
+    let all_present = cli_parsed_flag(parsed, "all")
+    let yes = cli_parsed_flag(parsed, "yes")
+    let hunk_present = cli_value_truthy(hunk_val)
+    let file_present = cli_value_truthy(file_val)
+    let line_present = cli_value_truthy(line_val)
+    let line_defined = !cli_value_is_undefined(line_val)
+    let side_present = cli_value_truthy(side_val)
+    let side_str = cli_value_to_str(side_val)
+
+    if side_present && side_str != "new" && side_str != "old" {
+        status.err = "--side must be 'new' or 'old'"
+        return cli_report_status(status)
+    }
+    if all_present && (hunk_present || file_present || line_present) {
+        status.err = "Use either --all or specific filters"
+        return cli_report_status(status)
+    }
+    if hunk_present && (file_present || line_present) {
+        status.err = "Use either --hunk or --file/--line"
+        return cli_report_status(status)
+    }
+    if !all_present && !hunk_present && !file_present && line_defined {
+        status.err = "Provide --file with --line"
+        return cli_report_status(status)
+    }
+    if !all_present && !hunk_present && !file_present && !line_defined {
+        status.err = "Provide a comment ID, --hunk, --file/--line, --file, or --all"
+        return cli_report_status(status)
+    }
+
+    let revset = cli_value_coalesce(rev_val, "@")
+    let revision = match cli_resolve_single_revision(revset, mut status) {
+        .Some(r) => r,
+        .None => return cli_report_status(status),
+    }
+    let rev_index = match cli_state_find_revision(state, revision.change_id) {
+        .Some(i) => i,
+        .None => {
+            status.err = "No comments for that revision"
+            return cli_report_status(status)
+        }
+    }
+
+    if all_present {
+        let mut_total: u64 = 0
+        for anchor in state.revisions[rev_index].anchors.clone() {
+            mut_total += anchor.comments.len()
+        }
+        let prompt = "Delete ${cli_plural_comments(mut_total)} from revision ${revision.change_id}?"
+        let confirmed = match cli_confirm_delete(prompt, yes, mut status) {
+            .Some(v) => v,
+            .None => return cli_report_status(status),
+        }
+        if !confirmed { return 0 }
+        let next_revs: Vec<CliRevisionState> = []
+        for i in 0..state.revisions.len() {
+            if i != rev_index { next_revs.push(state.revisions[i].clone()) }
+        }
+        state.revisions = next_revs
+        cli_comments_write(repo_root, state)
+        return 0
+    }
+
+    let removed_count: u64 = 0
+    let removed_label = ""
+    if hunk_present {
+        let hunk_id = cli_value_to_str(hunk_val)
+        let next_anchors: Vec<CliCommentAnchor> = []
+        for anchor in state.revisions[rev_index].anchors.clone() {
+            if anchor.kind == "hunk" && anchor.id == hunk_id {
+                removed_count += anchor.comments.len()
+                removed_label = hunk_id.clone()
+            } else {
+                next_anchors.push(anchor.clone())
+            }
+        }
+        if removed_count == 0 {
+            status.err = "No comments for that hunk"
+            return cli_report_status(status)
+        }
+        state.revisions[rev_index].anchors = next_anchors
+    } else if line_defined {
+        let line_number = match cli_parse_line_value(line_val, mut status) {
+            .Some(n) => n,
+            .None => return cli_report_status(status),
+        }
+        let file_path = if cli_value_is_undefined(file_val) { "" } else { cli_value_to_str(file_val) }
+        let label = "${file_path}:${line_number}"
+        let full_label = if side_present { "${label} (${side_str})" } else { label }
+        let next_anchors: Vec<CliCommentAnchor> = []
+        for anchor in state.revisions[rev_index].anchors.clone() {
+            if anchor.kind != "line" {
+                next_anchors.push(anchor.clone())
+                continue
+            }
+            if anchor.file_path != file_path {
+                next_anchors.push(anchor.clone())
+                continue
+            }
+            if anchor.line_number != line_number {
+                next_anchors.push(anchor.clone())
+                continue
+            }
+            if side_present {
+                let same_side = match anchor.side {
+                    .Some(s) => s == side_str,
+                    .None => false,
+                }
+                if !same_side {
+                    next_anchors.push(anchor.clone())
+                    continue
+                }
+            }
+            removed_count += anchor.comments.len()
+            removed_label = full_label.clone()
+        }
+        if removed_count == 0 {
+            status.err = "No comments for that line"
+            return cli_report_status(status)
+        }
+        state.revisions[rev_index].anchors = next_anchors
+    } else if file_present {
+        let file_path = cli_value_to_str(file_val)
+        let next_anchors: Vec<CliCommentAnchor> = []
+        for anchor in state.revisions[rev_index].anchors.clone() {
+            if anchor.file_path != file_path {
+                next_anchors.push(anchor.clone())
+            } else {
+                removed_count += anchor.comments.len()
+            }
+        }
+        if removed_count == 0 {
+            status.err = "No comments for that file"
+            return cli_report_status(status)
+        }
+        let prompt = "Delete ${cli_plural_comments(removed_count)} from ${file_path}?"
+        let confirmed = match cli_confirm_delete(prompt, yes, mut status) {
+            .Some(v) => v,
+            .None => return cli_report_status(status),
+        }
+        if !confirmed { return 0 }
+        state.revisions[rev_index].anchors = next_anchors
+        removed_label = file_path
+    }
+
+    if state.revisions[rev_index].anchors.len() == 0 {
+        let next_revs: Vec<CliRevisionState> = []
+        for i in 0..state.revisions.len() {
+            if i != rev_index { next_revs.push(state.revisions[i].clone()) }
+        }
+        state.revisions = next_revs
+    }
+    cli_comments_write(repo_root, state)
+    cli_out("Deleted ${cli_plural_comments(removed_count)} from ${removed_label}\n")
+    0
+}
+
+priv fn cli_comment_list_run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed = cli_parse_args(args, cli_comment_options_list())
+    let status = CliStatus {}
+    let rev_val = cli_parsed_get(parsed, "revisions")
+    let revset = cli_value_coalesce(rev_val, "@")
+    let as_json = cli_parsed_flag(parsed, "json")
+    let repo_root = match cli_repo_root(mut status) {
+        .Some(r) => r,
+        .None => return cli_report_status(status),
+    }
+    let state = cli_comments_read(repo_root)
+    let revisions = match cli_jj_revisions(revset, mut status) {
+        .Some(v) => v,
+        .None => return cli_report_status(status),
+    }
+    let output: Vec<CliListRevision> = []
+    let mutated = false
+    for revision in revisions {
+        let idx_opt = cli_state_find_revision(state, revision.change_id)
+        let idx = match idx_opt {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if state.revisions[idx].commit_hash != revision.commit_id {
+            let diff = match cli_jj_diff(revision.commit_id, mut status) {
+                .Some(d) => d,
+                .None => return cli_report_status(status),
+            }
+            let files = cli_diff_parse(diff)
+            let relocated = cli_relocate_revision(state.revisions[idx].clone(), files)
+            state.revisions[idx] = relocated
+            state.revisions[idx].commit_hash = revision.commit_id.clone()
+            mutated = true
+        }
+        let updated = state.revisions[idx].clone()
+        if updated.anchors.len() == 0 { continue }
+        output.push(CliListRevision {
+            change_id: revision.change_id.clone(),
+            commit_id: revision.commit_id.clone(),
+            description: revision.description.clone(),
+            anchors: updated.anchors,
+        })
+    }
+    if mutated {
+        cli_comments_write(repo_root, state)
+    }
+    if as_json {
+        let rev_values: Vec<CliJson> = []
+        for rev in output.clone() {
+            let robj = cli_json_obj()
+            cli_json_add_str(mut robj, "changeId", rev.change_id)
+            cli_json_add_str(mut robj, "commitId", rev.commit_id)
+            cli_json_add_str(mut robj, "description", rev.description)
+            let anchor_values: Vec<CliJson> = []
+            for anchor in rev.anchors {
+                anchor_values.push(CliJson.Obj { obj: cli_anchor_json(anchor, true) })
+            }
+            cli_json_add_arr(mut robj, "anchors", anchor_values)
+            rev_values.push(CliJson.Obj { obj: robj })
+        }
+        let root = cli_json_obj()
+        cli_json_add_arr(mut root, "revisions", rev_values)
+        cli_out(cli_json_pretty(CliJson.Obj { obj: root }))
+        cli_out("\n")
+        return 0
+    }
+    if output.len() == 0 {
+        cli_out("No comments found\n")
+        return 0
+    }
+    let out = ""
+    for rev in output.clone() {
+        out.push("${rev.change_id} - \"${rev.description}\"\n")
+        for anchor in rev.anchors {
+            if anchor.kind == "hunk" {
+                let range = cli_format_line_range(
+                    anchor.line_range.old_start,
+                    anchor.line_range.old_count,
+                    anchor.line_range.new_start,
+                    anchor.line_range.new_count,
+                )
+                let stale_label = if anchor.stale is .Some(true) { " (stale)" } else { "" }
+                out.push("  ${anchor.id}${stale_label} ${anchor.file_path} lines ${range}\n")
+                for comment in anchor.comments {
+                    out.push("    ${comment.id} (${comment.author}/${comment.ctype}) ${comment.text}\n")
+                }
+                continue
+            }
+            let side_label = match anchor.side {
+                .Some(s) => if s.is_empty() { "" } else { " (${s})" },
+                .None => "",
+            }
+            let stale_label = if anchor.stale is .Some(true) { " (stale)" } else { "" }
+            out.push("  ${anchor.file_path}:${anchor.line_number}${side_label}${stale_label}\n")
+            for comment in anchor.comments {
+                out.push("    ${comment.id} (${comment.author}/${comment.ctype}) ${comment.text}\n")
+            }
+        }
+        if output.len() > 1 { out.push("\n") }
+    }
+    cli_out(out)
+    0
+}
+
+pub fn cli_comment_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let name_index: Option<u64> = .None
+    for i in 0..args.len() {
+        if !args[i].starts_with("-") {
+            name_index = .Some(i)
+            break
+        }
+    }
+    let idx = match name_index {
+        .Some(i) => i,
+        .None => {
+            cli_out(cli_help_comment(cli_version()))
+            cli_errln("No command specified.")
+            return 1
+        }
+    }
+    let name = args[idx].clone()
+    let subargs: Vec<str> = []
+    for i in idx + 1..args.len() {
+        subargs.push(args[i].clone())
+    }
+    if name == "list" { return cli_comment_list_run(subargs) }
+    if name == "set" { return cli_comment_set_run(subargs) }
+    if name == "delete" { return cli_comment_delete_run(subargs) }
+    cli_out(cli_help_comment(cli_version()))
+    cli_errln("Unknown command ${name}")
+    1
+}

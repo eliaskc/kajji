@@ -1,0 +1,565 @@
+/// `kajji uninstall`: detect the installation method, print what will be removed, ask for
+/// confirmation unless forced, remove config/state, clean the curl installer's shell PATH
+/// entry, and run the package manager's uninstall command.
+namespace kajji
+
+@derive(Copy, Eq, Show)
+pub enum CliPm {
+    Brew
+    Mise
+    Npm
+    Bun
+    Pnpm
+    Yarn
+    Curl
+    Unknown
+}
+
+@derive(Copy)
+pub struct CliUninstallOptions {
+    keep_config: bool = false
+    keep_data: bool = false
+    dry_run: bool = false
+    force: bool = false
+}
+
+pub struct CliCommandOut {
+    spawned: bool = false
+    code: i32 = 0
+    stdout: str = ""
+    stderr: str = ""
+}
+
+pub fn cli_pm_name(pm: CliPm) -> str {
+    match pm {
+        CliPm.Brew => "brew",
+        CliPm.Mise => "mise",
+        CliPm.Npm => "npm",
+        CliPm.Bun => "bun",
+        CliPm.Pnpm => "pnpm",
+        CliPm.Yarn => "yarn",
+        CliPm.Curl => "curl",
+        CliPm.Unknown => "unknown",
+    }
+}
+
+pub fn cli_path_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    let base = if a.len() > 1 && a.ends_with("/") {
+        let cut: view str = a[0..a.len() - 1]
+        cut.to_owned()
+    } else {
+        a.clone()
+    }
+    if base == "/" { "/${b}" } else { "${base}/${b}" }
+}
+
+pub fn cli_basename(path: str) -> str {
+    if path.is_empty() { return "" }
+    let end = path.len()
+    let mut_end = end
+    while mut_end > 0 && path.byte(mut_end - 1) == '/' {
+        mut_end -= 1
+    }
+    if mut_end == 0 { return "" }
+    let mut_start: u64 = 0
+    let i = mut_end
+    let mut_idx = i
+    while mut_idx > 0 {
+        if path.byte(mut_idx - 1) == '/' {
+            mut_start = mut_idx
+            break
+        }
+        mut_idx -= 1
+    }
+    let part: view str = path[mut_start..mut_end]
+    part.to_owned()
+}
+
+pub fn cli_dirname(path: str) -> str {
+    if path.is_empty() { return "." }
+    let mut_end = path.len()
+    while mut_end > 1 && path.byte(mut_end - 1) == '/' {
+        mut_end -= 1
+    }
+    let mut_idx = mut_end
+    while mut_idx > 0 {
+        if path.byte(mut_idx - 1) == '/' {
+            if mut_idx - 1 == 0 { return "/" }
+            let part: view str = path[0..mut_idx - 1]
+            return part.to_owned()
+        }
+        mut_idx -= 1
+    }
+    "."
+}
+
+pub fn cli_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn cli_exec_path() -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn cli_run_capture(program: str, args: Vec<str>) -> CliCommandOut needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return CliCommandOut {
+            spawned: false,
+            code: 127,
+            stdout: "",
+            stderr: "",
+        },
+    }
+    if out.spawn is .Some(_) {
+        return CliCommandOut { spawned: false, code: 127, stdout: "", stderr: "" }
+    }
+    let code: i32 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        _ => -1,
+    }
+    CliCommandOut {
+        spawned: true,
+        code,
+        stdout: std.text.from_utf8_lossy(out.stdout),
+        stderr: std.text.from_utf8_lossy(out.stderr),
+    }
+}
+
+priv fn cli_starts_with_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// `/[\\/]mise[\\/]installs[\\/]/i` on an already-lowercased path.
+pub fn cli_is_mise_path(lower: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        let b = lower.byte(i)
+        if b == '/' || b == '\\' {
+            if cli_starts_with_at(lower, i + 1, "mise")
+                && i + 5 < n
+                && (lower.byte(i + 5) == '/' || lower.byte(i + 5) == '\\')
+                && cli_starts_with_at(lower, i + 6, "installs")
+                && i + 14 < n
+                && (lower.byte(i + 14) == '/' || lower.byte(i + 14) == '\\') {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn cli_detect_pm_from(exec_path: str) -> CliPm needs { std.sys.Process } {
+    let lower = cli_lower_ascii(exec_path)
+    if cli_is_mise_path(lower) { return CliPm.Mise }
+    if lower.contains(".kajji/bin") || lower.contains(".local/bin") { return CliPm.Curl }
+    let names: Vec<str> = ["brew", "bun", "npm", "pnpm", "yarn"]
+    let ordered: Vec<str> = []
+    for name in names.clone() {
+        if lower.contains(name) { ordered.push(name.clone()) }
+    }
+    for name in names.clone() {
+        if !lower.contains(name) { ordered.push(name.clone()) }
+    }
+    for name in ordered {
+        let output = if name == "brew" {
+            cli_run_capture("brew", ["list", "--formula", "--versions", "kajji"]).stdout
+        } else if name == "bun" {
+            cli_run_capture("bun", ["pm", "ls", "-g"]).stdout
+        } else if name == "npm" {
+            cli_run_capture("npm", ["list", "-g", "--depth=0"]).stdout
+        } else if name == "pnpm" {
+            cli_run_capture("pnpm", ["list", "-g", "--depth=0"]).stdout
+        } else {
+            cli_run_capture("yarn", ["global", "list"]).stdout
+        }
+        if output.contains("kajji") {
+            if name == "brew" { return CliPm.Brew }
+            if name == "bun" { return CliPm.Bun }
+            if name == "npm" { return CliPm.Npm }
+            if name == "pnpm" { return CliPm.Pnpm }
+            return CliPm.Yarn
+        }
+    }
+    CliPm.Unknown
+}
+
+pub fn cli_detect_package_manager() -> CliPm needs { std.sys.Process } {
+    cli_detect_pm_from(cli_exec_path() ?? "")
+}
+
+pub fn cli_uninstall_command_for(pm: CliPm) -> Option<Vec<str>> {
+    match pm {
+        CliPm.Brew => .Some(["brew", "uninstall", "kajji"]),
+        CliPm.Mise => .Some(["mise", "unuse", "--global", "github:eliaskc/kajji"]),
+        CliPm.Npm => .Some(["npm", "uninstall", "-g", "kajji"]),
+        CliPm.Bun => .Some(["bun", "remove", "-g", "kajji"]),
+        CliPm.Pnpm => .Some(["pnpm", "uninstall", "-g", "kajji"]),
+        CliPm.Yarn => .Some(["yarn", "global", "remove", "kajji"]),
+        CliPm.Curl => .None,
+        CliPm.Unknown => .None,
+    }
+}
+
+pub fn cli_uninstall_shorten(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with(home) {
+        let rest: view str = path[home.len()..]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+pub fn cli_find_shell_config(shell_env: str, xdg_env: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let shell = cli_basename(shell_env)
+    let xdg = if xdg_env.is_empty() { cli_path_join(home, ".config") } else { xdg_env.clone() }
+    let candidates: Vec<str> = if shell == "fish" {
+        [cli_path_join(cli_path_join(xdg, "fish"), "config.fish")]
+    } else if shell == "zsh" {
+        [
+            cli_path_join(home, ".zshrc"),
+            cli_path_join(home, ".zshenv"),
+            cli_path_join(home, ".zprofile"),
+        ]
+    } else {
+        [
+            cli_path_join(home, ".bashrc"),
+            cli_path_join(home, ".bash_profile"),
+            cli_path_join(home, ".profile"),
+        ]
+    }
+    let home_bin = cli_path_join(cli_path_join(home, ".kajji"), "bin")
+    for file in candidates {
+        let exists = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let content: str = try {
+            std.sys.Fs.read_text(file)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if content.contains("# kajji") || content.contains(home_bin) {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+/// Exact port of the TypeScript `cleanShellConfigContent`.
+pub fn cli_clean_shell_config_content(content: str, bin_dir: str) -> str {
+    let had_trailing = content.ends_with("\n")
+    let lines = cli_split_keep(content, '\n')
+    if had_trailing && lines.len() > 0 {
+        lines.truncate(lines.len() - 1)
+    }
+    let filtered: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.trim() == "# kajji" {
+            let next_is_kajji_path = if i + 1 < lines.len() {
+                let next = lines[i + 1].clone()
+                next.contains(bin_dir) || next.contains("fish_add_path")
+            } else {
+                false
+            }
+            if next_is_kajji_path {
+                if filtered.len() > 0 && filtered[filtered.len() - 1].trim().is_empty() {
+                    filtered.truncate(filtered.len() - 1)
+                }
+                i += 2
+                continue
+            }
+        }
+        filtered.push(line)
+        i += 1
+    }
+    while filtered.len() > 0 && filtered[filtered.len() - 1].trim().is_empty() {
+        filtered.truncate(filtered.len() - 1)
+    }
+    let body = cli_join_strs(filtered, "\n")
+    if had_trailing { "${body}\n" } else { body }
+}
+
+priv fn cli_clean_shell_config_file(file: str, bin_dir: str) needs { std.sys.Fs } {
+    let content: str = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let cleaned = cli_clean_shell_config_content(content, bin_dir)
+    let _ = try {
+        std.sys.write_text(file, cleaned)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_try_untap_homebrew() needs { std.sys.Process, std.sys.Stdio } {
+    let taps = cli_run_capture("brew", ["tap"]).stdout
+    let mut_found = for line in cli_split_keep(taps, '\n') {
+        if line == "eliaskc/tap" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !mut_found { return }
+    let result = cli_run_capture("brew", ["untap", "eliaskc/tap"])
+    if result.spawned && result.code == 0 {
+        cli_outln("Removed Homebrew tap: eliaskc/tap")
+    } else {
+        cli_outln("Homebrew tap 'eliaskc/tap' still in use; left in place. Remove with: brew untap eliaskc/tap")
+    }
+}
+
+priv fn cli_run_package_uninstall(pm: CliPm, command: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    let plain = cli_join_strs(command, " ")
+    cli_outln("Running ${plain}...")
+    let program = if command.len() > 0 { command[0].clone() } else { "" }
+    let args: Vec<str> = []
+    if command.len() > 1 {
+        for i in 1..command.len() {
+            args.push(command[i].clone())
+        }
+    }
+    let result = cli_run_capture(program, args)
+    if result.code != 0 {
+        let trimmed = result.stderr.trim()
+        let all_lines = cli_split_keep(trimmed, '\n')
+        let start = if all_lines.len() > 3 { all_lines.len() - 3 } else { 0 }
+        let tail: Vec<str> = []
+        for i in start..all_lines.len() {
+            tail.push(all_lines[i].clone())
+        }
+        let stderr_tail = cli_join_strs(tail, "\n")
+        cli_errln("Package manager uninstall failed (exit ${result.code}). Run manually: ${plain}")
+        if !stderr_tail.is_empty() {
+            cli_errln(stderr_tail)
+        }
+        return
+    }
+    if pm == CliPm.Brew {
+        cli_try_untap_homebrew()
+    }
+}
+
+priv fn cli_remove_if_empty(dir: str, home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    if entries.len() == 0 {
+        let removed = try {
+            std.sys.Fs.remove(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if removed {
+            cli_outln("Removed empty directory: ${cli_uninstall_shorten(dir, home)}")
+        }
+    }
+}
+
+priv fn cli_remove_standalone_binary(binary_path: str, home: str, native_root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let short = cli_uninstall_shorten(binary_path, home)
+    let exists = try { std.sys.Fs.exists(binary_path)? } catch { std.sys.IoError { .. } => false }
+    let removed_ok = if !exists {
+        true
+    } else {
+        try {
+            std.sys.Fs.remove(binary_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if !removed_ok {
+        cli_errln("Failed to remove binary at ${short}: remove failed")
+        cli_errln("Run manually: rm \"${binary_path}\"")
+        return
+    }
+    cli_outln("Removed binary: ${short}")
+    let first = cli_dirname(binary_path)
+    if first.starts_with(native_root) {
+        cli_remove_if_empty(first, home)
+    }
+    if native_root.starts_with(native_root) {
+        cli_remove_if_empty(native_root, home)
+    }
+}
+
+pub struct CliUninstallContext {
+    home: str = ""
+    shell_env: str = ""
+    xdg_env: str = ""
+    exec_path: str = ""
+}
+
+pub fn cli_uninstall_core(
+    opts: CliUninstallOptions,
+    ctx: CliUninstallContext,
+    pm: CliPm,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let home = ctx.home
+    let shell_env = ctx.shell_env
+    let xdg_env = ctx.xdg_env
+    let exec_path = ctx.exec_path
+    let config_dir = cli_path_join(cli_path_join(home, ".config"), "kajji")
+    let state_dir = cli_path_join(cli_path_join(home, ".local/state"), "kajji")
+    let native_root = cli_path_join(home, ".kajji")
+    let native_bin_dir = cli_path_join(native_root, "bin")
+    let shell_config: Option<str> = if pm == CliPm.Curl {
+        cli_find_shell_config(shell_env, xdg_env, home)
+    } else {
+        .None
+    }
+    let package_command = cli_uninstall_command_for(pm)
+
+    cli_outln("Uninstall kajji")
+    cli_outln("Installation method: ${cli_pm_name(pm)}")
+    cli_outln("")
+
+    cli_outln("The following will be removed:")
+    let target_paths: Vec<str> = [config_dir.clone(), state_dir.clone()]
+    let target_labels: Vec<str> = ["Config", "State"]
+    let target_keeps: Vec<bool> = [opts.keep_config, opts.keep_data]
+    for i in 0..target_paths.len() {
+        let path = target_paths[i].clone()
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let keep = target_keeps[i]
+        let prefix = if keep { "○" } else { "✓" }
+        let suffix = if keep { " (keeping)" } else { "" }
+        cli_outln("  ${prefix} ${target_labels[i]}: ${cli_uninstall_shorten(path, home)}${suffix}")
+    }
+    if shell_config is .Some(path) {
+        let p = match shell_config {
+            .Some(x) => x.clone(),
+            .None => "",
+        }
+        cli_outln("  ✓ Shell PATH entry: ${cli_uninstall_shorten(p, home)}")
+    }
+    if package_command is .Some(cmd) {
+        let command = match package_command {
+            .Some(c) => c.clone(),
+            .None => [],
+        }
+        cli_outln("  ✓ Package: ${cli_join_strs(command, " ")}")
+    }
+    if pm == CliPm.Brew {
+        cli_outln("  ✓ Homebrew tap: eliaskc/tap (if unused)")
+    }
+    if pm == CliPm.Curl {
+        cli_outln("  ✓ Binary: ${cli_uninstall_shorten(exec_path, home)}")
+    }
+
+    if opts.dry_run {
+        cli_outln("\nDry run - no changes made")
+        return 0
+    }
+
+    if !opts.force {
+        cli_out("\nUninstall kajji? [y/N] (use --force to skip this prompt) ")
+        let answer = cli_read_line() ?? ""
+        let lower = cli_lower_ascii(answer.trim())
+        if lower != "y" && lower != "yes" {
+            cli_outln("Cancelled")
+            return 0
+        }
+    }
+
+    for i in 0..target_paths.len() {
+        let path = target_paths[i].clone()
+        if target_keeps[i] {
+            cli_outln("Skipping ${target_labels[i]}")
+            continue
+        }
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let removed = try {
+            std.sys.Fs.remove_tree(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if removed {
+            cli_outln("Removed ${target_labels[i]}: ${cli_uninstall_shorten(path, home)}")
+        }
+    }
+
+    if shell_config is .Some(path) {
+        let cfg = match shell_config {
+            .Some(x) => x.clone(),
+            .None => "",
+        }
+        cli_clean_shell_config_file(cfg, native_bin_dir)
+        cli_outln("Cleaned PATH entry from ${cli_uninstall_shorten(cfg, home)}")
+    }
+
+    if package_command is .Some(cmd) {
+        let command = match package_command {
+            .Some(c) => c.clone(),
+            .None => [],
+        }
+        cli_run_package_uninstall(pm, command)
+    } else if pm == CliPm.Curl {
+        cli_remove_standalone_binary(exec_path, home, native_root)
+    } else {
+        cli_outln("\nCould not detect package manager. Remove the binary manually if needed:")
+        cli_outln("  ${exec_path}")
+    }
+
+    cli_outln("\nDone")
+    0
+}
+
+pub fn cli_uninstall_main(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let defs: Vec<CliOptionDef> = [
+        cli_option_bool("keep-config", "", false),
+        cli_option_bool("keep-data", "", false),
+        cli_option_bool("dry-run", "", false),
+        cli_option_bool("force", "f", false),
+    ]
+    let parsed = cli_parse_args(args, defs)
+    let opts = CliUninstallOptions {
+        keep_config: cli_parsed_flag(parsed, "keep-config"),
+        keep_data: cli_parsed_flag(parsed, "keep-data"),
+        dry_run: cli_parsed_flag(parsed, "dry-run"),
+        force: cli_parsed_flag(parsed, "force"),
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let shell_env = std.sys.Env.var("SHELL") ?? ""
+    let xdg_env = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let exec_path = cli_exec_path() ?? ""
+    let pm = cli_detect_pm_from(exec_path)
+    cli_uninstall_core(opts, CliUninstallContext { home, shell_env, xdg_env, exec_path }, pm)
+}

@@ -1,0 +1,864 @@
+namespace kajji
+
+priv fn cli_test_parse_defs() -> Vec<CliOptionDef> {
+    [
+        cli_option_string("revisions", "r", .Some("@")),
+        cli_option_string("message", "m", .None),
+        cli_option_bool("explanation", "e", false),
+        cli_option_bool("force", "f", false),
+        cli_option_bool_absent("json", ""),
+        cli_option_bool("keep-config", "", false),
+        cli_option_bool_absent("yes", "y"),
+    ]
+}
+
+priv fn cli_test_reset_dir(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cli_dirname(path))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn cli_test_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cli_test_line_diff() -> str {
+    r#"diff --git a/tabs.txt b/tabs.txt
+index 1111111..2222222 100755
+--- a/tabs.txt
++++ b/tabs.txt
+@@ -2,3 +2,3 @@ section header
+ context	with tab
+-removed line
++inserted first
+ same	line
+"#
+}
+
+test "cli_json prints ordered JSON like JSON.stringify" {
+    let o = cli_json_obj()
+    cli_json_add_str(mut o, "name", "kajji")
+    cli_json_add_bool(mut o, "ok", true)
+    cli_json_add(mut o, "none", CliJson.Null)
+    let items: Vec<CliJson> = [cli_json_num(1), cli_json_str("x")]
+    cli_json_add_arr(mut o, "items", items)
+    let inner = cli_json_obj()
+    cli_json_add_num(mut inner, "n", 2)
+    cli_json_add_obj(mut o, "inner", inner)
+    let root = CliJson.Obj { obj: o }
+
+    assert cli_json_pretty(root) == r#"{
+  "name": "kajji",
+  "ok": true,
+  "none": null,
+  "items": [
+    1,
+    "x"
+  ],
+  "inner": {
+    "n": 2
+  }
+}"#
+
+    let empty = cli_json_obj()
+    cli_json_add_arr(mut empty, "a", [])
+    let empty_obj = cli_json_obj()
+    cli_json_add_obj(mut empty, "o", empty_obj)
+    let empty_json = cli_json_pretty(CliJson.Obj { obj: empty })
+    assert empty_json == "{\n  \"a\": [],\n  \"o\": {}\n}"
+
+    assert cli_json_pretty(CliJson.NumText { text: "-1.5" }) == "-1.5"
+    assert cli_json_pretty(CliJson.Bool { value: false }) == "false"
+    assert cli_json_quote("a\"b\\c\n\t") == "\"a\\\"b\\\\c\\n\\t\""
+    assert cli_json_quote("plain") == "\"plain\""
+}
+
+test "cli_parse_args follows citty and node parseArgs semantics" {
+    let defs = cli_test_parse_defs()
+
+    let empty = cli_parse_args([], defs)
+    assert empty.positionals.len() == 0
+    assert cli_value_to_str(cli_parsed_get(empty, "revisions")) == "@"
+    assert cli_value_is_undefined(cli_parsed_get(empty, "message"))
+    assert cli_value_is_undefined(cli_parsed_get(empty, "json"))
+    assert !cli_parsed_flag(empty, "explanation")
+    assert !cli_parsed_flag(empty, "force")
+    assert !cli_parsed_flag(empty, "keep-config")
+    assert !cli_parsed_flag(empty, "yes")
+
+    let p = cli_parse_args(["-r", "all()", "-m", "hi", "-e", "-f", "--json", "file.txt"], defs)
+    assert cli_value_to_str(cli_parsed_get(p, "revisions")) == "all()"
+    assert cli_value_to_str(cli_parsed_get(p, "message")) == "hi"
+    assert cli_parsed_flag(p, "explanation")
+    assert cli_parsed_flag(p, "force")
+    assert cli_parsed_flag(p, "json")
+    assert p.positionals.len() == 1 && p.positionals[0] == "file.txt"
+}
+
+test "cli parse args follows citty aliases and negations" {
+    let defs = cli_test_parse_defs()
+    // Long aliases are separate keys in citty. Without a canonical default they reach the
+    // option; with a default the canonical value stays in place.
+    let aliases = cli_parse_args(["--m", "hi", "--y", "--r", "all()", "--keepConfig"], defs)
+    assert cli_value_to_str(cli_parsed_get(aliases, "message")) == "hi"
+    assert cli_parsed_flag(aliases, "yes")
+    assert cli_value_to_str(cli_parsed_get(aliases, "revisions")) == "@"
+    assert !cli_parsed_flag(aliases, "keep-config")
+
+    let lf = cli_parse_args(["--f"], defs)
+    assert !cli_parsed_flag(lf, "force")
+    let sf = cli_parse_args(["-f"], defs)
+    assert cli_parsed_flag(sf, "force")
+    let kc = cli_parse_args(["--keep-config"], defs)
+    assert cli_parsed_flag(kc, "keep-config")
+    let kc_camel = cli_parse_args(["--keepConfig"], defs)
+    assert !cli_parsed_flag(kc_camel, "keep-config")
+
+    // Short clusters and attached string values.
+    let cluster = cli_parse_args(["-ef", "-mhello", "-rall()"], defs)
+    assert cli_parsed_flag(cluster, "explanation")
+    assert cli_parsed_flag(cluster, "force")
+    assert cli_value_to_str(cli_parsed_get(cluster, "message")) == "hello"
+    assert cli_value_to_str(cli_parsed_get(cluster, "revisions")) == "all()"
+}
+
+test "cli parse args value forms, unknown flags and terminators" {
+    let defs = cli_test_parse_defs()
+    // String options consume the next token even when it starts with a dash.
+    let consumed = cli_parse_args(["--message", "--force"], defs)
+    assert cli_value_to_str(cli_parsed_get(consumed, "message")) == "--force"
+    assert !cli_parsed_flag(consumed, "force")
+    let consumed_short = cli_parse_args(["-m", "--force"], defs)
+    assert cli_value_to_str(cli_parsed_get(consumed_short, "message")) == "--force"
+    assert !cli_parsed_flag(consumed_short, "force")
+
+    // A string option without a value parses as boolean true.
+    let missing_long = cli_parse_args(["--message"], defs)
+    let ml = cli_parsed_get(missing_long, "message")
+    assert ml.kind == cli_val_bool && ml.bool_val
+    assert cli_value_truthy(ml) && cli_value_to_str(ml) == "true"
+    let missing_short = cli_parse_args(["-m"], defs)
+    let ms = cli_parsed_get(missing_short, "message")
+    assert ms.kind == cli_val_bool && ms.bool_val
+    let empty_value = cli_parse_args(["--message="], defs)
+    let ev = cli_parsed_get(empty_value, "message")
+    assert ev.kind == cli_val_str && ev.str_val.len() == 0 && !cli_value_truthy(ev)
+
+    // Boolean --opt=false is the string "false", which is truthy in JavaScript.
+    let eq = cli_parse_args(["--explanation=false"], defs)
+    assert cli_parsed_flag(eq, "explanation")
+    assert cli_value_to_str(cli_parsed_get(eq, "explanation")) == "false"
+}
+
+test "cli parse args negated flags override values" {
+    let defs = cli_test_parse_defs()
+    // --no-* is applied after parsing and overrides earlier or later positive flags.
+    let neg = cli_parse_args(
+        ["--no-explanation", "--explanation", "--force", "--no-force", "--keep-config", "--no-keep-config"],
+        defs,
+    )
+    assert !cli_parsed_flag(neg, "explanation")
+    assert !cli_parsed_flag(neg, "force")
+    assert !cli_parsed_flag(neg, "keep-config")
+    let neg_alias = cli_parse_args(["--no-m"], defs)
+    let nm = cli_parsed_get(neg_alias, "message")
+    assert nm.kind == cli_val_bool && !nm.bool_val && !cli_value_is_undefined(nm)
+}
+
+test "cli parse args ignores unknown flags and reads value helpers" {
+    let defs = cli_test_parse_defs()
+    // Unknown flags are ignored without consuming the next token; `--` ends option parsing.
+    let unknown = cli_parse_args(["--unknown", "value", "-z", "-f"], defs)
+    assert unknown.positionals.len() == 1 && unknown.positionals[0] == "value"
+    assert cli_parsed_flag(unknown, "force")
+    let terminator = cli_parse_args(["--force", "--", "--force", "x"], defs)
+    assert cli_parsed_flag(terminator, "force")
+    assert terminator.positionals.len() == 2
+    assert terminator.positionals[0] == "--force" && terminator.positionals[1] == "x"
+
+    let v = CliValue { kind: cli_val_str, bool_val: false, str_val: "" }
+    assert !cli_value_truthy(v) && !cli_value_is_undefined(v)
+    assert cli_value_or(v, "default") == "default"
+    assert cli_value_coalesce(v, "default") == ""
+    assert cli_value_or(CliValue { kind: cli_val_bool, bool_val: true, str_val: "" }, "default") == "true"
+}
+
+test "cli line number parsing mirrors Number(input)" {
+    let absent = CliValue { kind: cli_val_absent, bool_val: false, str_val: "" }
+    let zero = CliValue { kind: cli_val_str, bool_val: false, str_val: "0" }
+    let negative = CliValue { kind: cli_val_str, bool_val: false, str_val: "-3" }
+    let positive = CliValue { kind: cli_val_str, bool_val: false, str_val: "42" }
+    let spaced = CliValue { kind: cli_val_str, bool_val: false, str_val: " 7 " }
+    let decimal = CliValue { kind: cli_val_str, bool_val: false, str_val: "3.5" }
+    let text = CliValue { kind: cli_val_str, bool_val: false, str_val: "abc" }
+    let empty = CliValue { kind: cli_val_str, bool_val: false, str_val: "" }
+    let true_bool = CliValue { kind: cli_val_bool, bool_val: true, str_val: "" }
+    let false_bool = CliValue { kind: cli_val_bool, bool_val: false, str_val: "" }
+    let huge = CliValue { kind: cli_val_str, bool_val: false, str_val: "999999999999999" }
+    assert cli_parse_line_number(absent) == -2
+    assert cli_parse_line_number(zero) == -1
+    assert cli_parse_line_number(negative) == -1
+    assert cli_parse_line_number(positive) == 42
+    assert cli_parse_line_number(spaced) == 7
+    assert cli_parse_line_number(decimal) == -1
+    assert cli_parse_line_number(text) == -1
+    assert cli_parse_line_number(empty) == -1
+    assert cli_parse_line_number(true_bool) == 1
+    assert cli_parse_line_number(false_bool) == -1
+    assert cli_parse_line_number(huge) == -1
+}
+
+test "cli text helpers split like JavaScript and format line ranges" {
+    let parts = cli_split_keep("a,b,,", ',')
+    assert parts.len() == 4
+    assert parts[0] == "a" && parts[1] == "b" && parts[2].is_empty() && parts[3].is_empty()
+    let empty = cli_split_keep("", ',')
+    assert empty.len() == 1 && empty[0].is_empty()
+    let none = cli_split_keep("abc", ',')
+    assert none.len() == 1 && none[0] == "abc"
+    assert cli_join_strs(["a", "b", "c"], "-") == "a-b-c"
+    assert cli_join_strs([], "-") == ""
+
+    assert cli_format_line_range(0, 0, 1, 1) == "1-1"
+    assert cli_format_line_range(10, 3, 12, 4) == "12-15"
+    assert cli_format_line_range(5, 2, 0, 0) == "5-6"
+    assert cli_format_line_range(1, 1, 1, 1) == "1-1"
+    assert cli_format_line_range(0, 5, 0, 0) == "0-4"
+
+    assert cli_changes_status_name(FileStatus.Added) == "added"
+    assert cli_changes_status_name(FileStatus.Deleted) == "deleted"
+    assert cli_changes_status_name(FileStatus.Renamed) == "renamed"
+    assert cli_changes_status_name(FileStatus.Modified) == "modified"
+    assert cli_changes_status_name(FileStatus.Copied) == "modified"
+    assert cli_changes_indicator(FileStatus.Added) == "A"
+    assert cli_changes_indicator(FileStatus.Deleted) == "D"
+    assert cli_changes_indicator(FileStatus.Renamed) == "R"
+    assert cli_changes_indicator(FileStatus.Modified) == "M"
+    assert cli_changes_indicator(FileStatus.Copied) == "M"
+
+    assert cli_plural_comments(0) == "0 comments"
+    assert cli_plural_comments(1) == "1 comment"
+    assert cli_plural_comments(2) == "2 comments"
+}
+
+test "cli diff parsing keeps exact tabs, headers and hunk index" {
+    let files = cli_diff_parse(cli_test_line_diff())
+    assert files.len() == 1
+    let f = files[0]
+    assert f.path == "tabs.txt"
+    assert f.old_path == ""
+    assert f.status == FileStatus.Modified
+    assert !f.binary
+    assert f.hunks.len() == 1
+    let h = f.hunks[0]
+    assert h.old_start == 2 && h.old_count == 3
+    assert h.new_start == 2 && h.new_count == 3
+    assert h.deleted == 1 && h.added == 1
+    assert h.header == "section header"
+    assert h.content.len() == 3
+    assert h.content[0].kind == CliContentKind.Context && h.content[0].lines == 1
+    assert h.content[1].kind == CliContentKind.Change
+    assert h.content[1].deletions == 1 && h.content[1].additions == 1
+    assert h.content[2].kind == CliContentKind.Context && h.content[2].lines == 1
+    assert f.addition_lines.len() == 3
+    assert f.addition_lines[0] == "context\twith tab"
+    assert f.addition_lines[1] == "inserted first"
+    assert f.addition_lines[2] == "same\tline"
+    assert f.deletion_lines.len() == 3
+    assert f.deletion_lines[1] == "removed line"
+
+    assert cli_build_hunk_diff(f, h)
+        == "@@ -2,1 +2,1 @@ section header\n context\twith tab\n-removed line\n+inserted first\n same\tline"
+
+    let ctx = cli_hunk_context_lines(f, h, 5)
+    assert ctx.len() == 2
+    assert cli_join_strs(ctx, "|") == "context\twith tab|same\tline"
+    let ctx1 = cli_hunk_context_lines(f, h, 1)
+    assert ctx1.len() == 1 && ctx1[0] == "context\twith tab"
+
+    let entries = cli_build_hunk_index(files)
+    assert entries.len() == 1
+    let e = entries[0]
+    assert e.id == "h1" && e.file_path == "tabs.txt"
+    assert e.old_start == 2 && e.old_count == 1
+    assert e.new_start == 2 && e.new_count == 1
+    assert e.file_index == 0 && e.hunk_index == 0
+    assert cli_join_strs(e.context_lines, "|") == "context\twith tab|same\tline"
+}
+
+test "cli diff realigns a mismatched change block by similarity" {
+    let raw = r#"diff --git a/r.txt b/r.txt
+--- a/r.txt
++++ b/r.txt
+@@ -1,1 +1,2 @@
+-alpha old
++zzzzzzzz
++alpha new
+"#
+    let files = cli_diff_parse(raw)
+    assert files.len() == 1
+    let f = files[0]
+    let h = f.hunks[0]
+    assert h.deleted == 1 && h.added == 2
+    assert f.deletion_lines[0] == "alpha old"
+    assert f.addition_lines[0] == "zzzzzzzz" && f.addition_lines[1] == "alpha new"
+    // The best pairing is `alpha old` with `alpha new`, leaving `zzzzzzzz` as an insertion.
+    assert h.content.len() == 2
+    assert h.content[0].kind == CliContentKind.Change
+    assert h.content[0].deletions == 0 && h.content[0].additions == 1
+    assert h.content[0].addition_index == 0
+    assert h.content[1].kind == CliContentKind.Change
+    assert h.content[1].deletions == 1 && h.content[1].additions == 1
+    assert h.content[1].deletion_index == 0 && h.content[1].addition_index == 1
+    let diff = cli_build_hunk_diff(f, h)
+    assert diff
+        == "@@ -1,1 +1,2 @@\n+zzzzzzzz\n-alpha old\n+alpha new"
+
+    // Unrelated lines keep their positional pairing in one block.
+    let raw2 = r#"diff --git a/u.txt b/u.txt
+--- a/u.txt
++++ b/u.txt
+@@ -1,1 +1,2 @@
+-a
++b
++c
+"#
+    let f2 = cli_diff_parse(raw2)[0]
+    assert f2.hunks[0].content.len() == 1
+    assert f2.hunks[0].content[0].deletions == 1 && f2.hunks[0].content[0].additions == 2
+}
+
+test "cli comment state parses storage and writes canonical JSON" {
+    let input = r#"{
+  "extra": true,
+  "revisions": {
+    "abc": {
+      "anchors": [
+        {
+          "comments": [
+            {
+              "type": "feedback",
+              "createdAt": "2026-01-01T00:00:00.000Z",
+              "replyTo": null,
+              "author": "human",
+              "text": "hi",
+              "id": "cmt_x"
+            }
+          ],
+          "contextLines": ["ctx"],
+          "lineRange": {"newCount": 3, "newStart": 1, "oldCount": 2, "oldStart": 1},
+          "filePath": "a.ts",
+          "id": "h1",
+          "type": "hunk"
+        },
+        {
+          "stale": true,
+          "contextLines": [],
+          "side": "new",
+          "lineNumber": 5,
+          "filePath": "a.ts",
+          "id": "l_x",
+          "type": "line",
+          "comments": []
+        }
+      ],
+      "commitHash": "deadbeef"
+    }
+  },
+  "version": 1
+}"#
+    let state = cli_state_parse(input)
+    assert state.revisions.len() == 1
+    let rev = state.revisions[0]
+    assert rev.change_id == "abc" && rev.commit_hash == "deadbeef"
+    assert rev.anchors.len() == 2
+    let hunk = rev.anchors[0]
+    assert hunk.id == "h1" && hunk.kind == "hunk" && hunk.file_path == "a.ts"
+    assert hunk.line_range.old_start == 1 && hunk.line_range.old_count == 2
+    assert hunk.line_range.new_start == 1 && hunk.line_range.new_count == 3
+    assert hunk.context_lines.len() == 1 && hunk.context_lines[0] == "ctx"
+    assert hunk.comments.len() == 1
+    assert hunk.comments[0].id == "cmt_x"
+    assert hunk.comments[0].text == "hi"
+    assert hunk.comments[0].author == "human"
+    assert hunk.comments[0].ctype == "feedback"
+    assert hunk.comments[0].created_at == "2026-01-01T00:00:00.000Z"
+    match hunk.comments[0].reply_to {
+        .Some(CliJson.Null) => {}
+        _ => assert false,
+    }
+    let line = rev.anchors[1]
+    assert line.id == "l_x" && line.kind == "line" && line.line_number == 5
+    match line.side {
+        .Some(s) => assert s == "new",
+        .None => assert false,
+    }
+    match line.stale {
+        .Some(flag) => assert flag,
+        .None => assert false,
+    }
+
+    let expected = r#"{
+  "version": 1,
+  "revisions": {
+    "abc": {
+      "commitHash": "deadbeef",
+      "anchors": [
+        {
+          "id": "h1",
+          "type": "hunk",
+          "filePath": "a.ts",
+          "lineRange": {
+            "oldStart": 1,
+            "oldCount": 2,
+            "newStart": 1,
+            "newCount": 3
+          },
+          "contextLines": [
+            "ctx"
+          ],
+          "comments": [
+            {
+              "id": "cmt_x",
+              "text": "hi",
+              "author": "human",
+              "type": "feedback",
+              "createdAt": "2026-01-01T00:00:00.000Z",
+              "replyTo": null
+            }
+          ]
+        },
+        {
+          "id": "l_x",
+          "type": "line",
+          "filePath": "a.ts",
+          "lineNumber": 5,
+          "side": "new",
+          "contextLines": [],
+          "comments": [],
+          "stale": true
+        }
+      ]
+    }
+  }
+}"#
+    let written = cli_json_pretty(cli_comments_state_json(state))
+    assert written == expected
+    let reparsed = cli_state_parse(written)
+    assert cli_json_pretty(cli_comments_state_json(reparsed)) == expected
+
+    // List output always includes stale, defaulting to false; stored state omits it.
+    let list_anchor = cli_anchor_json(state.revisions[0].anchors[0].clone(), true)
+    let list_text = cli_json_pretty(CliJson.Obj { obj: list_anchor })
+    assert list_text.contains("\"stale\": false")
+    let stored_anchor = cli_anchor_json(state.revisions[0].anchors[0], false)
+    let stored_text = cli_json_pretty(CliJson.Obj { obj: stored_anchor })
+    assert !stored_text.contains("\"stale\"")
+
+    assert cli_state_parse("not json").revisions.len() == 0
+    assert cli_state_parse(r#"{"version":2,"revisions":{}}"#).revisions.len() == 0
+    assert cli_state_parse(r#"{"version":1}"#).revisions.len() == 0
+}
+
+test "cli comments path hashes the repository root" {
+    assert cli_comments_path("/home/u", "/work/repo")
+        == "/home/u/.local/state/kajji/repos/ddc5e473a09bd156b4eb7c426367aa59c37909a35241b49fbfa0631b9b532a39/comments.json"
+    assert cli_comments_path("/home/u/", "/work/repo")
+        == "/home/u/.local/state/kajji/repos/ddc5e473a09bd156b4eb7c426367aa59c37909a35241b49fbfa0631b9b532a39/comments.json"
+}
+
+priv fn cli_test_comment(id: str, text: str) -> CliComment {
+    CliComment {
+        id: id.clone(),
+        text: text.clone(),
+        author: "human",
+        ctype: "feedback",
+        created_at: "2026-01-01T00:00:00.000Z",
+        reply_to: .Some(CliJson.Null),
+    }
+}
+
+test "cli relocation matches anchors by context and marks unmatched stale" {
+    let raw = r#"diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,4 @@
+ alpha
+-old line
++new line
++extra line
+ omega
+"#
+    let files = cli_diff_parse(raw)
+    let rev = CliRevisionState {
+        change_id: "c1",
+        commit_hash: "oldcommit",
+        anchors: [
+            CliCommentAnchor {
+                id: "h_old",
+                kind: "hunk",
+                file_path: "a.txt",
+                line_range: CliLineRange { old_start: 1, old_count: 1, new_start: 1, new_count: 1 },
+                line_number: 0,
+                side: .None,
+                context_lines: ["alpha", "omega"],
+                comments: [cli_test_comment("cmt_h1", "hunk note")],
+                stale: .Some(true),
+            },
+            CliCommentAnchor {
+                id: "l_old",
+                kind: "line",
+                file_path: "a.txt",
+                line_number: 5,
+                side: .Some("new"),
+                context_lines: ["alpha", "old line", "new line"],
+                comments: [cli_test_comment("cmt_l1", "line note")],
+                stale: .Some(false),
+            },
+            CliCommentAnchor {
+                id: "l_unmatched",
+                kind: "line",
+                file_path: "a.txt",
+                line_number: 50,
+                side: .Some("old"),
+                context_lines: ["zzz"],
+                comments: [cli_test_comment("cmt_l2", "gone")],
+                stale: .Some(false),
+            },
+            CliCommentAnchor {
+                id: "h_missing",
+                kind: "hunk",
+                file_path: "missing.txt",
+                line_range: CliLineRange { old_start: 7, old_count: 2, new_start: 8, new_count: 3 },
+                line_number: 0,
+                side: .None,
+                context_lines: ["nothing"],
+                comments: [cli_test_comment("cmt_h2", "missing")],
+                stale: .Some(false),
+            },
+        ],
+    }
+    let relocated = cli_relocate_revision(rev, files)
+    assert relocated.change_id == "c1" && relocated.commit_hash == "oldcommit"
+    assert relocated.anchors.len() == 4
+
+    let h = relocated.anchors[0]
+    assert h.id == "h1" && h.kind == "hunk" && h.file_path == "a.txt"
+    assert h.line_range.old_start == 1 && h.line_range.old_count == 1
+    assert h.line_range.new_start == 1 && h.line_range.new_count == 2
+    assert cli_join_strs(h.context_lines, "|") == "alpha|omega"
+    assert h.comments.len() == 1 && h.comments[0].id == "cmt_h1"
+    match h.stale {
+        .Some(flag) => assert !flag,
+        .None => assert false,
+    }
+
+    let l = relocated.anchors[1]
+    assert l.line_number == 1
+    match l.side {
+        .Some(s) => assert s == "new",
+        .None => assert false,
+    }
+    assert cli_join_strs(l.context_lines, "|") == "alpha|old line|new line"
+    assert l.comments[0].id == "cmt_l1"
+    match l.stale {
+        .Some(flag) => assert !flag,
+        .None => assert false,
+    }
+
+    let unmatched = relocated.anchors[2]
+    assert unmatched.line_number == 50
+    assert cli_join_strs(unmatched.context_lines, "|") == "zzz"
+    assert unmatched.comments[0].id == "cmt_l2"
+    match unmatched.stale {
+        .Some(flag) => assert flag,
+        .None => assert false,
+    }
+
+    let missing = relocated.anchors[3]
+    assert missing.id == "h_missing" && missing.file_path == "missing.txt"
+    assert missing.comments[0].id == "cmt_h2"
+    match missing.stale {
+        .Some(flag) => assert flag,
+        .None => assert false,
+    }
+}
+
+test "cli help resolution and version env" {
+    let v = "9.9.9"
+    assert cli_help_for([], v) == cli_help_root(v)
+    assert cli_help_for(["--help"], v) == cli_help_root(v)
+    assert cli_help_for(["changes"], v) == cli_help_changes(v)
+    assert cli_help_for(["changes", "-r", "all()"], v) == cli_help_changes(v)
+    assert cli_help_for(["-x", "changes"], v) == cli_help_changes(v)
+    assert cli_help_for(["comment"], v) == cli_help_comment(v)
+    assert cli_help_for(["comment", "list"], v) == cli_help_comment_list(v)
+    assert cli_help_for(["comment", "set"], v) == cli_help_comment_set(v)
+    assert cli_help_for(["comment", "delete"], v) == cli_help_comment_delete(v)
+    assert cli_help_for(["comment", "bogus"], v) == cli_help_comment(v)
+    assert cli_help_for(["uninstall"], v) == cli_help_uninstall(v)
+    assert cli_help_for(["bogus"], v) == cli_help_root(v)
+    assert cli_help_root(v).contains("Kajji CLI (kajji v${v})")
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("KAJJI_VERSION")
+        assert cli_version() == "0.0.0"
+        std.sys.Env.Test.set("KAJJI_VERSION", v)
+        assert cli_version() == "9.9.9"
+    }
+}
+
+test "cli_wants recognizes commands, flags and paths" {
+    provide { std.sys.Fs.Empty } {
+        assert !cli_wants([])
+        assert cli_wants(["changes"])
+        assert cli_wants(["comment"])
+        assert cli_wants(["uninstall"])
+        assert cli_wants(["help"])
+        assert cli_wants(["--help"])
+        assert cli_wants(["-h"])
+        assert cli_wants(["--version"])
+        assert cli_wants(["-V"])
+        assert cli_wants(["bogus"])
+        assert !cli_wants(["--bogus"])
+        assert !cli_wants(["/tmp"])
+        let args: Vec<str> = ["changes", "-r", "all()"]
+        assert cli_wants(args)
+    }
+}
+
+test "cli uninstall helpers name package managers and shorten paths" {
+    provide { std.sys.Process.Test } {
+        assert cli_pm_name(CliPm.Brew) == "brew"
+        assert cli_pm_name(CliPm.Mise) == "mise"
+        assert cli_pm_name(CliPm.Npm) == "npm"
+        assert cli_pm_name(CliPm.Bun) == "bun"
+        assert cli_pm_name(CliPm.Pnpm) == "pnpm"
+        assert cli_pm_name(CliPm.Yarn) == "yarn"
+        assert cli_pm_name(CliPm.Curl) == "curl"
+        assert cli_pm_name(CliPm.Unknown) == "unknown"
+
+        match cli_uninstall_command_for(CliPm.Mise) {
+            .Some(cmd) => {
+                assert cmd.len() == 4
+                assert cmd[0] == "mise" && cmd[1] == "unuse" && cmd[2] == "--global"
+                assert cmd[3] == "github:eliaskc/kajji"
+            }
+            .None => assert false,
+        }
+        match cli_uninstall_command_for(CliPm.Brew) {
+            .Some(cmd) => assert cli_join_strs(cmd, " ") == "brew uninstall kajji",
+            .None => assert false,
+        }
+        match cli_uninstall_command_for(CliPm.Bun) {
+            .Some(cmd) => assert cli_join_strs(cmd, " ") == "bun remove -g kajji",
+            .None => assert false,
+        }
+        match cli_uninstall_command_for(CliPm.Npm) {
+            .Some(cmd) => assert cli_join_strs(cmd, " ") == "npm uninstall -g kajji",
+            .None => assert false,
+        }
+        match cli_uninstall_command_for(CliPm.Pnpm) {
+            .Some(cmd) => assert cli_join_strs(cmd, " ") == "pnpm uninstall -g kajji",
+            .None => assert false,
+        }
+        match cli_uninstall_command_for(CliPm.Yarn) {
+            .Some(cmd) => assert cli_join_strs(cmd, " ") == "yarn global remove kajji",
+            .None => assert false,
+        }
+        assert cli_uninstall_command_for(CliPm.Curl) is .None
+        assert cli_uninstall_command_for(CliPm.Unknown) is .None
+
+        assert cli_is_mise_path(cli_lower_ascii("/Users/u/.local/share/mise/installs/kajji/0.1.0/bin/kajji"))
+        assert cli_is_mise_path(cli_lower_ascii(r#"C:\Users\u\mise\installs\kajji\bin\kajji.exe"#))
+        assert !cli_is_mise_path(cli_lower_ascii("/usr/local/mise/install/kajji"))
+        assert cli_detect_pm_from("/Users/u/.local/share/mise/installs/kajji/0.1.0/bin/kajji") == CliPm.Mise
+        assert cli_detect_pm_from("/Users/u/.kajji/bin/kajji") == CliPm.Curl
+        assert cli_detect_pm_from("/Users/u/.local/bin/kajji") == CliPm.Curl
+
+        assert cli_path_join("", "x") == "x"
+        assert cli_path_join("/a/", "b") == "/a/b"
+        assert cli_path_join("/", "b") == "/b"
+        assert cli_path_join("/a", "b") == "/a/b"
+        assert cli_basename("/a/b/c") == "c"
+        assert cli_basename("/a/b/") == "b"
+        assert cli_basename("/") == ""
+        assert cli_basename("abc") == "abc"
+        assert cli_dirname("/a/b/c") == "/a/b"
+        assert cli_dirname("/abc") == "/"
+        assert cli_dirname("abc") == "."
+        assert cli_dirname("") == "."
+        assert cli_lower_ascii("AbC-1") == "abc-1"
+        assert cli_uninstall_shorten("/home/u/.config/kajji", "/home/u") == "~/.config/kajji"
+        assert cli_uninstall_shorten("/other/path", "/home/u") == "/other/path"
+        assert cli_uninstall_shorten("/other/path", "") == "/other/path"
+    }
+}
+
+test "cli shell config cleaning removes only marker pairs" {
+    let bin_dir = "/home/u/.kajji/bin"
+    let original = "export PATH=\"$$HOME/.kajji/bin:$$PATH\"\n\n# kajji\nexport PATH=\"/home/u/.kajji/bin:$$PATH\"\n# keep\necho hi\n"
+    assert cli_clean_shell_config_content(original, bin_dir)
+        == "export PATH=\"$$HOME/.kajji/bin:$$PATH\"\n# keep\necho hi\n"
+    let fish = "set -g x PATH /home/u/.kajji/bin $$PATH\n# kajji\nfish_add_path /home/u/.kajji/bin\n"
+    assert cli_clean_shell_config_content(fish, bin_dir)
+        == "set -g x PATH /home/u/.kajji/bin $$PATH\n"
+    assert cli_clean_shell_config_content("# kajji\necho hi\n", bin_dir) == "# kajji\necho hi\n"
+    assert cli_clean_shell_config_content("# kajji\n", bin_dir) == "# kajji\n"
+    assert cli_clean_shell_config_content("# kajji\n\n", bin_dir) == "# kajji\n"
+    assert cli_clean_shell_config_content("a\n\n# kajji\n/home/u/.kajji/bin\nb\n", bin_dir) == "a\nb\n"
+    assert cli_clean_shell_config_content("a\n\n\n", bin_dir) == "a\n"
+    assert cli_clean_shell_config_content("a\n\nb", bin_dir) == "a\n\nb"
+    assert cli_clean_shell_config_content("", bin_dir) == ""
+}
+
+test "cli find shell config checks shell-specific files with markers" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let base = "/tmp/kajji-blood-cli-shellconfig"
+        cli_test_reset_dir(base)
+        let home = "${base}/home"
+        cli_test_write("${home}/.zshrc", "echo zshrc\n")?
+        cli_test_write("${home}/.zshenv", "export PATH=\"${home}/.kajji/bin:$$PATH\"\n")?
+        cli_test_write("${home}/.bashrc", "# kajji\nfish_add_path ~/.kajji/bin\n")?
+        cli_test_write("${base}/xdg/fish/config.fish", "# kajji\nfish_add_path ~/.kajji/bin\n")?
+
+        match cli_find_shell_config("/bin/zsh", "", home) {
+            .Some(path) => assert path == "${home}/.zshenv",
+            .None => assert false,
+        }
+        match cli_find_shell_config("/opt/homebrew/bin/fish", "${base}/xdg", home) {
+            .Some(path) => assert path == "${base}/xdg/fish/config.fish",
+            .None => assert false,
+        }
+        assert cli_find_shell_config("/opt/homebrew/bin/fish", "", home) is .None
+        match cli_find_shell_config("/bin/bash", "", home) {
+            .Some(path) => assert path == "${home}/.bashrc",
+            .None => assert false,
+        }
+        match cli_find_shell_config("", "", home) {
+            .Some(path) => assert path == "${home}/.bashrc",
+            .None => assert false,
+        }
+        cli_test_reset_dir(home)
+        assert cli_find_shell_config("/bin/zsh", "", home) is .None
+        cli_test_reset_dir(base)
+    }
+}
+
+test "cli uninstall core removes curl install files and cleans shell config" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.SystemFs,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+    } {
+        let base = "/tmp/kajji-blood-cli-uninstall-curl"
+        cli_test_reset_dir(base)
+        let home = "${base}/home"
+        let rcfile = "${home}/.zshrc"
+        let binpath = "${home}/.kajji/bin/kajji"
+        cli_test_write("${home}/.config/kajji/config.json", "{}")?
+        cli_test_write("${home}/.local/state/kajji/state.json", "{}")?
+        cli_test_write(binpath, "binary")?
+        let rc = "export PATH=\"$$HOME/.kajji/bin:$$PATH\"\n\n# kajji\nexport PATH=\"${home}/.kajji/bin:$$PATH\"\n# keep\necho hi\n"
+        cli_test_write(rcfile, rc)?
+
+        let opts = CliUninstallOptions { keep_config: false, keep_data: false, dry_run: false, force: true }
+        let ctx = CliUninstallContext {
+            home: home.clone(),
+            shell_env: "/bin/zsh",
+            xdg_env: "",
+            exec_path: binpath.clone(),
+        }
+        let rc_code = cli_uninstall_core(opts, ctx, CliPm.Curl)
+        assert rc_code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "Uninstall kajji\nInstallation method: curl\n\nThe following will be removed:\n  ✓ Config: ~/.config/kajji\n  ✓ State: ~/.local/state/kajji\n  ✓ Shell PATH entry: ~/.zshrc\n  ✓ Binary: ~/.kajji/bin/kajji\nRemoved Config: ~/.config/kajji\nRemoved State: ~/.local/state/kajji\nCleaned PATH entry from ~/.zshrc\nRemoved binary: ~/.kajji/bin/kajji\nRemoved empty directory: ~/.kajji/bin\nRemoved empty directory: ~/.kajji\n\nDone\n"
+        assert !cli_test_exists("${home}/.config/kajji")
+        assert !cli_test_exists("${home}/.local/state/kajji")
+        assert !cli_test_exists(binpath)
+        assert !cli_test_exists("${home}/.kajji")
+        assert cli_test_exists(rcfile)
+        assert std.sys.Fs.read_text(rcfile)? == "export PATH=\"$$HOME/.kajji/bin:$$PATH\"\n# keep\necho hi\n"
+        cli_test_reset_dir(base)
+    }
+}
+
+test "cli uninstall core supports dry run, keep flags and cancellation" {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.SystemFs,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Process.Test,
+    } {
+        let base = "/tmp/kajji-blood-cli-uninstall-options"
+        cli_test_reset_dir(base)
+        let home = "${base}/home"
+        cli_test_write("${home}/.config/kajji/config.json", "{}")?
+        cli_test_write("${home}/.local/state/kajji/state.json", "{}")?
+
+        let ctx = CliUninstallContext {
+            home: home.clone(),
+            shell_env: "/bin/bash",
+            xdg_env: "",
+            exec_path: "/fake/kajji",
+        }
+        let dry = cli_uninstall_core(
+            CliUninstallOptions { keep_config: true, keep_data: false, dry_run: true, force: false },
+            ctx,
+            CliPm.Unknown,
+        )
+        assert dry == 0
+        let dry_out = std.sys.Stdio.Capture.stdout_text()?
+        assert dry_out
+            == "Uninstall kajji\nInstallation method: unknown\n\nThe following will be removed:\n  ○ Config: ~/.config/kajji (keeping)\n  ✓ State: ~/.local/state/kajji\n\nDry run - no changes made\n"
+        assert cli_test_exists("${home}/.config/kajji")
+        assert cli_test_exists("${home}/.local/state/kajji")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("n\n")
+        let cancelled = cli_uninstall_core(
+            CliUninstallOptions { keep_config: false, keep_data: false, dry_run: false, force: false },
+            ctx,
+            CliPm.Unknown,
+        )
+        assert cancelled == 0
+        let cancel_out = std.sys.Stdio.Capture.stdout_text()?
+        assert cancel_out.contains("Uninstall kajji? [y/N]")
+        assert cancel_out.contains("Cancelled\n")
+        assert !cancel_out.contains("Done")
+        assert cli_test_exists("${home}/.config/kajji")
+        assert cli_test_exists("${home}/.local/state/kajji")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let partial = cli_uninstall_core(
+            CliUninstallOptions { keep_config: false, keep_data: true, dry_run: false, force: false },
+            ctx,
+            CliPm.Unknown,
+        )
+        assert partial == 0
+        let partial_out = std.sys.Stdio.Capture.stdout_text()?
+        assert partial_out.contains("Skipping State\n")
+        assert partial_out.contains("Removed Config: ~/.config/kajji\n")
+        assert partial_out.contains("Could not detect package manager. Remove the binary manually if needed:\n  /fake/kajji\n")
+        assert partial_out.contains("\nDone\n")
+        assert !cli_test_exists("${home}/.config/kajji")
+        assert cli_test_exists("${home}/.local/state/kajji")
+        cli_test_reset_dir(base)
+    }
+}

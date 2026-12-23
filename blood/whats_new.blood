@@ -1,0 +1,744 @@
+/// The "What's New" screen shown after a major or minor version update, the changelog parser
+/// and version comparison behind it, and the state/config updates it makes. Ported from
+/// `WhatsNewScreen.tsx`, `utils/changelog.ts` and the startup check in `App.tsx`.
+namespace kajji
+
+@derive(Copy, Eq, Show)
+pub enum WhatsNewConfirm {
+    None
+    DisableWhatsNew
+    DisableAutoUpdates
+}
+
+/// One `- item` of a changelog version block.
+pub struct WhatsNewEntry {
+    category: str = ""
+    text: str = ""
+}
+
+/// One `## version` block of CHANGELOG.md.
+pub struct WhatsNewBlock {
+    version: str = ""
+    entries: Vec<WhatsNewEntry> = []
+}
+
+/// What parsing and comparing the changelog and state file decided at startup.
+pub struct WhatsNewEval {
+    show: bool = false
+    mark_seen: bool = false
+    changes: Vec<WhatsNewBlock> = []
+}
+
+/// One display row of the screen after wrapping.
+pub struct WhatsLine {
+    text: str = ""
+    /// 0 version, 1 category, 2 changelog entry, 3 blank row.
+    kind: u8 = 0
+}
+
+/// What the what's-new screen knows and what the user has confirmed.
+pub struct WhatsNewState {
+    /// `whatsNewDisabled` from the config.
+    disabled: bool = false
+    /// True once the startup load answered.
+    loaded: bool = false
+    changes: Vec<WhatsNewBlock> = []
+    top: u64 = 0
+    confirm: WhatsNewConfirm = WhatsNewConfirm.None
+    /// Pending writes for `main`'s flush: state `lastSeenVersion`, config switches.
+    save_state: bool = false
+    disable_whats_new: bool = false
+    disable_auto_updates: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Changelog parsing and version comparison (pure)
+// ---------------------------------------------------------------------------
+
+/// Compares two dotted versions by their first three numeric parts, like the TS app.
+pub fn whats_new_compare_versions(a: str, b: str) -> i64 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    for i in 0..3 {
+        let na: u64 = if i < pa.len() { std.num.parse_u64(pa[i].trim()) ?? 0 } else { 0 }
+        let nb: u64 = if i < pb.len() { std.num.parse_u64(pb[i].trim()) ?? 0 } else { 0 }
+        if na > nb { return 1i64 }
+        if na < nb { return -1i64 }
+    }
+    0i64
+}
+
+/// The TypeScript app's `isMajorOrMinorUpdate`: true when the major or minor part differs.
+pub fn whats_new_major_or_minor_update(current: str, last: str) -> bool {
+    let pc = current.split(".")
+    let pl = last.split(".")
+    let cmaj: u64 = if pc.len() > 0 { std.num.parse_u64(pc[0].trim()) ?? 0 } else { 0 }
+    let cmin: u64 = if pc.len() > 1 { std.num.parse_u64(pc[1].trim()) ?? 0 } else { 0 }
+    let lmaj: u64 = if pl.len() > 0 { std.num.parse_u64(pl[0].trim()) ?? 0 } else { 0 }
+    let lmin: u64 = if pl.len() > 1 { std.num.parse_u64(pl[1].trim()) ?? 0 } else { 0 }
+    cmaj != lmaj || cmin != lmin
+}
+
+/// Removes markdown links from a changelog entry, like `stripLinks` in `changelog.ts`.
+pub fn whats_new_strip_links(text: str) -> str {
+    // 1 & 2: [`code`](url) -> nothing; [text](url) -> text.
+    let step1 = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '[' {
+            let close: u64 = 0
+            let have_close = false
+            let j = i + 1
+            while j < n {
+                if text.byte(j) == ']' {
+                    close = j
+                    have_close = true
+                    break
+                }
+                if text.byte(j) == '\n' { break }
+                j += 1
+            }
+            if have_close && close + 1 < n && text.byte(close + 1) == '(' {
+                let end = close + 2
+                let found = false
+                while end < n && text.byte(end) != ')' {
+                    if text.byte(end) == '\n' { break }
+                    end += 1
+                }
+                if end < n && text.byte(end) == ')' {
+                    found = true
+                    end += 1
+                }
+                if found {
+                    let inner: view str = text[i + 1..close]
+                    let is_code = inner.len() >= 2
+                        && inner.byte(0) == '`'
+                        && inner.byte(inner.len() - 1) == '`'
+                    if !is_code { step1.push_str(inner) }
+                    i = end
+                    continue
+                }
+            }
+        }
+        step1.push_byte(text.byte(i))
+        i += 1
+    }
+    let s1 = std.text.from_utf8_lossy(step1.view_of())
+    // 3 & 4: remove parentheses that hold only whitespace or commas.
+    let step2 = std.bytes.Bytes.with_capacity(s1.len())
+    let m = s1.len()
+    let k: u64 = 0
+    while k < m {
+        if s1.byte(k) == '(' {
+            let close = s1.find_from(")", k + 1) ?? m
+            if close < m {
+                let inside: view str = s1[k + 1..close]
+                let empty = true
+                for q in 0..inside.len() {
+                    let b = inside.byte(q)
+                    if !(b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',') {
+                        empty = false
+                    }
+                }
+                if empty {
+                    k = close + 1
+                    continue
+                }
+            }
+        }
+        step2.push_byte(s1.byte(k))
+        k += 1
+    }
+    let s2 = std.text.from_utf8_lossy(step2.view_of())
+    // 5: spaces before commas; comma followed by whitespace becomes ", "; collapse spaces.
+    let step3 = std.bytes.Bytes.with_capacity(s2.len())
+    let p = s2.len()
+    let idx: u64 = 0
+    while idx < p {
+        let b = s2.byte(idx)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            while idx + 1 < p {
+                let nb = s2.byte(idx + 1)
+                if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' { idx += 1 } else { break }
+            }
+            step3.push_byte(32u8)
+        } else {
+            step3.push_byte(b)
+        }
+        idx += 1
+    }
+    let s3 = std.text.from_utf8_lossy(step3.view_of())
+    let cleaned = s3.replace(" ,", ",")
+    cleaned.replace(", ", ", ").trim()
+}
+
+/// Parses CHANGELOG.md into its version blocks, categories and entries.
+pub fn whats_new_parse_changelog(content: str) -> Vec<WhatsNewBlock> {
+    let blocks: Vec<WhatsNewBlock> = []
+    let current_index: i64 = -1
+    let category = ""
+    for raw_line in content.split("\n") {
+        let line = recovery_trim_end(raw_line)
+        // `## version`
+        if line.starts_with("##") && !line.starts_with("###") {
+            let after: view str = line[2..]
+            let trimmed = after.trim()
+            if !trimmed.is_empty() && after.len() > 0 {
+                let after_first = after.byte(0)
+                if after_first == ' ' || after_first == '\t' {
+                    blocks.push(WhatsNewBlock { version: trimmed.clone(), entries: [] })
+                    current_index = if blocks.len() > 0 { (blocks.len() - 1).to_i64() } else { -1 }
+                    category = ""
+                    continue
+                }
+            }
+        }
+        // `### category`
+        if line.starts_with("###") && !line.starts_with("####") {
+            let after: view str = line[3..]
+            if after.len() > 0 && (after.byte(0) == ' ' || after.byte(0) == '\t') {
+                category = recovery_lower(after.trim())
+                continue
+            }
+        }
+        // `- entry`
+        if current_index >= 0 && !category.is_empty() {
+            let trimmed_start = line.trim()
+            if trimmed_start.starts_with("-") && trimmed_start.len() > 1 {
+                let second = trimmed_start.byte(1)
+                if second == ' ' || second == '\t' {
+                    let entry_text: view str = trimmed_start[1..]
+                    let stripped = whats_new_strip_links(entry_text.trim())
+                    if !stripped.is_empty() {
+                        let idx = current_index.to_u64()
+                        blocks[idx].entries.push(WhatsNewEntry {
+                            category: category.clone(),
+                            text: stripped,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// The blocks newer than `since_version`, newest first as in the changelog.
+pub fn whats_new_changes_since(blocks: Vec<WhatsNewBlock>, since_version: str) -> Vec<WhatsNewBlock> {
+    let out: Vec<WhatsNewBlock> = []
+    for b in blocks {
+        if whats_new_compare_versions(b.version, since_version) > 0 {
+            out.push(WhatsNewBlock {
+                version: b.version.clone(),
+                entries: b.entries.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn whats_new_state_last_seen(text: str) -> Option<str> {
+    if text.trim().is_empty() { return .None }
+    let state: WhatsNewStateFile = try {
+        std.json.decode<WhatsNewStateFile>(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match state.last_seen {
+        .None => .None,
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+    }
+}
+
+@derive(std.Json)
+priv struct WhatsNewStateFile {
+    @std.Json(rename: "lastSeenVersion") last_seen: Option<str> = .None
+}
+
+/// The startup decision: whether to show changes, record the version, or do nothing.
+pub fn whats_new_evaluate(
+    changelog_text: str,
+    state_text: str,
+    disabled: bool,
+    current_version: str,
+) -> WhatsNewEval {
+    let blocks = whats_new_parse_changelog(changelog_text)
+    let last = whats_new_state_last_seen(state_text)
+    let .Some(last_seen) = last else {
+        return WhatsNewEval { show: false, mark_seen: true, changes: [] }
+    }
+    if disabled { return WhatsNewEval {} }
+    if current_version == "0.0.0" { return WhatsNewEval {} }
+    if last_seen == current_version { return WhatsNewEval {} }
+    if !whats_new_major_or_minor_update(current_version, last_seen) { return WhatsNewEval {} }
+    let changes = whats_new_changes_since(blocks, last_seen)
+    if changes.len() > 0 {
+        return WhatsNewEval { show: true, mark_seen: false, changes }
+    }
+    WhatsNewEval { show: false, mark_seen: true, changes: [] }
+}
+
+// ---------------------------------------------------------------------------
+// Requests, answers and state writes
+// ---------------------------------------------------------------------------
+
+/// Asks the worker for the state file and CHANGELOG.md, so the UI starts before either is read.
+pub fn whats_new_request(mut s: State) {
+    let script = whats_new_load_script()
+    let args: Vec<str> = ["-c", script]
+    s.outbox.push(Req.Run { tag: "whatsnew.load", program: "/bin/sh", args })
+}
+
+/// Splits the load script's output into home, state-file text and changelog text.
+pub fn whats_new_unwrap(stdout: str) -> (str, str, str) {
+    let lines = stdout.split("\n")
+    let home = if lines.len() > 0 { lines[0].trim() } else { "" }
+    let state = ""
+    let changelog = ""
+    let mode: u8 = 0
+    let state_first = true
+    let log_first = true
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "BEGIN_STATE" { mode = 1; continue }
+        if line == "END_STATE" { mode = 0; continue }
+        if line == "BEGIN_CHANGELOG" { mode = 2; continue }
+        if line == "END_CHANGELOG" { mode = 0; continue }
+        if mode == 1 {
+            if !state_first { state.push("\n") }
+            state.push(line)
+            state_first = false
+        } else if mode == 2 {
+            if !log_first { changelog.push("\n") }
+            changelog.push(line)
+            log_first = false
+        }
+    }
+    (home, state, changelog)
+}
+
+/// The answer to a `Req.Run` whose tag starts with "whatsnew.".
+pub fn whats_new_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    let _ = ok
+    let _ = stderr
+    if tag != "whatsnew.load" { return }
+    let (home, state_text, changelog) = whats_new_unwrap(stdout)
+    if !home.is_empty() { s.start.home = home }
+    s.whats.loaded = true
+    let eval = whats_new_evaluate(changelog, state_text, s.whats.disabled, s.version)
+    let WhatsNewEval { show, mark_seen, changes } = eval
+    if show && s.screen == AppScreen.Main {
+        s.whats.changes = changes
+        s.whats.top = 0
+        s.whats.confirm = WhatsNewConfirm.None
+        s.screen = AppScreen.WhatsNew
+    } else if mark_seen {
+        s.whats.save_state = true
+    }
+}
+
+/// Reads a text file, or `None` when it is missing or unreadable.
+priv fn whats_new_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists { return .None }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Writes `text` to `path`, creating `dir` first. Stops quietly when either step fails.
+priv fn whats_new_write_file(dir: str, path: str, text: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let _ = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+/// Applies pending what's-new state/config writes. Called by `main` after each event/update;
+/// reads the files fresh so other keys and concurrent edits are kept.
+pub fn whats_new_flush(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.whats.save_state && !s.whats.disable_whats_new && !s.whats.disable_auto_updates {
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        if s.whats.save_state {
+            let path = repos_state_path(home)
+            let existing = match whats_new_read_text(path) {
+                .Some(t) => t,
+                .None => match whats_new_read_text(repos_legacy_state_path(home)) {
+                    .Some(t) => t,
+                    .None => "{\"recentRepos\": []}",
+                },
+            }
+            let next = repos_set_string(existing, "lastSeenVersion", s.version)
+            whats_new_write_file(repos_state_dir(home), path, next)
+        }
+        if s.whats.disable_whats_new || s.whats.disable_auto_updates {
+            let cfg_path = "${home}/.config/kajji/config.json"
+            let existing = match whats_new_read_text(cfg_path) {
+                .Some(t) => t,
+                .None => "{}",
+            }
+            let text = if s.whats.disable_whats_new {
+                config_set_bool_text(existing, "whatsNewDisabled", true)
+            } else {
+                existing
+            }
+            let final_text = if s.whats.disable_auto_updates {
+                config_set_bool_text(text, "autoUpdatesDisabled", true)
+            } else {
+                text
+            }
+            whats_new_write_file("${home}/.config/kajji", cfg_path, final_text)
+        }
+    }
+    s.whats.save_state = false
+    s.whats.disable_whats_new = false
+    s.whats.disable_auto_updates = false
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// The what's-new panel width: 80% of the screen, at most 80 columns, like the TS screen.
+pub fn whats_new_panel_width(cols: u64) -> u16 {
+    let pct = cols * 8 / 10
+    let capped = if pct > 80 { 80 } else { pct }
+    let room = if cols > 2 { cols - 2 } else if cols > 0 { cols } else { 1 }
+    let w = if capped > room { room } else { capped }
+    if w == 0 { 1 } else { w.to_u16() }
+}
+
+priv fn whats_new_capitalize(word: str) -> str {
+    if word.is_empty() { return "" }
+    let b = word.byte(0)
+    let upper = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+    let out = std.bytes.Bytes.with_capacity(word.len())
+    out.push_byte(upper)
+    if word.len() > 1 {
+        let rest: view str = word[1..]
+        out.push_str(rest)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn whats_new_hyphen_break(word: str, room: u64) -> u64 {
+    if room == 0 { return 0 }
+    let last: i64 = -1
+    let n = word.len()
+    for i in 0..n {
+        if word.byte(i) == '-' {
+            let prefix: view str = word[0..i + 1]
+            if prefix.str_width() <= room {
+                last = (i + 1).to_i64()
+            }
+        }
+    }
+    if last < 0 { 0 } else { last.to_u64() }
+}
+
+priv fn whats_new_wrap_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0 { out.push(text.clone()); return out }
+    let words = text.split(" ")
+    let current = ""
+    let cur_w: u64 = 0
+    for word in words {
+        if word.is_empty() { continue }
+        let rest = word.clone()
+        loop {
+            let ww = rest.str_width()
+            if cur_w == 0 {
+                if ww <= width {
+                    current = rest
+                    cur_w = ww
+                    break
+                }
+                let chunks = whats_new_split_long(rest, width)
+                for j in 0..chunks.len() {
+                    if j + 1 == chunks.len() {
+                        current = chunks[j].clone()
+                        cur_w = chunks[j].str_width()
+                    } else {
+                        out.push(chunks[j].clone())
+                    }
+                }
+                break
+            }
+            if cur_w + 1 + ww <= width {
+                current.push(" ")
+                current.push(rest)
+                cur_w += 1 + ww
+                break
+            }
+            let room = if width > cur_w + 1 { width - cur_w - 1 } else { 0 }
+            let split = whats_new_hyphen_break(rest, room)
+            if split > 0 && split < rest.len() {
+                let head = rest[0..split].clone()
+                let tail = rest[split..].clone()
+                current.push(" ")
+                current.push(head)
+                out.push(current.clone())
+                current = ""
+                cur_w = 0
+                rest = tail
+                continue
+            }
+            out.push(current.clone())
+            current = ""
+            cur_w = 0
+        }
+    }
+    if cur_w > 0 || !current.is_empty() { out.push(current) }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn whats_new_split_long(word: str, width: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let n = word.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let end = std.text.cluster_bounded(word, i, n).end
+        let next = if end <= i { i + 1 } else { end }
+        let cw = ui.tokens.cluster_width_with(word, i, next, ui.tokens.WidthMethod.Unicode)
+        if col > 0 && col + cw > width {
+            let part: view str = word[start..i]
+            chunks.push(part.to_owned())
+            start = i
+            col = 0
+        }
+        col += cw
+        i = next
+    }
+    if i > start {
+        let part: view str = word[start..i]
+        chunks.push(part.to_owned())
+    }
+    if chunks.len() == 0 { chunks.push(word.clone()) }
+    chunks
+}
+
+/// Builds the wrapped display rows for `changes`, `inner_w` cells wide.
+pub fn whats_new_lines(changes: Vec<WhatsNewBlock>, inner_w: u64) -> Vec<WhatsLine> {
+    let lines: Vec<WhatsLine> = []
+    let text_w: u64 = if inner_w > 5 { inner_w - 5 } else { 1 }
+    for block in changes {
+        lines.push(WhatsLine { text: "v${block.version}", kind: 0 })
+        let cats: Vec<str> = []
+        for e in block.entries {
+            if !cats.contains(e.category) { cats.push(e.category.clone()) }
+        }
+        for cat in cats {
+            let cap = whats_new_capitalize(cat)
+            lines.push(WhatsLine { text: " ${cap}:", kind: 1 })
+            for e in block.entries {
+                if e.category != cat { continue }
+                let wrapped = whats_new_wrap_text(e.text, text_w)
+                for j in 0..wrapped.len() {
+                    let prefix = if j == 0 { "   - " } else { "     " }
+                    lines.push(WhatsLine {
+                        text: "${prefix}${wrapped[j]}",
+                        kind: 2,
+                    })
+                }
+            }
+        }
+        lines.push(WhatsLine { text: "", kind: 3 })
+    }
+    lines
+}
+
+pub fn whats_new_viewport(s: State) -> (Vec<WhatsLine>, u64, u64) {
+    let cols = s.layout.cols.to_u64()
+    let panel_w = whats_new_panel_width(cols).to_u64()
+    let inner_w = if panel_w > 4 { panel_w - 4 } else { 1 }
+    let lines = whats_new_lines(s.whats.changes, inner_w)
+    let total = lines.len()
+    let viewport = std.num.min<u64>(total, 20)
+    (lines, total, viewport)
+}
+
+fn whats_new_scroll(mut s: State, delta: i64) {
+    let (_, total, viewport) = whats_new_viewport(s)
+    s.whats.top = kit_scroll(s.whats.top, delta, total, viewport)
+}
+
+/// Draws the what's-new screen over the wave background.
+pub fn whats_new_draw(s: State, mut v: tui.View<Msg>) {
+    let pal = s.pal.clone()
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let panel_w = whats_new_panel_width(cols)
+    let opacity = if start_screen_light(pal) { 0.85 } else { 0.5 }
+    let (lines, total, viewport) = whats_new_viewport(s)
+    let max_top = if total > viewport { total - viewport } else { 0 }
+    let top = if s.whats.top > max_top { max_top } else { s.whats.top }
+    wave_screen(pal, cols, rows, s.anim_ms, pal.brand, opacity, "whats_panel", panel_w, mut v) { mut v =>
+        v.text("What's New", tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text,
+            background: pal.background,
+            bold: true,
+        })
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            for i in 0..viewport {
+                let idx = top + i
+                if idx < lines.len() {
+                    let line = lines[idx].clone()
+                    let fg = if line.kind == 0 {
+                        pal.brand
+                    } else if line.kind == 1 {
+                        pal.text_muted
+                    } else {
+                        pal.text
+                    }
+                    let bold = line.kind == 1
+                    v.text_untrusted(line.text, tui.TextOptions {
+                        width: .Fill,
+                        height: .fixed(1),
+                        foreground: fg,
+                        background: pal.background,
+                        bold,
+                    })
+                }
+            }
+        }
+        let hints: Vec<Hint> = match s.whats.confirm {
+            .DisableWhatsNew => [hint("d", "confirm don't show again"), hint("esc", "cancel")],
+            .DisableAutoUpdates => [hint("u", "confirm disable auto-updates"), hint("esc", "cancel")],
+            .None => [
+                hint("d", "don't show again"),
+                hint("u", "disable auto-updates"),
+                hint("enter", "continue"),
+            ],
+        }
+        wave_hints_row(mut v, pal, hints, panel_w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// Handles a key or wheel turn on the what's-new screen.
+pub fn whats_new_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    let _ = bytes
+    if ev is terminal.Event.Mouse { kind, .. } {
+        if s.whats.confirm == WhatsNewConfirm.None {
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                whats_new_scroll(mut s, 1i64)
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                whats_new_scroll(mut s, -1i64)
+                return tui.Action.Redraw
+            }
+        }
+        return tui.Action.None
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return tui.Action.None }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let have = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if have != 0 { return tui.Action.None }
+    match s.whats.confirm {
+        .DisableWhatsNew => {
+            if code == terminal.KEY_ESCAPE {
+                s.whats.confirm = WhatsNewConfirm.None
+                return tui.Action.Redraw
+            }
+            if key_matches("d", ev) {
+                s.whats.confirm = WhatsNewConfirm.None
+                s.whats.save_state = true
+                s.whats.disable_whats_new = true
+                s.screen = AppScreen.Main
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        .DisableAutoUpdates => {
+            if code == terminal.KEY_ESCAPE {
+                s.whats.confirm = WhatsNewConfirm.None
+                return tui.Action.Redraw
+            }
+            if key_matches("u", ev) {
+                s.whats.confirm = WhatsNewConfirm.None
+                s.whats.save_state = true
+                s.whats.disable_auto_updates = true
+                s.screen = AppScreen.Main
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        .None => {},
+    }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || key_matches("q", ev) {
+        s.whats.save_state = true
+        s.screen = AppScreen.Main
+        return tui.Action.Redraw
+    }
+    if key_matches("d", ev) {
+        s.whats.confirm = WhatsNewConfirm.DisableWhatsNew
+        return tui.Action.Redraw
+    }
+    if key_matches("u", ev) {
+        s.whats.confirm = WhatsNewConfirm.DisableAutoUpdates
+        return tui.Action.Redraw
+    }
+    if key_matches("j,down", ev) {
+        whats_new_scroll(mut s, 1i64)
+        return tui.Action.Redraw
+    }
+    if key_matches("k,up", ev) {
+        whats_new_scroll(mut s, -1i64)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let (_, _, viewport) = whats_new_viewport(s)
+        let step: i64 = if viewport > 0 { viewport.to_i64() } else { 10i64 }
+        whats_new_scroll(mut s, step)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        let (_, _, viewport) = whats_new_viewport(s)
+        let step: i64 = if viewport > 0 { viewport.to_i64() } else { 10i64 }
+        whats_new_scroll(mut s, 0i64 - step)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_HOME {
+        s.whats.top = 0
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_END {
+        let (_, total, viewport) = whats_new_viewport(s)
+        s.whats.top = if total > viewport { total - viewport } else { 0 }
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+
+priv fn whats_new_load_script() -> str {
+    "printf '%s\\n' \"$$HOME\"\nprintf 'BEGIN_STATE\\n'\nif [ -f \"$$HOME/.local/state/kajji/state.json\" ]; then\n    cat \"$$HOME/.local/state/kajji/state.json\"\nelif [ -f \"$$HOME/.config/kajji/state.json\" ]; then\n    cat \"$$HOME/.config/kajji/state.json\"\nfi\nprintf '\\nEND_STATE\\n'\nprintf 'BEGIN_CHANGELOG\\n'\nexe=$$(ps -p $$PPID -o comm= 2>/dev/null)\ncase \"$$exe\" in /*) dir=$$(dirname \"$$exe\");; *) dir=/nonexistent;; esac\nf=\"\"\nif [ -n \"$$KAJJI_CHANGELOG\" ] && [ -f \"$$KAJJI_CHANGELOG\" ]; then\n    f=\"$$KAJJI_CHANGELOG\"\nelif [ -f \"$$dir/CHANGELOG.md\" ]; then\n    f=\"$$dir/CHANGELOG.md\"\nelif [ -f \"$$dir/../CHANGELOG.md\" ]; then\n    f=\"$$dir/../CHANGELOG.md\"\nfi\nif [ -n \"$$f\" ]; then\n    cat \"$$f\"\nfi\nprintf '\\nEND_CHANGELOG\\n'\n"
+}

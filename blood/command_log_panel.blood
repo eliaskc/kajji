@@ -30,6 +30,17 @@ pub fn command_log_settle(mut s: State) {
     }
 }
 
+/// Adds `lines` to the output of the running `command`, and keeps the tail in view.
+pub fn command_log_streamed(mut s: State, command: str, lines: Vec<Text>) {
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == command {
+            for l in lines { s.command_log[i].output.push(l.clone()) }
+            command_log_follow(mut s)
+            return
+        }
+    }
+}
+
 priv fn command_log_age(e: CmdEntry, now_ms: u64) -> u64 {
     if now_ms > e.at_ms { now_ms - e.at_ms } else { 0 }
 }
