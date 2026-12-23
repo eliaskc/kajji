@@ -1,7 +1,9 @@
 // Drives the Blood build of kajji in a virtual terminal and prints its screen as text.
 //
-//   bun scripts/blood-shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [STEP...]
+//   bun scripts/blood-shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
 //
+// `--svg FILE` also saves the final screen as an SVG image, with its colors. The app follows
+// `NO_COLOR` and `TERM`, so unset `NO_COLOR` and set `TERM=xterm-256color` to see them.
 // `--ts` launches the TypeScript kajji instead, to compare the two side by side.
 //
 // Steps run in order:
@@ -19,6 +21,7 @@ let cwd = root
 let cols = 120
 let rows = 36
 let ts = false
+let svg = ""
 const steps: string[] = []
 
 const argv = process.argv.slice(2)
@@ -26,6 +29,7 @@ for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === "--bin") bin = resolve(argv[++i]!)
     else if (arg === "--ts") ts = true
+    else if (arg === "--svg") svg = resolve(argv[++i]!)
     else if (arg === "--cwd") cwd = resolve(argv[++i]!)
     else if (arg === "--cols") cols = Number(argv[++i])
     else if (arg === "--rows") rows = Number(argv[++i])
@@ -50,9 +54,11 @@ try {
         inheritEnv: true,
     })
     const print = async (label: string) => {
-        const text = await session.screen.text({ settleMs: 0, deadlineMs: 2_000 } as never).catch(
-            async () => (await session.screen.capture({ allowIncomplete: true } as never)).text,
-        )
+        const text = await session.screen
+            .text({ settleMs: 0, deadlineMs: 2_000 } as never)
+            .catch(
+                async () => (await session.screen.capture({ allowIncomplete: true } as never)).text,
+            )
         console.log(`--- ${label} (${cols}x${rows}) ---`)
         console.log(text)
     }
@@ -80,6 +86,10 @@ try {
         console.error(String(error))
     }
     await print(failed ? "screen at failure" : "final")
+    if (svg) {
+        const shot = await session.screen.capture({ includeSvg: true, allowIncomplete: true })
+        if (shot.svg) await Bun.write(svg, shot.svg)
+    }
     await session.stop()
 } finally {
     await terminal.close()
