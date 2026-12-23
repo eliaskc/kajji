@@ -64,7 +64,7 @@ test "the command log shows short change ids" {
 test "the log asks for more revisions as the selection nears the end" {
     let s = State.new("/repo", "repo")
     s.log_loading = false
-    for i in 0..50 { s.commits.push(Commit { change_id: "c${i}" }) }
+    for i in 0..50 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
     s.log_more = true
     s.outbox.clear()
     s.log_sel = 10
@@ -94,4 +94,19 @@ test "the remote bookmarks load only when a view shows them" {
     assert s.bookmarks_loading
     let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [] })
     assert !s.bookmarks_loading && s.bookmarks_all
+}
+
+test "the log asks for more revisions when scrolled near the end" {
+    let s = State.new("/repo", "repo")
+    s.log_loading = false
+    for i in 0..50 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
+    s.log_more = true
+    s.outbox.clear()
+    s.layout.log.h = 20
+    s.log_top = 10
+    s.request_more_log()
+    assert s.outbox.len() == 0
+    s.log_top = 60
+    s.request_more_log()
+    assert s.log_limit == 100
 }
