@@ -266,7 +266,7 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
     if s.modal.kind != ModalKind.None {
         return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
     }
-    if ev is terminal.Event.Mouse { kind, col, row, .. } {
+    if ev is terminal.Event.Mouse { kind, col, row, mods, .. } {
         if kind == terminal.MOUSE_RELEASE {
             s.drag = .None
             return tui.Action.None
@@ -284,6 +284,21 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
             let den: u64 = if r.h > 2 { r.h.to_u64() - 2 } else { 1 }
             let num: u64 = if row.to_u64() > first { row.to_u64() - first } else { 0 }
             scroll_panel_to(mut s, panel, num, den)
+            return tui.Action.Redraw
+        }
+        // A sideways wheel, or the wheel with shift held, scrolls sideways.
+        let shift = (mods & terminal.MOD_SHIFT) != 0
+        let sideways = kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT
+            || (shift && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN))
+        if sideways {
+            let right = kind == terminal.MOUSE_SCROLL_RIGHT || kind == terminal.MOUSE_SCROLL_DOWN
+            let .Some(over) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+            match over {
+                .Log => if !s.files_open { log_hwheel(mut s, s.layout.log, s.log_tab == LogTab.Oplog, right) },
+                .Bookmarks => if s.files_open { log_hwheel(mut s, s.layout.bookmarks, false, right) } else { bookmarks_hwheel(mut s, right) },
+                .Detail => detail_hwheel(mut s, right),
+                .CommandLog => {},
+            }
             return tui.Action.Redraw
         }
         let down = kind == terminal.MOUSE_SCROLL_DOWN

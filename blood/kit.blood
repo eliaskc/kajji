@@ -99,6 +99,42 @@ pub fn kit_text_clip(t: Text, width: u64) -> Text {
     Text { s: text, spans }
 }
 
+/// `t` scrolled sideways: its first `keep` cells stay, the next `skip` cells are left out.
+pub fn kit_text_scrolled(t: Text, keep: u64, skip: u64) -> Text {
+    if skip == 0 { return t.clone() }
+    let a = kit_clip_len(t.s, keep)
+    let b = kit_clip_len(t.s, keep + skip)
+    if b <= a { return t.clone() }
+    let cut = b - a
+    let head: view str = t.s[0..a]
+    let tail: view str = t.s[b..t.s.len()]
+    let text = head.to_owned()
+    text.push(tail)
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let from = sp.off.to_u64()
+        let to = from + sp.len.to_u64()
+        // The part before the gap, then the part after it, moved left.
+        if from < a {
+            let end = if to > a { a } else { to }
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+        if to > b {
+            let start = if from > b { from } else { b }
+            spans.push(Span { off: (start - cut).to_u32(), len: (to - start).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+    }
+    Text { s: text, spans }
+}
+
+/// A sideways scroll position moved by one wheel step, kept within what the widest row needs:
+/// `widest` cells of content in a `width` cells wide list.
+pub fn kit_scroll_x(x: u64, right: bool, widest: u64, width: u64) -> u64 {
+    let max_x = if widest > width { widest - width } else { 0 }
+    let next = if right { x + 3 } else if x > 3 { x - 3 } else { 0 }
+    if next > max_x { max_x } else { next }
+}
+
 /// Draws `t` as one row, hard-clipped to `width` cells: a row wider than its panel is cut at the
 /// edge rather than ending in `…`, matching the TypeScript lists.
 pub fn kit_text_row_clipped(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions, width: u64) {

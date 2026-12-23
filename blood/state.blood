@@ -348,6 +348,10 @@ pub struct State {
     /// Config applied to this state: theme mode (for terminal background reports) and the
     /// keybind overrides used by `commands()` callers.
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// How far the revisions, the operations and the bookmarks are scrolled sideways, in cells.
+    log_x: u64 = 0
+    op_x: u64 = 0
+    bookmark_x: u64 = 0
     /// The last answer to `Req.RepoState`, "" when there is no baseline (see `auto_refresh.blood`).
     repo_state: str = ""
     repo_checking: bool = false

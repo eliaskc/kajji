@@ -204,7 +204,11 @@ pub fn bookmarks_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
                         bookmarks_row_text_with_prs(s.bookmarks[bi], s.pal, s.bookmarks, selected && focused, s.github_prs)
                     }
                             v.indexed(k) { mut v =>
-                                kit_text_row_clipped(mut v, text, opts, list_w.to_u64())
+                                if s.bookmark_x > 0 {
+                                    kit_text_row_clipped(mut v, kit_text_scrolled(text, 0, s.bookmark_x), opts, list_w.to_u64())
+                                } else {
+                                    kit_text_row_clipped(mut v, text, opts, list_w.to_u64())
+                                }
                                 v.on_click(Msg.PickBookmark { index: bi })
                             }
                         }
@@ -325,6 +329,18 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
         }
         _ => false,
     }
+}
+
+/// Sideways wheel: the whole list moves as one.
+pub fn bookmarks_hwheel(mut s: State, right: bool) {
+    let r = s.layout.bookmarks
+    let width: u64 = if r.w > 1 { r.w.to_u64() - 1 } else { r.w.to_u64() }
+    let widest: u64 = 0
+    for bi in bookmarks_visible(s) {
+        let text = bookmarks_row_text_with_prs(s.bookmarks[bi], s.pal, s.bookmarks, false, s.github_prs)
+        widest = std.num.max<u64>(widest, text_width(text))
+    }
+    s.bookmark_x = kit_scroll_x(s.bookmark_x, right, widest, width)
 }
 
 pub fn bookmarks_wheel(mut s: State, down: bool) {

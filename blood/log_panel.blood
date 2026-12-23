@@ -43,6 +43,27 @@ pub fn log_wheel(mut s: State, down: bool) {
     }
 }
 
+/// The marker and its spacing in front of every operation line.
+priv const log_op_gutter: u64 = 3
+
+/// Sideways wheel over the panel at `r` showing the revisions, or the operations when
+/// `ops`. The whole list moves as one, and the graph stays where it is.
+pub fn log_hwheel(mut s: State, r: Rect, ops: bool, right: bool) {
+    let width = log_list_width(r).to_u64()
+    let widest: u64 = 0
+    if ops {
+        for o in s.ops {
+            for l in o.lines { widest = std.num.max<u64>(widest, text_width(l)) }
+        }
+        s.op_x = kit_scroll_x(s.op_x, right, widest, width)
+    } else {
+        for c in s.commits {
+            for l in c.lines { widest = std.num.max<u64>(widest, text_width(l)) }
+        }
+        s.log_x = kit_scroll_x(s.log_x, right, widest, width)
+    }
+}
+
 /// Mouse wheel over the revisions list under Files in the files layout.
 pub fn log_revisions_wheel(mut s: State, down: bool) {
     let height = log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
@@ -410,7 +431,11 @@ priv fn log_draw_commit_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u
             v.indexed(i) { mut v =>
                 v.col_keyed("commit", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
                     for li in from..to {
-                        kit_text_row_clipped(mut v, s.commits[i].lines[li], opts, width)
+                        if s.log_x > 0 {
+                            kit_text_row_clipped(mut v, kit_text_scrolled(s.commits[i].lines[li], s.commits[i].gutter, s.log_x), opts, width)
+                        } else {
+                            kit_text_row_clipped(mut v, s.commits[i].lines[li], opts, width)
+                        }
                     }
                 }
                 v.on_click(Msg.PickCommit { index: i })
@@ -630,7 +655,11 @@ priv fn log_draw_op_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, 
             v.indexed(i) { mut v =>
                 v.col_keyed("op", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
                     for li in from..to {
-                        kit_text_row_clipped(mut v, s.ops[i].lines[li], opts, width)
+                        if s.op_x > 0 {
+                            kit_text_row_clipped(mut v, kit_text_scrolled(s.ops[i].lines[li], log_op_gutter, s.op_x), opts, width)
+                        } else {
+                            kit_text_row_clipped(mut v, s.ops[i].lines[li], opts, width)
+                        }
                     }
                 }
                 v.on_click(Msg.PickOp { index: i })

@@ -1443,6 +1443,16 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
     }
 }
 
+/// Sideways wheel over the diff. Does nothing while long lines wrap.
+pub fn detail_hwheel(mut s: State, right: bool) {
+    if s.diff_wrap { return }
+    let width = detail_live_width(mut s)
+    detail_ensure_cache(mut s, width)
+    let max_x = detail_max_scroll_left(s, width)
+    let next = if right { s.detail_x + 3 } else if s.detail_x > 3 { s.detail_x - 3 } else { 0 }
+    s.detail_x = if next > max_x { max_x } else { next }
+}
+
 pub fn detail_wheel(mut s: State, down: bool) {
     let width = detail_live_width(mut s)
     let height = detail_live_height(mut s)

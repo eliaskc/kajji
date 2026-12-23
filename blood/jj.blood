@@ -91,6 +91,7 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
                 let ref_line = parts[16].clone()
                 let first_line = "${gutter}${ref_line}"
                 commits.push(Commit {
+                    gutter: ansi_strip(gutter).str_width(),
                     change_id: ansi_strip(parts[1]).trim(),
                     commit_id: ansi_strip(parts[2]).trim(),
                     parents,
