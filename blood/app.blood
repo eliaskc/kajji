@@ -126,6 +126,15 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             detail_loaded(mut s)
         }
         .OpDone { entry } => op_done(mut s, move entry),
+        .Ran { tag, ok, stdout, stderr } => {
+            if tag.starts_with("github.") {
+                github_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("repos.") {
+                repos_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("bookmark.") {
+                bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
+            }
+        }
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,
         .PickTab { tab } => {
@@ -208,6 +217,17 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
             let (detail, error) = jj_load_detail(repo, rev, path)
             Msg.DetailLoaded { gen, detail, error }
         }
+        .Run { tag, program, args } => {
+            let cmd = std.sys.command(program)
+            cmd.args = args.clone()
+            cmd.cwd = repo.clone()
+            let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+                std.sys.IoError { .. } => return Msg.Ran { tag, ok: false, stdout: "", stderr: "could not run ${program}" }
+            }
+            if out.spawn is .Some(_) { return Msg.Ran { tag, ok: false, stdout: "", stderr: "could not run ${program}" } }
+            let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+            Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
+        }
         .Op { command, args } => {
             let out = jj_run(repo, args, true)
             let output = ansi_parse_lines(out.stdout)
@@ -283,6 +303,7 @@ pub fn main() -> u8 {
             return 1
         }
         let repo = root.stdout.clone()
+        repos_record(repo)
         let state = State.new(repo.clone(), base_name(repo))
         state.request_log()
         state.request_bookmarks()
@@ -323,6 +344,24 @@ pub fn main() -> u8 {
                 let _ = std.tasks.Task.join(move task)
                 let _ = std.tasks.Task.join(move task2)
                 let _ = std.tasks.Task.join(move task3)
+            }
+            if status == 0 && !state.switch_repo.is_empty() {
+                // Open another repository: start over there, or stay with a notice when it isn't one.
+                let next = jj_root(state.switch_repo)
+                state.switch_repo = ""
+                state.quit = false
+                state.outbox.clear()
+                if next.ok {
+                    repo = next.stdout.clone()
+                    repos_record(repo)
+                    state = State.new(repo.clone(), base_name(repo))
+                    state.request_log()
+                    state.request_bookmarks()
+                    state.outbox.push(Req.Oplog)
+                } else {
+                    state.set_notice("Not a jj repository", true)
+                }
+                continue
             }
             if status != 0 || state.interactive.len() == 0 { break }
             // The screen is back to normal here: give it to jj, then come back and reload.

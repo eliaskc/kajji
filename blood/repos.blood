@@ -1,0 +1,19 @@
+/// The repositories opened lately, and the modal that switches to one of them.
+namespace kajji
+
+/// Remembers that `repo` was opened now.
+pub fn repos_record(repo: str) {
+}
+
+/// Opens the modal that lists the recent repositories.
+pub fn repos_open(mut s: State) {
+    s.set_notice("Not built yet", false)
+}
+
+/// The user picked `item` in the modal.
+pub fn repos_submit(mut s: State, item: MenuItem) {
+}
+
+/// The answer to a `Req.Run` whose tag starts with "repos.".
+pub fn repos_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+}

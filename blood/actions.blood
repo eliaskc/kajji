@@ -420,6 +420,11 @@ pub fn perform(mut s: State, act: Act) {
             _ => {}
         },
         .JjDescribe => if s.ctx() == Ctx.Revisions { act_open_describe(mut s) },
+        .OpenRecent => repos_open(mut s),
+        .OpenPr => github_open(mut s, false),
+        .OpenPrDirect => github_open(mut s, true),
+        .BookmarkCompareOrigin => bookmark_compare_origin(mut s),
+        .BookmarkResetOrigin => bookmark_reset_origin(mut s),
         .JjSquash => if s.ctx() == Ctx.Revisions { act_open_squash(mut s) },
         .JjSplit => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "split") },
         .JjResolve => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "resolve") },
@@ -629,6 +634,12 @@ pub fn modal_submit(mut s: State) {
             let args: Vec<str> = ["bookmark", "set", name.clone(), "-r", rev, "--allow-backwards"]
             s.run_op(move args)
         }
+        .RecentRepos => {
+            let .Some(item) = act_choose_item(items, matches, sel) else { return }
+            repos_submit(mut s, item)
+        }
+        .BookmarkResetOrigin => bookmark_reset_origin_submit(mut s, subject),
+        .PrBookmark => github_submit(mut s, text, subject),
         .Palette => {
             let .Some(item) = act_choose_item(items, matches, sel) else { return }
             let idx = item.code.to_u64()
