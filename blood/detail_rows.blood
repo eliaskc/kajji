@@ -219,7 +219,7 @@ pub fn detail_wrap_prose(text: str, width: u64) -> Vec<str> {
     let parts: Vec<str> = []
     let n = text.len()
     if n == 0 {
-        parts.push("".clone())
+        parts.push("")
         return parts
     }
     let w = if width > 0 { width } else { 1 }
@@ -351,7 +351,14 @@ priv fn detail_push_split_hunk(mut rows: Vec<DetailRow>, file: u32, hunk: u32, h
 pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<DetailRow> {
     let rows: Vec<DetailRow> = []
     rows.push(DetailRow { kind: DetailRowKind.HeaderId })
-    rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor })
+    let author_line = "Author: ${d.author} <${d.email}>"
+    let author_w = author_line.str_width()
+    let author_chunks: u64 = if width > 0 && author_w > width {
+        (author_w + width - 1) / width
+    } else { 1 }
+    for p in 0..author_chunks {
+        rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor, part: p.to_u32() })
+    }
     rows.push(DetailRow { kind: DetailRowKind.Blank })
     rows.push(DetailRow { kind: DetailRowKind.Description, index: 0 })
     detail_push_body_rows(mut rows, d, width)

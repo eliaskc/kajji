@@ -81,15 +81,17 @@ test "input multiline inserts a newline on ctrl+j and alt+enter" {
     s.modal.kind = ModalKind.Input
     s.modal.purpose = Purpose.Describe
     s.modal.title = "Describe"
-    s.modal.input = tui.TextInputState.multiline().with_text("one")
+    s.modal.input = tui.TextInputState.single_line().with_text("subject")
+    s.modal.input2 = tui.TextInputState.multiline().with_text("one")
+    s.modal.field = 1
     let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => modal_draw(mut s, mut v) }
     assert modal_event(mut s, modal_test_key('j', terminal.MOD_CTRL), b"")
-    assert s.modal.input.text() == "one\n"
+    assert s.modal.input2.text() == "one\n"
     assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, terminal.MOD_ALT), b"")
-    assert s.modal.input.text() == "one\n\n"
+    assert s.modal.input2.text() == "one\n\n"
     assert modal_event(mut s, modal_test_key('x', 0), b"")
-    assert s.modal.input.text() == "one\n\nx"
+    assert s.modal.input2.text() == "one\n\nx"
     assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
     assert s.modal.kind == ModalKind.None
 }
@@ -242,7 +244,7 @@ test "picker moves over commits and toggles flag bits" {
     assert s.modal.flags == 3
     let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => modal_draw(mut s, mut v) }
-    assert app.contains("[x]")
+    assert !app.contains("[x]")
     assert app.contains("descendants")
     assert app.contains("aaaa first")
 

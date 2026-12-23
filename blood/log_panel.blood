@@ -299,7 +299,7 @@ priv fn log_draw_revisions(s: State, mut v: tui.View<Msg>, r: Rect, focused: boo
                     log_draw_commit_rows(s, mut v, top, h, focused)
                 }
             }
-            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
         }
     }
     if more_rows > 0 && r.h > footer_rows + 1 { log_draw_more_hint(mut v, s.pal) }
@@ -508,7 +508,7 @@ priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
                     log_draw_op_rows(s, mut v, top, h, focused)
                 }
             }
-            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
         }
     }
     if more_rows > 0 && r.h > 1 { log_draw_more_hint(mut v, s.pal) }
@@ -838,7 +838,7 @@ priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
                     }
                 }
             }
-            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
         }
     }
 }
@@ -892,5 +892,18 @@ priv fn log_files_act(mut s: State, act: Act) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn log_scroll_to(mut s: State, num: u64, den: u64) {
+    let height = log_height(s)
+    if s.files_open {
+        let rows = log_tree_rows(s)
+        s.file_top = kit_scroll_to(rows.len(), height, num, den)
+    } else if s.log_tab == LogTab.Oplog {
+        s.op_top = kit_scroll_to(log_ops_total(s.ops), height, num, den)
+    } else {
+        s.log_top = kit_scroll_to(log_commits_total(s.commits), height, num, den)
     }
 }

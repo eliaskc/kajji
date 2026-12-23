@@ -24,9 +24,10 @@ pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
         }
     }
     let avail = body_h - 1
-    let log_h = avail * 3 / 4
+    // The TS flex layout rounds fractional flex heights to the nearest row.
+    let log_h = (avail * 3 + 2) / 4
     let command_focused = s.focus == Focus.CommandLog
-    let detail_h = if command_focused { avail * 4 / 7 } else { avail * 4 / 5 }
+    let detail_h = if command_focused { (avail * 4 + 3) / 7 } else { (avail * 4 + 2) / 5 }
     Layout {
         cols, rows,
         log: Rect { x: 0, y: 0, w: left_w, h: log_h },
@@ -47,6 +48,15 @@ pub fn layout_panel_at(l: Layout, col: u32, row: u32) -> Option<Focus> {
     if rect_contains(l.detail, col, row) { return .Some(Focus.Detail) }
     if rect_contains(l.command_log, col, row) { return .Some(Focus.CommandLog) }
     .None
+}
+
+priv fn scroll_panel_to(mut s: State, panel: Focus, num: u64, den: u64) {
+    match panel {
+        .Log => log_scroll_to(mut s, num, den),
+        .Bookmarks => bookmarks_scroll_to(mut s, num, den),
+        .Detail => detail_scroll_to(mut s, num, den),
+        .CommandLog => command_log_scroll_to(mut s, num, den),
+    }
 }
 
 priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
@@ -141,6 +151,10 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
         }
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,
+        .ScrollTo { panel, num, den } => {
+            s.drag = .Some(panel)
+            scroll_panel_to(mut s, panel, num, den)
+        }
         .PickTab { tab } => {
             s.focus = Focus.Log
             s.log_tab = tab
@@ -181,6 +195,25 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
         return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
     }
     if ev is terminal.Event.Mouse { kind, col, row, .. } {
+        if kind == terminal.MOUSE_RELEASE {
+            s.drag = .None
+            return tui.Action.None
+        }
+        if kind == terminal.MOUSE_DRAG {
+            let .Some(panel) = s.drag else { return tui.Action.None }
+            let r = match panel {
+                .Log => s.layout.log,
+                .Bookmarks => s.layout.bookmarks,
+                .Detail => s.layout.detail,
+                .CommandLog => s.layout.command_log,
+            }
+            // The list starts under the panel's title row.
+            let first = r.y.to_u64() + 1
+            let den: u64 = if r.h > 2 { r.h.to_u64() - 2 } else { 1 }
+            let num: u64 = if row.to_u64() > first { row.to_u64() - first } else { 0 }
+            scroll_panel_to(mut s, panel, num, den)
+            return tui.Action.Redraw
+        }
         let down = kind == terminal.MOUSE_SCROLL_DOWN
         if !down && kind != terminal.MOUSE_SCROLL_UP { return tui.Action.None }
         let .Some(panel) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }

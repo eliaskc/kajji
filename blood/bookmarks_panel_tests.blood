@@ -192,17 +192,17 @@ test "bookmarks row text keeps jj styles and origin and deleted markers" {
     let origin = Bookmark { name: "main", remote: "origin", change_id: "rrrr", commit_id: "2222" }
     let t = bookmarks_row_text(local, pal, [local.clone(), origin.clone()], false)
     assert t.s == "main* changefu (empty) second"
-    assert bookmarks_test_fg(t, "main") == tui.Color.palette(5)
-    assert bookmarks_test_fg(t, "*") == tui.Color.palette(5)
-    assert bookmarks_test_fg(t, "c") == tui.Color.palette(5)
-    assert bookmarks_test_fg(t, "hangefu") == tui.Color.palette(8)
-    assert bookmarks_test_fg(t, "(empty)") == tui.Color.palette(2)
+    assert bookmarks_test_fg(t, "main") == ansi_color(5)
+    assert bookmarks_test_fg(t, "*") == ansi_color(5)
+    assert bookmarks_test_fg(t, "c") == ansi_color(5)
+    assert bookmarks_test_fg(t, "hangefu") == ansi_color(8)
+    assert bookmarks_test_fg(t, "(empty)") == ansi_color(2)
     assert bookmarks_test_fg(t, "second") == pal.text_muted
 
     let active = bookmarks_row_text(local, pal, [local.clone(), origin], true)
     assert active.s == "main* changefu (empty) second"
-    assert bookmarks_test_fg(active, "main") == tui.Color.palette(5)
-    assert bookmarks_test_fg(active, "hangefu") == tui.Color.palette(8)
+    assert bookmarks_test_fg(active, "main") == ansi_color(5)
+    assert bookmarks_test_fg(active, "hangefu") == ansi_color(8)
     assert bookmarks_test_fg(active, "second") == pal.selection_text
 
     // A local bookmark whose target matches origin has no marker.

@@ -93,9 +93,24 @@ pub fn kit_title(mut v: tui.View<Msg>, pal: Palette, hotkey: str, tabs: Vec<str>
     }
 }
 
+/// Where a list of `total` rows showing `height` starts when its scrollbar is dragged to
+/// `num` / `den` of the way down.
+pub fn kit_scroll_to(total: u64, height: u64, num: u64, den: u64) -> u64 {
+    if total <= height || den == 0 { return 0 }
+    let max_top = total - height
+    let n = if num > den { den } else { num }
+    max_top * n / den
+}
+
 /// A one-column scrollbar for a list of `total` rows showing `height` rows from `top`. Draws
 /// nothing but the track when everything fits.
 pub fn kit_scrollbar(mut v: tui.View<Msg>, pal: Palette, top: u64, total: u64, height: u64) {
+    kit_scrollbar_for(mut v, pal, .None, top, total, height)
+}
+
+/// `kit_scrollbar` for the list of `panel`: pressing a cell of it scrolls there, and the app
+/// keeps following the mouse until the button is let go.
+pub fn kit_scrollbar_for(mut v: tui.View<Msg>, pal: Palette, panel: Option<Focus>, top: u64, total: u64, height: u64) {
     if height == 0 { return }
     let fits = total <= height
     let thumb = if fits { 0 } else { std.num.max<u64>(1, height * height / total) }
@@ -107,6 +122,9 @@ pub fn kit_scrollbar(mut v: tui.View<Msg>, pal: Palette, top: u64, total: u64, h
                 v.text("█", tui.TextOptions { foreground: pal.scrollbar_thumb })
             } else {
                 v.text(" ")
+            }
+            if !fits && panel is .Some(p) {
+                v.on_click(Msg.ScrollTo { panel: p, num: i, den: if height > 1 { height - 1 } else { 1 } })
             }
         }
     }
@@ -139,25 +157,128 @@ pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, backgroun
     }
 }
 
-/// The frame every modal uses: centered, rounded border, a bold title, then `body`, then a row
-/// of hints. `width` is in cells and is cut down to fit the screen.
+/// Centred, grouped key hints for a modal: hints with the same label share one entry, with
+/// their keys joined by " / ", like the TypeScript DialogHints. `inner_w` is the width of the
+/// modal's content area; odd spare cells go to the left, matching the TypeScript app.
+pub fn kit_modal_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color, inner_w: u16) {
+    let labels: Vec<str> = []
+    let keys: Vec<str> = []
+    for i in 0..hints.len() {
+        let label = hints[i].label.clone()
+        let k = hints[i].key.clone()
+        let found: i64 = -1
+        for j in 0..labels.len() {
+            if labels[j] == label { found = j.to_i64() }
+        }
+        if found >= 0 {
+            let j = found.to_u64()
+            keys[j].push(" / ")
+            keys[j].push(k)
+        } else {
+            labels.push(label)
+            keys.push(k)
+        }
+    }
+    if labels.len() == 0 { return }
+    let total: u64 = 0
+    for i in 0..labels.len() {
+        if i > 0 { total += 3 }
+        total += keys[i].str_width() + 1 + labels[i].str_width()
+    }
+    let spare = if inner_w.to_u64() > total { inner_w.to_u64() - total } else { 0 }
+    let pad = ((spare + 1) / 2).to_u8()
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background, padding: tui.Insets { left: pad } }) { mut v =>
+        v.rich(tui.TextOptions { foreground: pal.text_muted, background }) { mut v =>
+            for i in 0..labels.len() {
+                if i > 0 { v.span(" • ", tui.Style { foreground: pal.text_muted }) }
+                v.span(keys[i], tui.Style { foreground: pal.status_bar_key })
+                v.span(" ")
+                v.span(labels[i], tui.Style { foreground: pal.text_muted })
+            }
+        }
+    }
+}
+
+/// A modal frame with `padding_h` cells at each side. Centred, no border, `pal.background`,
+/// padding 1 row top and bottom and one empty row between title, body and hints.
+/// `height` is the whole panel height, including padding; it sets the vertical centre the same
+/// way the TypeScript app does (an odd leftover puts the panel one row lower).
 @inline
-pub fn kit_modal(mut v: tui.View<Msg>, pal: Palette, key: str, title: str, width: u16, hints: Vec<Hint>, body: (mut tui.View<Msg>) -> ()) {
-    let room = if v.width() > 4 { v.width() - 4 } else { 1 }
+pub fn kit_modal_padded(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    key: str,
+    title: str,
+    width: u16,
+    height: u16,
+    padding_h: u8,
+    hints: Vec<Hint>,
+    body: (mut tui.View<Msg>) -> (),
+) {
+    let cols = v.width()
+    let rows = v.height()
+    let room = if cols > 2 { cols - 2 } else { 1 }
     let w = if width > room { room } else { width }
+    let offset_x: i16 = if cols > w && (cols - w) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let offset_y: i16 = if rows > height && (rows - height) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let inner_w: u16 = if w > padding_h.to_u16() * 2u16 { w - padding_h.to_u16() * 2u16 } else { 1u16 }
     let g = v.open_overlay(key, tui.Overlay {
         width: .fixed(w),
-        background: pal.background_secondary,
-        border: .Rounded,
-        border_color: pal.border,
-        padding: tui.Insets.x(1),
+        background: pal.background,
+        padding: tui.Insets { top: 1u8, right: padding_h, bottom: 1u8, left: padding_h },
         backdrop_alpha: 150,
+        offset_x,
+        offset_y,
     })
     defer v.end(move g)
-    v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_secondary, bold: true })
+    if !title.is_empty() {
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, bold: true })
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+    }
     body(mut v)
     if hints.len() > 0 {
-        v.text(" ", tui.TextOptions { background: pal.background_secondary })
-        kit_hints(mut v, pal, hints, pal.background_secondary)
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+        kit_modal_hints(mut v, pal, hints, pal.background, inner_w)
+    }
+}
+
+/// The frame every modal uses: centred, no border, `pal.background`, a bold title, then `body`,
+/// then a row of centred hints. `width` and `height` are in cells; the width is cut down to fit
+/// the screen. `height` includes padding and sets the vertical centre like the TypeScript app.
+@inline
+pub fn kit_modal(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    key: str,
+    title: str,
+    width: u16,
+    height: u16,
+    hints: Vec<Hint>,
+    body: (mut tui.View<Msg>) -> (),
+) {
+    let cols = v.width()
+    let rows = v.height()
+    let room = if cols > 2 { cols - 2 } else { 1 }
+    let w = if width > room { room } else { width }
+    let offset_x: i16 = if cols > w && (cols - w) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let offset_y: i16 = if rows > height && (rows - height) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let inner_w: u16 = if w > 4 { w - 4 } else { 1u16 }
+    let g = v.open_overlay(key, tui.Overlay {
+        width: .fixed(w),
+        background: pal.background,
+        padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 },
+        backdrop_alpha: 150,
+        offset_x,
+        offset_y,
+    })
+    defer v.end(move g)
+    if !title.is_empty() {
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, bold: true })
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+    }
+    body(mut v)
+    if hints.len() > 0 {
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+        kit_modal_hints(mut v, pal, hints, pal.background, inner_w)
     }
 }

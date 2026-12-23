@@ -157,6 +157,8 @@ pub struct MenuItem {
     detail: str = ""
     /// What the item stands for: the owner of the modal decides. For a flag, its bit in `flags`.
     code: u32 = 0
+    /// For the command palette: listed under Unavailable because its context is not active.
+    unavailable: bool = false
 }
 
 /// The open modal. All kinds share these fields: a kind uses the ones it needs.
@@ -167,6 +169,12 @@ pub struct ModalState {
     /// The question of a `Confirm`, or a note above the field or list.
     body: str = ""
     input: tui.TextInputState
+    /// A second text field, for modals with two inputs such as describe subject and body.
+    input2: tui.TextInputState
+    /// Which text field has focus in a two-field modal: 0 or 1.
+    field: u8 = 0
+    /// Validation message shown under the field or list, empty when there is none.
+    error: str = ""
     /// The rows of a `Menu` or `Choose`, or the flags of a `Picker`.
     items: Vec<MenuItem> = []
     /// For `Choose`: indices into `items` that match the filter, best first.
@@ -180,7 +188,10 @@ pub struct ModalState {
 }
 
 pub fn ModalState.closed() -> ModalState {
-    ModalState { input: tui.TextInputState.single_line() }
+    ModalState {
+        input: tui.TextInputState.single_line(),
+        input2: tui.TextInputState.single_line(),
+    }
 }
 
 /// Where each panel is on screen. `draw` writes it every frame, so handlers know how tall a
@@ -214,6 +225,8 @@ pub struct State {
     interactive: Vec<str> = []
     /// A directory to open instead of this repository. Set it together with `quit`.
     switch_repo: str = ""
+    /// The panel whose scrollbar the mouse is dragging.
+    drag: Option<Focus> = .None
 
     // Log panel, revisions tab.
     log_tab: LogTab = LogTab.Revisions
@@ -355,6 +368,8 @@ pub enum Msg {
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
     Do { act: Act }
     FocusPanel { focus: Focus }
+    /// A press on a panel's scrollbar, `num` / `den` of the way down.
+    ScrollTo { panel: Focus, num: u64, den: u64 }
     PickTab { tab: LogTab }
     PickCommit { index: u64 }
     PickFile { index: u64 }

@@ -47,7 +47,7 @@ pub fn command_log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
                     row += entry_rows
                 }
             }
-            kit_scrollbar(mut v, s.pal, top, total, height)
+            kit_scrollbar_for(mut v, s.pal, .Some(Focus.CommandLog), top, total, height)
         }
     }
     v.on_click(Msg.FocusPanel { focus: Focus.CommandLog })
@@ -109,4 +109,9 @@ pub fn command_log_follow(mut s: State) {
         return
     }
     s.command_top = if total > height { total - height } else { 0 }
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn command_log_scroll_to(mut s: State, num: u64, den: u64) {
+    s.command_top = kit_scroll_to(command_log_row_count(s), command_log_height(s), num, den)
 }

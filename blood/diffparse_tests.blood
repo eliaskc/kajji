@@ -443,3 +443,9 @@ test "word emphasis marks changed words without whitespace-only noise" {
     let (old5, new5) = diff_word_emphasis("same", "same")
     assert old5.len() == 0 && new5.len() == 0
 }
+
+test "word emphasis joins a single multi-byte unchanged character as a gap" {
+    let (old, new) = diff_word_emphasis("xéy", "péz")
+    assert old.len() == 1 && old[0].off == 0 && old[0].len == 4
+    assert new.len() == 1 && new[0].off == 0 && new[0].len == 4
+}

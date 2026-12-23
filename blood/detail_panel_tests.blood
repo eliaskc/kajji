@@ -410,3 +410,111 @@ test "horizontal scroll moves in steps of five and clamps to the longest line" {
     assert detail_act(mut s, Act.ScrollLeft)
     assert s.detail_x == max_x - 5
 }
+
+test "a long author line wraps instead of clipping" {
+    let s = test_state()
+    s.detail = detail_panel_test_detail()
+    s.detail.author = "Kajji Tester"
+    s.detail.email = "tester@example.com"
+    let app = tui.TestApp.new<Msg>(80, 36)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let joined = app.text()
+    assert joined.contains("Author: Kajji Tester <tester@example.")
+    assert joined.contains("com>")
+    assert !joined.contains("tester@example…")
+}
+
+test "statistic bars use the TS max width" {
+    let s = test_state()
+    s.detail = Detail {
+        rev: "revstat",
+        files: [
+            DiffFile {
+                path: "huge.txt",
+                status: FileStatus.Added,
+                adds: 20000,
+                dels: 0,
+            },
+        ],
+    }
+    let app = tui.TestApp.new<Msg>(120, 36)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let expected = "huge.txt            | ${"+".repeat(32)}"
+    assert app.contains(expected)
+    assert !app.contains("${expected}+")
+}
+
+test "stat overflow and pluralized summary draw" {
+    let files: Vec<DiffFile> = []
+    for i in 0..202 {
+        files.push(DiffFile {
+            path: "f${i}.txt",
+            status: FileStatus.Added,
+            adds: if i == 0 { 1 } else { 0 },
+            dels: if i == 0 { 2 } else { 0 },
+        })
+    }
+    let s = test_state()
+    s.detail = Detail { rev: "revmany", files }
+    let width = 140
+    let app = tui.TestApp.new<Msg>(width, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let content_w = if s.layout.detail.w > 2 { s.layout.detail.w.to_u64() - 2 } else { 0 }
+    let rows = detail_build_rows(s.detail, s.diff_split, s.diff_wrap, content_w)
+    let target: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].kind == DetailRowKind.StatOverflow { target = i }
+    }
+    assert target > 200
+    s.detail_top = target
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("…and 2 more files")
+    assert app.contains("202 files changed, 1 insertion(+), 2 deletions(-)")
+}
+
+test "binary card truncates a long filename in the middle" {
+    let s = test_state()
+    let name = "START${"x".repeat(55)}END"
+    s.detail = Detail {
+        rev: "revbinlong",
+        files: [
+            DiffFile {
+                path: "dir/${name}",
+                status: FileStatus.Modified,
+                binary: true,
+            },
+        ],
+    }
+    let app = tui.TestApp.new<Msg>(140, 50)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let expected = "START${"x".repeat(19)}…"
+    assert app.contains(expected)
+    assert !app.contains(name)
+}
+
+test "single-sided files render full-width in split mode" {
+    let s = test_state()
+    let long = "0123456789".repeat(5)
+    s.detail = Detail {
+        rev: "revaddonly",
+        files: [
+            DiffFile {
+                path: "added.txt",
+                status: FileStatus.Added,
+                adds: 1,
+                hunks: [
+                    Hunk {
+                        new_start: 1,
+                        new_count: 1,
+                        lines: [detail_panel_test_line(LineKind.Add, 0, 1, long)],
+                    },
+                ],
+            },
+        ],
+    }
+    s.diff_layout = ConfigDiffLayout.Split
+    s.diff_wrap = false
+    let app = tui.TestApp.new<Msg>(140, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains(long)
+}
