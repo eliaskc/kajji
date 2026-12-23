@@ -15,10 +15,7 @@ priv const auto_refresh_wait_ms: u64 = 100
 pub fn auto_refresh_op_heads(repo: str) -> str needs { std.sys.Fs } {
     let link = "${repo}/.jj/repo"
     // Reading it fails where it is a directory, which is the usual case.
-    let target = try { std.sys.Fs.read_text(link)? } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
+    let target = std.sys.Fs.read_text(link) ?? ""
     if target.trim().is_empty() { return "${link}/op_heads" }
     auto_refresh_store_path(repo, target)
 }
