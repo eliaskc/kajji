@@ -865,7 +865,8 @@ priv fn detail_draw_line_unified(
     } else {
         s.detail_x
     }
-    let ranges: Vec<DiffEmph> = []
+    let ranges: Vec<DiffEmph> = line.emph.clone()
+    let emph_bg = detail_line_emph_bg(s.pal, kind)
     let vt = detail_visible_text(
         line.text,
         tokens,
@@ -873,7 +874,7 @@ priv fn detail_draw_line_unified(
         s.pal,
         s.pal.text,
         row_bg,
-        row_bg,
+        emph_bg,
         from,
         room,
     )
@@ -1001,7 +1002,11 @@ priv fn detail_draw_line_split(
 
     let left_emph: Vec<DiffEmph> = []
     let right_emph: Vec<DiffEmph> = []
-    if row.raw_left && row.raw_right && left_idx < n_lines && right_idx < n_lines {
+    if s.detail.files[fi].hunks[hi].structural {
+        // Structural engine: emphasis spans come from Difftastic, already attached per line.
+        if left_idx < n_lines { left_emph = lines[left_idx].emph.clone() }
+        if right_idx < n_lines { right_emph = lines[right_idx].emph.clone() }
+    } else if row.raw_left && row.raw_right && left_idx < n_lines && right_idx < n_lines {
         if lines[left_idx].kind == LineKind.Del && lines[right_idx].kind == LineKind.Add {
             let (le, re) = diff_word_emphasis(lines[left_idx].text, lines[right_idx].text)
             for e in le { left_emph.push(e) }
@@ -1177,7 +1182,8 @@ priv fn detail_draw_empty_state(mut v: tui.View<Msg>, s: State, used: u64, heigh
 
 pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
     v.col_keyed("detail", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
-        kit_title(mut v, s.pal, "3", ["Detail"], 0, s.focus == Focus.Detail, s.repo_name)
+        let title_right = if s.diff_engine == ConfigDiffEngine.Structural { "DIFFTASTIC ${s.repo_name}" } else { s.repo_name.clone() }
+        kit_title(mut v, s.pal, "3", ["Detail"], 0, s.focus == Focus.Detail, title_right)
         let height = detail_panel_height(r)
         if !s.detail_error.is_empty() {
             let width = detail_content_width(r)

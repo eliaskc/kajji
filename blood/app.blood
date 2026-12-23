@@ -80,8 +80,15 @@ priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
 
 /// Draws the whole screen from the state.
 pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
-    if s.start_screen {
-        start_screen_draw(s, mut v)
+    s.layout.cols = v.width()
+    s.layout.rows = v.height()
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => start_screen_draw(s, mut v),
+            .Recovery => recovery_draw(s, mut v),
+            .WhatsNew => whats_new_draw(s, mut v),
+            .Main => {},
+        }
         return
     }
     let l = layout_compute(v.width(), v.height(), s)
@@ -127,6 +134,10 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             if gen != s.log_gen { return tui.Action.None }
             s.log_loading = false
             s.log_error = error
+            if !s.log_error.is_empty() {
+                let err_text = s.log_error.clone()
+                if recovery_on_log_error(mut s, err_text) { return action_of(s) }
+            }
             if s.log_error.is_empty() {
                 s.commits = commits
                 s.log_more = more
@@ -167,11 +178,12 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 detail_scroll_to_file(mut s, path)
             }
         }
-        .DetailLoaded { gen, detail, error } => {
+        .DetailLoaded { gen, detail, error, difft_missing } => {
             if gen != s.detail_gen { return tui.Action.None }
             s.detail_loading = false
             s.detail_error = error
             s.detail = detail
+            if difft_missing { structural_notify_difft_missing(mut s) }
             detail_loaded(mut s)
             s.refresh_stale_detail()
         }
@@ -185,10 +197,15 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("start.") {
                 start_screen_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("recovery.") {
+                recovery_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("whatsnew.") {
+                whats_new_ran(mut s, tag, ok, stdout, stderr)
             }
         }
         .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
         .RepoChanged => auto_refresh_check(mut s),
+        .OpOutput { command, lines } => command_log_streamed(mut s, command, lines),
         .RepoState { state } => auto_refresh_answer(mut s, state),
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,
@@ -238,8 +255,13 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
         s.pal = Palette.resolve(s.theme_mode, s.term_light, s.term_bg)
         return tui.Action.Redraw
     }
-    if s.start_screen {
-        return start_screen_event(mut s, ev, bytes)
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => return start_screen_event(mut s, ev, bytes),
+            .Recovery => return recovery_event(mut s, ev, bytes),
+            .WhatsNew => return whats_new_event(mut s, ev, bytes),
+            .Main => {},
+        }
     }
     if s.modal.kind != ModalKind.None {
         return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
@@ -284,7 +306,7 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
 }
 
 /// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
-priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } {
+priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
     match move req {
         .Log { gen, revset, limit } => {
             // One revision past the limit tells whether there are more.
@@ -317,13 +339,9 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
             let out = jj_run(repo, jj_files_args(rev), false)
             Msg.FilesLoaded { rev: rev.clone(), files: if out.ok { jj_parse_files(out.stdout) } else { [] } }
         }
-        .Detail { gen, rev, path, from } => {
-            let (detail, error) = if from.is_empty() {
-                jj_load_detail(repo, rev, path)
-            } else {
-                jj_load_detail_from(repo, from, rev)
-            }
-            Msg.DetailLoaded { gen, detail, error }
+        .Detail { gen, rev, path, from, engine } => {
+            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine)
+            Msg.DetailLoaded { gen, detail, error, difft_missing }
         }
         .Run { tag, program, args } => {
             let cmd = std.sys.command(program)
@@ -337,18 +355,68 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
             Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
         }
         .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
-        .Op { command, args } => {
-            let out = jj_run(repo, args, true)
-            let output = ansi_parse_lines(out.stdout)
-            for l in ansi_parse_lines(out.stderr) { output.push(l.clone()) }
-            Msg.OpDone { entry: CmdEntry { command, ok: out.ok, output } }
-        }
+        // Served by `worker_run_op`, which needs the inbox to report output as it comes.
+        .Op { command, .. } => Msg.OpDone { entry: CmdEntry { command, ok: false, output: [] } },
     }
 }
 
-priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, terminal.TermWakeSys } {
+/// Runs a `jj` command that changes the repository, sending what it prints to the UI line by
+/// line (`Msg.OpOutput`) while it runs. Returns the final `Msg.OpDone` with all of it.
+priv fn worker_run_op(
+    repo: str,
+    command: str,
+    args: Vec<str>,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> Msg needs { std.sys.Process, terminal.TermWakeSys } {
+    let failed = "kajji: could not run jj. Is it installed?"
+    let cmd = jj_command(repo, args, true)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    // One stream, so stdout and stderr lines keep the order jj printed them in.
+    opts.stderr = std.sys.Stream.MergeStdout
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => return Msg.OpDone { entry: CmdEntry { command: command.clone(), ok: false, output: [text_plain(failed)] } }
+    }
+    let all = ""
+    // What was read after the last complete line.
+    let partial = ""
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got: i64 = try { child.read_stdout_within(mut chunk, 100_000_000)?.to_i64() } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { -1 } else { 0 }
+        }
+        if got == 0 { break }
+        if got < 0 { continue }
+        let text = std.text.from_utf8_lossy(chunk.view_of())
+        all.push(text)
+        partial.push(text)
+        if (try partial.rfind("\n")).ok() is .Some(nl) {
+            let done: view str = partial[0..nl]
+            let lines = ansi_parse_lines(done.to_owned())
+            let rest: view str = partial[nl + 1..partial.len()]
+            partial = rest.to_owned()
+            if inbox.send(Msg.OpOutput { command: command.clone(), lines }).is_err() { break }
+            let _ = waker.wake()
+        }
+    }
+    let ok = try {
+        let out = child.close()?
+        if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    Msg.OpDone { entry: CmdEntry { command: command.clone(), ok, output: ansi_parse_lines(all) } }
+}
+
+priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
-        let msg = worker_serve(repo, move req)
+        let msg = if req is Req.Op { command, args } {
+            worker_run_op(repo, command, args, inbox, waker)
+        } else {
+            worker_serve(repo, move req)
+        }
         if inbox.send(move msg).is_err() { return }
         let _ = waker.wake()
     }
@@ -424,22 +492,29 @@ priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
         let args = std.os.args()
+        if cli_wants(args.clone()) {
+            return cli_main(args)
+        }
         let dir = if args.len() > 0 { args[0].clone() } else { "" }
         let root = jj_root(dir)
         let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
         let cfg = config_load()
         let state = State.new(repo.clone(), base_name(repo))
         state.editor = files_editor_from_env()
+        state.start.home = std.os.env("HOME") ?? ""
         config_apply(mut state, cfg)
-        if root.ok {
+        let inspect = recovery_inspect_dir(dir, root.ok, if root.ok { root.stdout.clone() } else { "" })
+        if recovery_show_broken(mut state, inspect) {
+        } else if root.ok {
             repos_record(repo)
             state.request_log()
             state.request_start_detail()
             state.request_bookmarks()
             state.request_oplog()
             github_prs_start(mut state)
+            whats_new_request(mut state)
         } else {
-            state.start_screen = true
+            state.screen = AppScreen.Start
             start_screen_request(mut state)
         }
         let status: i32 = 0
@@ -457,7 +532,7 @@ pub fn main() -> u8 {
             let watch_stop = std.sync.Channel.new<u8>(1)
             defer std.sync.Channel.release(watch_stop)
             let waker = wake.waker()
-            let watched = if state.start_screen { "" } else { repo.clone() }
+            let watched = if state.screen != AppScreen.Main { "" } else { repo.clone() }
             scope {
                 // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
                 let task = fork { worker(repo, reqs, inbox, waker) }
@@ -476,12 +551,14 @@ pub fn main() -> u8 {
                     { mut s, move msg =>
                         let action = app_update(mut s, move msg)
                         send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
                     { mut s, ev, bytes =>
                         let action = app_event(mut s, ev, bytes)
                         send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
@@ -504,15 +581,21 @@ pub fn main() -> u8 {
                 state.outbox.clear()
                 if next.ok {
                     repo = next.stdout.clone()
-                    repos_record(repo)
                     state = State.new(repo.clone(), base_name(repo))
                     state.editor = files_editor_from_env()
+                    state.start.home = std.os.env("HOME") ?? ""
                     config_apply(mut state, cfg)
-                    state.request_log()
-                    state.request_start_detail()
-                    state.request_bookmarks()
-                    state.request_oplog()
-                    github_prs_start(mut state)
+                    let next_inspect = recovery_inspect_dir("", true, next.stdout)
+                    if recovery_show_broken(mut state, next_inspect) {
+                    } else {
+                        repos_record(repo)
+                        state.request_log()
+                        state.request_start_detail()
+                        state.request_bookmarks()
+                        state.request_oplog()
+                        github_prs_start(mut state)
+                        whats_new_request(mut state)
+                    }
                 } else {
                     state.set_notice("Not a jj repository", true)
                 }

@@ -6,7 +6,7 @@ priv fn screen_test_key(code: u32) -> terminal.Event {
 
 priv fn screen_test_state() -> State {
     let s = State.new("/tmp/start", "start")
-    s.start_screen = true
+    s.screen = AppScreen.Start
     s.start.home = "/Users/me"
     s.start.dir = "/tmp/start"
     s.start.now_ns = 100_000_000_000i64
@@ -221,7 +221,7 @@ test "animation syncing starts the ticker only while something is animated" {
     assert s.ticking && s.anim_origin_ns == 1_000_000 && s.anim_ms == 0
     let first = ctl.try_recv()
     assert first.ok() == .Some(1u8)
-    s.start_screen = false
+    s.screen = AppScreen.Main
     animation_sync(mut s, 2_000_000, ctl)
     assert !s.ticking
     assert ctl.try_recv().ok() == .Some(0u8)

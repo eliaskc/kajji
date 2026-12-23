@@ -23,137 +23,9 @@ pub struct StartState {
     loaded: bool = false
 }
 
-/// Nanoseconds between animation ticks: 15 frames per second, which costs about four percent
-/// of a core on the start screen.
-pub const start_screen_tick_ns: u64 = 66_666_667
-
-// ---------------------------------------------------------------------------
-// Wave background (ported from WaveBackground.tsx)
-// ---------------------------------------------------------------------------
-
-/// Whether the palette's background is light, so the wave uses the light-mode peak opacity.
-priv fn start_screen_light(pal: Palette) -> bool {
-    let raw = tui.Color.raw(pal.background)
-    if (raw >> 24) != ui.tokens.COLOR_TAG_RGB { return false }
-    let r = (raw >> 16) & 255u32
-    let g = (raw >> 8) & 255u32
-    let b = raw & 255u32
-    r * 3u32 + g * 6u32 + b * 1u32 > 255u32 * 5u32
-}
-
-/// The wave's brightness 0.03..1 at a cell, at `time_ms` ms since the screen appeared.
-/// The math is the TypeScript app's five waves (three directional, two radial), evaluated at
-/// 60 ticks per second as `createAnimationTick(60)` did.
-pub fn start_screen_wave_intensity(x: u64, y: u64, cols: u64, rows: u64, time_ms: u64) -> f64 {
-    let t = time_ms.to_f64() * 0.06
-    let xf = x.to_f64()
-    let yf = y.to_f64()
-    let w = cols.to_f64()
-    let h = rows.to_f64()
-
-    let mut_total: f64 = 0.0
-    let mut_amp: f64 = 0.0
-
-    let a1 = 0.3 + std.f64.sin(t * 0.002) * 0.3
-    let v1 = std.f64.sin((xf * a1 + yf) * 0.06 + t * 0.03) * 0.5 + 0.5
-    mut_total += v1 * 0.35
-    mut_amp += 0.35
-
-    let a2 = 0.15 + std.f64.sin(t * -0.003) * 0.3
-    let v2 = std.f64.sin((xf * a2 + yf) * 0.04 + t * -0.02) * 0.5 + 0.5
-    mut_total += v2 * 0.25
-    mut_amp += 0.25
-
-    let a3 = 0.5 + std.f64.sin(t * 0.001) * 0.3
-    let v3 = std.f64.sin((xf * a3 + yf) * 0.08 + t * 0.04) * 0.5 + 0.5
-    mut_total += v3 * 0.2
-    mut_amp += 0.2
-
-    let cx1 = w / 2.0 + std.f64.sin(t * 0.008) * w * 0.3
-    let cy1 = h / 2.0 + std.f64.cos(t * 0.008 * 1.3) * h * 0.3
-    let dx1 = xf - cx1
-    let dy1 = (yf - cy1) * 2.0
-    let dist1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
-    let v4 = std.f64.sin(dist1 * 0.1 - t * 0.025) * 0.5 + 0.5
-    mut_total += v4 * 0.3
-    mut_amp += 0.3
-
-    let cx2 = w / 2.0 + std.f64.sin(t * -0.005) * w * 0.3
-    let cy2 = h / 2.0 + std.f64.cos(t * -0.005 * 1.3) * h * 0.3
-    let dx2 = xf - cx2
-    let dy2 = (yf - cy2) * 2.0
-    let dist2 = std.f64.sqrt(dx2 * dx2 + dy2 * dy2)
-    let v5 = std.f64.sin(dist2 * 0.07 - t * -0.02) * 0.5 + 0.5
-    mut_total += v5 * 0.25
-    mut_amp += 0.25
-
-    let total = mut_total
-    let amp = mut_amp
-    std.f64.max(0.03, std.f64.pow(total / amp, 1.5))
-}
-
-/// The background color of a wave cell with the given intensity, blended toward the brand peak.
-pub fn start_screen_wave_color(pal: Palette, intensity: f64) -> tui.Color {
-    let opacity = if start_screen_light(pal) { 0.85 } else { 0.5 }
-    let alpha = std.f64.to_u8(
-        std.f64.round(std.f64.clamp(intensity * opacity, 0.0, 1.0) * 255.0),
-    )
-    tui.Color.tint(pal.background, pal.brand, alpha)
-}
-
-/// In monochrome terminals (`NO_COLOR`), colors are gone, so the wave shows its brightness
-/// as a density ramp instead of a flat block.
-priv fn start_screen_wave_glyph(intensity: f64) -> str {
-    if intensity < 0.10 { " " }
-    else if intensity < 0.20 { "░" }
-    else if intensity < 0.34 { "▒" }
-    else if intensity < 0.52 { "▓" }
-    else { "█" }
-}
-
-priv fn start_screen_wave_draw(
-    pal: Palette,
-    cols: u64,
-    rows: u64,
-    time_ms: u64,
-    mut v: tui.View<Msg>,
-) {
-    let mono = v.color_depth() is terminal.ColorDepth.Mono
-    for y in 0..rows {
-        v.rich(tui.TextOptions {
-            width: .Fill,
-            height: .fixed(1),
-            foreground: pal.text,
-            background: pal.background,
-        }) { mut v =>
-            for x in 0..cols {
-                let intensity = start_screen_wave_intensity(x, y, cols, rows, time_ms)
-                if mono {
-                    let glyph = start_screen_wave_glyph(intensity)
-                    if glyph != " " {
-                        v.span(glyph, tui.Style { foreground: pal.text })
-                    } else {
-                        v.span(" ", tui.Style {})
-                    }
-                } else {
-                    let color = start_screen_wave_color(pal, intensity)
-                    v.span("█", tui.Style { foreground: color })
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Layout helpers
 // ---------------------------------------------------------------------------
-
-/// Width of the centred panel, like the TypeScript app's 70 columns, narrowed on small screens.
-priv fn start_screen_panel_width(cols: u64) -> u16 {
-    let room = if cols > 2 { cols - 2 } else if cols > 0 { cols } else { 1 }
-    let w = if room < 70 { room } else { 70 }
-    w.to_u16()
-}
 
 /// Number of recent-repository rows that fit in `rows` terminal rows (with the panel's other
 /// content and padding taking ten rows).
@@ -163,54 +35,9 @@ priv fn start_screen_list_rows(total: u64, rows: u64) -> u64 {
     std.num.min<u64>(capped, fit)
 }
 
-/// Fits text into `max_cells` terminal cells, ending with an ellipsis when cut.
-priv fn start_screen_fit(text: str, max_cells: u64) -> str {
-    if max_cells == 0 { return "" }
-    if text.str_width() <= max_cells { return text.clone() }
-    let limit = max_cells - 1
-    let n = text.len()
-    let i: u64 = 0
-    let col: u64 = 0
-    while i < n {
-        let b = text.byte(i)
-        let blen: u64 = if b < 0x80 {
-            1
-        } else if (b & 0xE0) == 0xC0 {
-            2
-        } else if (b & 0xF0) == 0xE0 {
-            3
-        } else if (b & 0xF8) == 0xF0 {
-            4
-        } else {
-            1
-        }
-        let j = std.num.min<u64>(i + blen, n)
-        let piece: view str = text[i..j]
-        let w = piece.str_width()
-        if col + w > limit { break }
-        col += w
-        i = j
-    }
-    let part: view str = text[0..i]
-    "${part}…"
-}
-
 // ---------------------------------------------------------------------------
 // Panel content
 // ---------------------------------------------------------------------------
-
-priv fn start_screen_text(
-    mut v: tui.View<Msg>,
-    text: str,
-    pal: Palette,
-    fg: tui.Color,
-) {
-    v.text_untrusted(text, tui.TextOptions {
-        width: .Fill,
-        foreground: fg,
-        background: pal.background,
-    })
-}
 
 priv fn start_screen_option_row(
     mut v: tui.View<Msg>,
@@ -249,7 +76,7 @@ priv fn start_screen_recent_row(
     let when_w = when.str_width()
     let fixed = num_w + when_w + 1
     let avail = if row_w > fixed { row_w - fixed } else { 1 }
-    let shown = start_screen_fit(path, avail)
+    let shown = wave_fit(path, avail)
     v.row(tui.Box {
         width: .Fill,
         height: .fixed(1),
@@ -277,30 +104,22 @@ priv fn start_screen_novcs_panel(
     mut v: tui.View<Msg>,
 ) {
     let row_w = if panel_w.to_u64() > 6 { panel_w.to_u64() - 6 } else { 1 }
-    v.overlay("start_panel", tui.Overlay {
-        width: .fixed(panel_w),
-        background: pal.background,
-        padding: tui.Insets { top: 1u8, bottom: 1u8, left: 2u8, right: 2u8 },
-        gap: 1u8,
-        backdrop: false,
-        trap_focus: false,
-    }) { mut v =>
-        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-            start_screen_text(mut v, "No repository found", pal, pal.warning)
-            start_screen_text(mut v, "This directory is not a jj or git repository", pal, pal.text_muted)
+    v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            wave_text_row(mut v, "No repository found", pal, pal.warning)
+            wave_text_row(mut v, "This directory is not a jj or git repository", pal, pal.text_muted)
         }
         let err = start_screen_error(s)
         if !err.is_empty() {
-            start_screen_text(mut v, err, pal, pal.error)
+            wave_text_row(mut v, err, pal, pal.error)
         }
         start_screen_option_row(mut v, pal, "jj git init", "i", s.start.sel == 0)
         let total = s.start.recent.len()
         let list_rows = start_screen_list_rows(total, rows)
         if total == 0 {
-            start_screen_text(mut v, "No recent repositories", pal, pal.text_muted)
+            wave_text_row(mut v, "No recent repositories", pal, pal.text_muted)
         } else if list_rows > 0 {
             v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-                start_screen_text(mut v, "Recent repositories:", pal, pal.text_muted)
+                wave_text_row(mut v, "Recent repositories:", pal, pal.text_muted)
                 let top = if s.start.sel > list_rows { s.start.sel - list_rows } else { 0 }
                 for j in 0..list_rows {
                     let idx = top + j
@@ -317,16 +136,8 @@ priv fn start_screen_novcs_panel(
                 }
             }
         }
-        v.row(tui.Box {
-            width: .Fill,
-            height: .fixed(1),
-            justify: .Center,
-            background: pal.background,
-        }) { mut v =>
-            let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
-            kit_hints(mut v, pal, hints, pal.background)
-        }
-    }
+        let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
+        wave_hints_row(mut v, pal, hints, panel_w)
 }
 
 priv fn start_screen_git_panel(
@@ -335,17 +146,9 @@ priv fn start_screen_git_panel(
     panel_w: u16,
     mut v: tui.View<Msg>,
 ) {
-    v.overlay("start_panel", tui.Overlay {
-        width: .fixed(panel_w),
-        background: pal.background,
-        padding: tui.Insets { top: 1u8, bottom: 1u8, left: 2u8, right: 2u8 },
-        gap: 1u8,
-        backdrop: false,
-        trap_focus: false,
-    }) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
-            start_screen_text(mut v, "Git repository detected", pal, pal.warning)
-            start_screen_text(
+            wave_text_row(mut v, "Git repository detected", pal, pal.warning)
+            wave_text_row(
                 mut v,
                 "This directory has git, but has not been initialized for jj",
                 pal,
@@ -354,7 +157,7 @@ priv fn start_screen_git_panel(
         }
         let err = start_screen_error(s)
         if !err.is_empty() {
-            start_screen_text(mut v, err, pal, pal.error)
+            wave_text_row(mut v, err, pal, pal.error)
         }
         v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
             start_screen_option_row(
@@ -372,22 +175,14 @@ priv fn start_screen_git_panel(
                 s.start.git_sel == 1,
             )
         }
-        start_screen_text(
+        wave_text_row(
             mut v,
             "Tip: --colocate keeps .git as the source of truth",
             pal,
             pal.text_muted,
         )
-        v.row(tui.Box {
-            width: .Fill,
-            height: .fixed(1),
-            justify: .Center,
-            background: pal.background,
-        }) { mut v =>
-            let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
-            kit_hints(mut v, pal, hints, pal.background)
-        }
-    }
+        let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
+        wave_hints_row(mut v, pal, hints, panel_w)
 }
 
 /// Draws the startup screen: the animated wave behind a centred panel of content.
@@ -396,18 +191,14 @@ pub fn start_screen_draw(s: State, mut v: tui.View<Msg>) {
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
     let time_ms = s.anim_ms
-    v.col(tui.Box {
-        width: .Fill,
-        height: .Fill,
-        background: pal.background,
-    }) { mut v =>
-        start_screen_wave_draw(pal, cols, rows, time_ms, mut v)
-    }
-    let panel_w = start_screen_panel_width(cols)
-    if s.start.git {
-        start_screen_git_panel(s, pal, panel_w, mut v)
-    } else {
-        start_screen_novcs_panel(s, pal, panel_w, rows, mut v)
+    let panel_w = wave_panel_width(cols, 70)
+    let opacity = if start_screen_light(pal) { 0.85 } else { 0.5 }
+    wave_screen(pal, cols, rows, time_ms, pal.brand, opacity, "start_panel", panel_w, mut v) { mut v =>
+        if s.start.git {
+            start_screen_git_panel(s, pal, panel_w, mut v)
+        } else {
+            start_screen_novcs_panel(s, pal, panel_w, rows, mut v)
+        }
     }
 }
 
@@ -572,7 +363,7 @@ pub fn start_screen_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.
 
 /// Whether something on screen is animated and the ticker should run.
 pub fn animation_active(s: State) -> bool {
-    if s.start_screen { return true }
+    if s.screen != AppScreen.Main { return true }
     if command_log_animating(s) { return true }
     empty_state_visible(s)
 }

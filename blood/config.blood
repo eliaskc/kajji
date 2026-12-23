@@ -19,6 +19,15 @@ pub enum ConfigDiffLayout {
     Split
 }
 
+/// Which engine produces the diff: `textual` (jj's git diff), `structural` (Difftastic, falls
+/// back to textual), or `jj-formatter` (accepted for config parity; renders textual here).
+@derive(Copy, Eq, Show)
+pub enum ConfigDiffEngine {
+    Textual
+    Structural
+    JjFormatter
+}
+
 /// One `keybinds` entry: a `DEFAULT_KEYBINDS` name and its comma-separated key tokens.
 pub struct ConfigKeybind {
     name: str
@@ -37,7 +46,12 @@ pub struct Config {
     diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
     diff_auto_switch_width: u64 = 120
     diff_wrap: bool = true
+    diff_engine: ConfigDiffEngine = ConfigDiffEngine.Textual
     keybinds: ConfigKeybinds = ConfigKeybinds {}
+    /// `whatsNewDisabled`: never show the what's-new screen.
+    whats_new_disabled: bool = false
+    /// `autoUpdatesDisabled`: the what's-new screen's "u" choice writes this.
+    auto_updates_disabled: bool = false
     /// Non-empty when the file could not be parsed or validated; `main` shows it as a notice.
     notice: str = ""
 }
@@ -124,6 +138,7 @@ pub fn config_parse(text: str) -> Config {
     config_read_ui(mut cfg, root)
     config_read_diff(mut cfg, root)
     config_read_keybinds(mut cfg, root)
+    config_read_general(mut cfg, root)
     cfg
 }
 
@@ -315,9 +330,10 @@ priv fn config_read_diff(mut cfg: Config, root: std.json.Value) {
     }
     if config_get(diff, "engine") is .Some(v) {
         if config_field_str(mut cfg, v, "diff.engine") is .Some(engine) {
-            if engine != "textual" && engine != "structural" && engine != "jj-formatter" {
-                config_note(mut cfg, "config: invalid diff.engine \"${engine}\"")
-            }
+            if engine == "textual" { cfg.diff_engine = ConfigDiffEngine.Textual }
+            else if engine == "structural" { cfg.diff_engine = ConfigDiffEngine.Structural }
+            else if engine == "jj-formatter" { cfg.diff_engine = ConfigDiffEngine.JjFormatter }
+            else { config_note(mut cfg, "config: invalid diff.engine \"${engine}\"") }
         }
     }
 }
@@ -349,6 +365,54 @@ priv fn config_read_keybinds(mut cfg: Config, root: std.json.Value) {
     }
 }
 
+priv fn config_read_general(mut cfg: Config, root: std.json.Value) {
+    if config_get(root, "whatsNewDisabled") is .Some(v) {
+        if config_field_bool(mut cfg, v, "whatsNewDisabled") is .Some(on) {
+            cfg.whats_new_disabled = on
+        }
+    }
+    if config_get(root, "autoUpdatesDisabled") is .Some(v) {
+        if config_field_bool(mut cfg, v, "autoUpdatesDisabled") is .Some(on) {
+            cfg.auto_updates_disabled = on
+        }
+    }
+}
+
+/// `text` with the JSONC config's boolean `name` set to `on`, every other field kept in order.
+pub fn config_set_bool_text(text: str, name: str, on: bool) -> str {
+    let stripped = config_strip_jsonc(text)
+    let out = std.json.object()
+    let wrote = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(stripped)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key = keys.get(i)
+                    if key == name {
+                        if !wrote {
+                            out.push(name, std.json.Value.Bool { value: on })
+                            wrote = true
+                        }
+                    } else {
+                        out.push(key, values.get(i).clone())
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if !wrote { out.push(name, std.json.Value.Bool { value: on }) }
+    let compact = std.json.encode(out.finish())
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
 /// Applies a loaded config to `state`: theme palette, file tree, diff defaults and keybind
 /// overrides, plus the parse notice when there was one.
 pub fn config_apply(mut s: State, c: Config) {
@@ -358,7 +422,9 @@ pub fn config_apply(mut s: State, c: Config) {
     s.diff_wrap = c.diff_wrap
     s.diff_layout = c.diff_layout
     s.diff_auto_switch_width = c.diff_auto_switch_width
+    s.diff_engine = c.diff_engine
     s.keybinds = c.keybinds.clone()
+    s.whats.disabled = c.whats_new_disabled
     match c.diff_layout {
         .Split => s.diff_split = true,
         .Unified => s.diff_split = false,

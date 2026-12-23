@@ -574,6 +574,8 @@ pub fn perform(mut s: State, act: Act) {
         },
         .ToggleDiffStyle => detail_toggle_style(mut s),
         .ToggleDiffWrap => detail_toggle_wrap(mut s),
+        .CycleDiffEngine => structural_cycle_engine(mut s),
+        .CycleDiffEngineGlobal => structural_cycle_engine(mut s),
         .BookmarkCreate => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_create(mut s) },
         .BookmarkRename => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_rename(mut s) },
         .BookmarkDelete => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_delete(mut s) },

@@ -81,7 +81,7 @@ pub fn auto_refresh_loop(
 /// Asks `jj` what state the repository is in, unless that question is already on its way; then
 /// it is asked once more when the answer arrives.
 pub fn auto_refresh_check(mut s: State) {
-    if s.start_screen { return }
+    if s.screen != AppScreen.Main { return }
     if s.repo_checking {
         s.repo_check_again = true
         return

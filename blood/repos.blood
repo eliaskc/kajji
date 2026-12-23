@@ -89,6 +89,41 @@ pub fn repos_add(text: str, repo: str, now: str) -> str {
     try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
 }
 
+/// `text` with `key` set to `value` in the top-level JSON object, every other field kept in
+/// order. Invalid or non-object text becomes a fresh object holding just `key`.
+pub fn repos_set_string(text: str, key: str, value: str) -> str {
+    let out = std.json.object()
+    let wrote = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => match move v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k = keys.get(i)
+                    if k == key {
+                        if !wrote {
+                            out.push(key, std.json.Value.Str { value: value.clone() })
+                            wrote = true
+                        }
+                    } else {
+                        out.push(k, values.get(i).clone())
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if !wrote { out.push(key, std.json.Value.Str { value: value.clone() }) }
+    let compact = std.json.encode(out.finish())
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
 /// `path` with a leading home directory replaced by `~`, as the TypeScript app shows it. Only
 /// whole path segments match.
 pub fn repos_abbrev(path: str, home: str) -> str {

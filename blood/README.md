@@ -18,15 +18,13 @@ It reads the same config file and recent-repositories file as the TypeScript app
 
 ## What it has, and what it lacks
 
-It covers the panels, the jj commands, the modals, the files view, pull request numbers with open and create, the start screen, and reloading when the repository changes.
+It covers the panels, the jj commands, the modals, the files view, both diff engines (line diff and Difftastic), pull request numbers with open and create, the start, recovery and what's-new screens, reloading when the repository changes, and the `changes`, `comment` and `uninstall` subcommands.
 
 Not there, compared with the TypeScript app:
 
 - stacks (left out on purpose)
-- the structural diff engine
-- the CLI subcommands
-- the what's-new screen and the recovery screen for broken repository metadata
-- streaming a command's output while it runs (it appears when the command ends)
+- the `jj-formatter` diff engine (the config value is accepted and shows the line diff)
+- the what's-new screen needs a `CHANGELOG.md` next to the binary, or its path in `KAJJI_CHANGELOG`, and a version that matches an entry in it
 
 ## Working on it
 
