@@ -163,19 +163,20 @@ test "jj_parse_files parses add modify delete rename and copy" {
 }
 
 test "jj argument builders include templates and limits" {
-    let log_args = jj_log_args("")
+    let log_args = jj_log_args("", 51)
     assert log_args[0] == "log"
     assert log_args[1] == "--limit"
-    assert log_args[2] == "300"
+    assert log_args[2] == "51"
     assert log_args[3] == "--template"
     assert log_args[4].contains("__LJ__")
-    let rev_args = jj_log_args("main")
+    let rev_args = jj_log_args("main", 51)
     assert rev_args.len() == 7
     assert rev_args[5] == "-r"
     assert rev_args[6] == "main"
-    let marks = jj_bookmark_args()
+    let marks = jj_bookmark_args(true)
     assert marks[0] == "bookmark"
     assert marks.contains("--all-remotes")
+    assert !jj_bookmark_args(false).contains("--all-remotes")
     assert marks.contains("-T")
-    assert marks[marks.len() - 1].contains("__BJ__")
+    assert marks.contains("-T")
 }

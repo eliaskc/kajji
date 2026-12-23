@@ -104,7 +104,9 @@ pub fn bookmarks_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
         if height == 0 { return }
         let vis = bookmarks_visible(s)
         if vis.len() == 0 {
-            if !s.bookmark_filter.is_empty() {
+            if s.bookmarks_loading {
+                kit_empty(mut v, s.pal, "Loading…")
+            } else if !s.bookmark_filter.is_empty() {
                 kit_empty(mut v, s.pal, "No bookmarks match")
             } else {
                 kit_empty(mut v, s.pal, "No bookmarks")
@@ -181,6 +183,7 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
                 .Remote => BookmarkView.All,
                 .All => BookmarkView.Local,
             }
+            if s.bookmark_view != BookmarkView.Local && !s.bookmarks_all { s.request_bookmarks() }
             bookmarks_loaded(mut s)
             true
         }
