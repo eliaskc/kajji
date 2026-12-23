@@ -23,14 +23,24 @@ priv fn bookmarks_contains_ci(hay: str, needle: str) -> bool {
     false
 }
 
+priv fn bookmarks_has_local_name(s: State, name: str) -> bool {
+    for i in 0..s.bookmarks.len() {
+        if s.bookmarks[i].remote.is_empty() && s.bookmarks[i].name == name { return true }
+    }
+    false
+}
+
 /// Indices into `s.bookmarks` of the bookmarks the panel currently lists.
 pub fn bookmarks_visible(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..s.bookmarks.len() {
+        let b = s.bookmarks[i]
+        let is_local = b.remote.is_empty()
         let in_view = match s.bookmark_view {
-            .Local => s.bookmarks[i].remote.is_empty(),
-            .Remote => !s.bookmarks[i].remote.is_empty(),
+            .Local => is_local,
+            .Remote => if is_local { false } else { !bookmarks_has_local_name(s, b.name) },
             .All => true,
+            .Deleted => is_local && b.change_id.is_empty(),
         }
         if !in_view { continue }
         if !s.bookmark_filter.is_empty() && !bookmarks_contains_ci(s.bookmarks[i].name, s.bookmark_filter) { continue }
@@ -60,8 +70,9 @@ priv fn bookmarks_title_right(s: State) -> str {
     let right = ""
     let view = match s.bookmark_view {
         .Local => "",
-        .Remote => "remote",
+        .Remote => "remote only",
         .All => "all",
+        .Deleted => "deleted only",
     }
     if !view.is_empty() { right.push(view) }
     if !s.bookmark_filter.is_empty() {
@@ -72,26 +83,68 @@ priv fn bookmarks_title_right(s: State) -> str {
     right
 }
 
-priv fn bookmarks_row_text(b: Bookmark, pal: Palette) -> Text {
-    let t = Text {}
-    let name = if b.remote.is_empty() { b.name.clone() } else { "${b.name}@${b.remote}" }
-    let name_len = name.len()
-    let off = t.s.len().to_u32()
-    t.s.push(name)
-    t.spans.push(Span { off, len: name_len.to_u32(), fg: tui.Color.ansi(5) })
-    if !b.change_short.is_empty() {
-        let c_text = " ${b.change_short}"
-        let c_len = c_text.len()
-        let c_off = t.s.len().to_u32()
-        t.s.push(c_text)
-        t.spans.push(Span { off: c_off, len: c_len.to_u32(), fg: pal.text_muted })
+priv fn bookmarks_empty_text(s: State) -> str {
+    if !s.bookmark_filter.is_empty() { return "No bookmarks match" }
+    match s.bookmark_view {
+        .Remote => "No remote-only bookmarks",
+        .Deleted => "No deleted bookmarks",
+        _ => "No bookmarks",
     }
-    if !b.description.is_empty() {
-        let d_text = " ${b.description}"
-        let d_len = d_text.len()
-        let d_off = t.s.len().to_u32()
-        t.s.push(d_text)
-        t.spans.push(Span { off: d_off, len: d_len.to_u32(), fg: pal.text })
+}
+
+priv fn bookmarks_append(mut t: Text, piece: str, fg: tui.Color) {
+    if piece.is_empty() { return }
+    let off = t.s.len().to_u32()
+    t.s.push(piece)
+    t.spans.push(Span { off, len: piece.len().to_u32(), fg })
+}
+
+/// Appends `parsed` to `t`, giving spans without a color `fallback`. Returns the color of the
+/// last span, for markers that follow the name.
+priv fn bookmarks_append_parsed(mut t: Text, parsed: Text, fallback: tui.Color) -> tui.Color {
+    let base = t.s.len().to_u32()
+    let last_fg = fallback
+    t.s.push(parsed.s)
+    for sp in parsed.spans {
+        let fg = if sp.fg.is_default() { fallback } else { sp.fg }
+        last_fg = fg
+        t.spans.push(Span { off: base + sp.off, len: sp.len, fg, bg: sp.bg, attrs: sp.attrs })
+    }
+    last_fg
+}
+
+pub fn bookmarks_row_text(b: Bookmark, pal: Palette, all: Vec<Bookmark>, active: bool) -> Text {
+    let t = Text {}
+    let plain_fg = if active { pal.selection_text } else { pal.text_muted }
+    let name_fallback = if active { pal.selection_text } else { pal.text }
+    let name_raw = if !b.name_display.is_empty() { b.name_display.clone() } else { b.name.clone() }
+    let name_fg = bookmarks_append_parsed(mut t, ansi_parse(name_raw), name_fallback)
+    if bookmark_origin_changed(b, all) {
+        bookmarks_append(mut t, "*", name_fg)
+    }
+    if b.change_id.is_empty() {
+        let deleted_fg = if active { pal.selection_text } else { pal.error }
+        bookmarks_append(mut t, " –deleted ", deleted_fg)
+        return t
+    }
+    bookmarks_append(mut t, " ", pal.text_muted)
+    if !b.change_display.is_empty() {
+        let _ = bookmarks_append_parsed(mut t, ansi_parse(b.change_display), plain_fg)
+    } else if !b.change_short.is_empty() {
+        bookmarks_append(mut t, b.change_short, plain_fg)
+    } else {
+        bookmarks_append(mut t, b.change_id, plain_fg)
+    }
+    if !b.remote.is_empty() {
+        bookmarks_append(mut t, " ", pal.text_muted)
+        bookmarks_append(mut t, "@${b.remote}", plain_fg)
+    }
+    if !b.description_display.is_empty() {
+        bookmarks_append(mut t, " ", pal.text_muted)
+        let _ = bookmarks_append_parsed(mut t, ansi_parse(b.description_display), plain_fg)
+    } else if !b.description.is_empty() {
+        bookmarks_append(mut t, " ", pal.text_muted)
+        bookmarks_append(mut t, b.description, plain_fg)
     }
     t
 }
@@ -106,10 +159,8 @@ pub fn bookmarks_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
         if vis.len() == 0 {
             if s.bookmarks_loading {
                 kit_empty(mut v, s.pal, "Loading…")
-            } else if !s.bookmark_filter.is_empty() {
-                kit_empty(mut v, s.pal, "No bookmarks match")
             } else {
-                kit_empty(mut v, s.pal, "No bookmarks")
+                kit_empty(mut v, s.pal, bookmarks_empty_text(s))
             }
             return
         }
@@ -126,7 +177,7 @@ pub fn bookmarks_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
                         s.pal.background
                     }
                     let opts = tui.TextOptions { width: .Fill, background: bg }
-                    let text = bookmarks_row_text(s.bookmarks[bi], s.pal)
+                    let text = bookmarks_row_text(s.bookmarks[bi], s.pal, s.bookmarks, selected && focused)
                     v.indexed(k) { mut v =>
                         kit_text_row(mut v, text, opts)
                         v.on_click(Msg.PickBookmark { index: bi })
@@ -178,20 +229,28 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
             true
         }
         .BookmarkCycleView => {
+            bookmarks_clear_pending(mut s)
             s.bookmark_view = match s.bookmark_view {
                 .Local => BookmarkView.Remote,
-                .Remote => BookmarkView.All,
+                .Remote => BookmarkView.Deleted,
+                .Deleted => BookmarkView.Local,
                 .All => BookmarkView.Local,
             }
-            if s.bookmark_view != BookmarkView.Local && !s.bookmarks_all { s.request_bookmarks() }
+            let needs_remote = s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All
+            if needs_remote && !s.bookmarks_all { s.request_bookmarks() }
             bookmarks_loaded(mut s)
             true
         }
         .Enter => {
             bookmarks_loaded(mut s)
             if s.bookmark_sel < s.bookmarks.len() {
-                let name = s.bookmarks[s.bookmark_sel].name.clone()
-                let remote = s.bookmarks[s.bookmark_sel].remote.clone()
+                let b = s.bookmarks[s.bookmark_sel]
+                if b.remote.is_empty() && b.change_id.is_empty() {
+                    s.set_notice("needs a bookmark that is not deleted", false)
+                    return true
+                }
+                let name = b.name.clone()
+                let remote = b.remote.clone()
                 s.revset = if remote.is_empty() { "::${name}" } else { "::${name}@${remote}" }
                 s.request_log()
                 s.focus = Focus.Log
@@ -202,6 +261,13 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
             if !s.bookmark_filter.is_empty() {
                 s.bookmark_filter = ""
                 bookmarks_loaded(mut s)
+                true
+            } else if !s.bookmark_diff.is_empty() {
+                s.bookmark_diff = ""
+                s.request_detail(true)
+                true
+            } else if !s.bookmark_pending.is_empty() {
+                bookmarks_clear_pending(mut s)
                 true
             } else {
                 false
@@ -215,6 +281,42 @@ pub fn bookmarks_wheel(mut s: State, down: bool) {
     let _ = bookmarks_move(mut s, if down { 3 } else { -3 })
 }
 
+priv fn bookmarks_clear_pending(mut s: State) {
+    s.bookmark_pending = ""
+    s.bookmark_pending_name = ""
+    s.bookmark_pending_remote = ""
+}
+
+/// Runs an origin comparison or reset that waited for the remote bookmarks. If they are still
+/// not loaded, asks for them when nothing is in flight.
+priv fn bookmarks_resume_pending(mut s: State) {
+    if s.bookmark_pending.is_empty() { return }
+    if !s.bookmarks_all {
+        if !s.bookmarks_loading {
+            s.bookmarks_loading = true
+            s.outbox.push(Req.Bookmarks { all: true })
+        }
+        return
+    }
+    let pending = s.bookmark_pending.clone()
+    let name = s.bookmark_pending_name.clone()
+    let remote = s.bookmark_pending_remote.clone()
+    bookmarks_clear_pending(mut s)
+    // The full list may have inserted remote entries before the selected one.
+    if !name.is_empty() {
+        for i in 0..s.bookmarks.len() {
+            if s.bookmarks[i].name == name && s.bookmarks[i].remote == remote {
+                s.bookmark_sel = i
+            }
+        }
+    }
+    if pending == "compare" {
+        bookmark_compare_origin(mut s)
+    } else if pending == "reset" {
+        bookmark_reset_origin(mut s)
+    }
+}
+
 /// New bookmarks arrived or the view/filter changed: keep the selection on a visible row and
 /// clamp the scroll offset.
 pub fn bookmarks_loaded(mut s: State) {
@@ -222,6 +324,7 @@ pub fn bookmarks_loaded(mut s: State) {
     if vis.len() == 0 {
         s.bookmark_sel = 0
         s.bookmark_top = 0
+        bookmarks_resume_pending(mut s)
         return
     }
     if !vis.contains(s.bookmark_sel) {
@@ -243,4 +346,5 @@ pub fn bookmarks_loaded(mut s: State) {
         let max_top = if vis.len() > 1 { vis.len() - 1 } else { 0 }
         if s.bookmark_top > max_top { s.bookmark_top = max_top }
     }
+    bookmarks_resume_pending(mut s)
 }

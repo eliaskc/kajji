@@ -1,0 +1,134 @@
+namespace kajji
+
+priv fn repos_test_text() -> str {
+    "{\n  \"recentRepos\": [\n    { \"path\": \"/work/one\", \"lastOpened\": \"2026-12-23T10:00:00.000Z\" },\n    { \"path\": \"/work/two\", \"lastOpened\": \"2026-12-22T09:30:00.000Z\" }\n  ],\n  \"lastUpdateCheck\": \"2026-01-01\",\n  \"terminalBackground\": \"#101010\"\n}"
+}
+
+test "repos_parse reads recent entries from the TypeScript state file" {
+    let list = repos_parse(repos_test_text())
+    assert list.len() == 2
+    assert list[0].path == "/work/one"
+    assert list[0].opened == "2026-12-23T10:00:00.000Z"
+    assert list[1].path == "/work/two"
+}
+
+test "repos_parse returns nothing for bad or empty state" {
+    assert repos_parse("").len() == 0
+    assert repos_parse("not json").len() == 0
+    assert repos_parse("{}").len() == 0
+    assert repos_parse("{\"recentRepos\":[{\"lastOpened\":\"x\"}]}").len() == 0
+}
+
+test "repos_add moves a path to the front, keeps other fields and trims to ten" {
+    let moved = repos_add(repos_test_text(), "/work/two", "2026-12-23T12:00:00.000Z")
+    let list = repos_parse(moved)
+    assert list.len() == 2
+    assert list[0].path == "/work/two"
+    assert list[0].opened == "2026-12-23T12:00:00.000Z"
+    assert list[1].path == "/work/one"
+    assert moved.contains("\"lastUpdateCheck\": \"2026-01-01\"")
+    assert moved.contains("\"terminalBackground\": \"#101010\"")
+
+    let fresh = repos_add("", "/new", "2026-12-23T12:00:00.000Z")
+    let one = repos_parse(fresh)
+    assert one.len() == 1
+    assert one[0].path == "/new"
+    assert fresh.contains("\"recentRepos\"")
+
+    let text = ""
+    for i in 0..12 {
+        text = repos_add(text, "/repo/${i}", "2026-01-01T00:00:00.000Z")
+    }
+    let trimmed = repos_parse(text)
+    assert trimmed.len() == 10
+    assert trimmed[0].path == "/repo/11"
+    assert trimmed[9].path == "/repo/2"
+}
+
+test "repos_abbrev replaces only a whole home prefix" {
+    assert repos_abbrev("/Users/me/work", "/Users/me") == "~/work"
+    assert repos_abbrev("/Users/me", "/Users/me") == "~"
+    assert repos_abbrev("/Users/me", "/Users/me/") == "~"
+    assert repos_abbrev("/Users/meow/work", "/Users/me") == "/Users/meow/work"
+    assert repos_abbrev("/Users/me", "") == "/Users/me"
+    assert repos_abbrev("/Users/me", "/") == "/Users/me"
+}
+
+test "repos_state_path and dir live under the home directory" {
+    assert repos_state_path("/Users/me") == "/Users/me/.local/state/kajji/state.json"
+    assert repos_state_dir("/Users/me") == "/Users/me/.local/state/kajji"
+    assert repos_state_path("/Users/me/") == "/Users/me/.local/state/kajji/state.json"
+    assert repos_legacy_state_path("/Users/me") == "/Users/me/.config/kajji/state.json"
+}
+
+test "repos_iso_time writes JavaScript-style milliseconds" {
+    assert repos_iso_time(0) == "1970-01-01T00:00:00.000Z"
+    assert repos_iso_time(1_234_000_000i64) == "1970-01-01T00:00:01.234Z"
+}
+
+test "repos_relative matches the TypeScript labels" {
+    let iso = "1970-01-01T00:00:00Z"
+    let minute = 60_000_000_000i64
+    let hour = 60i64 * minute
+    let day = 24i64 * hour
+    assert repos_relative(iso, 0) == "just now"
+    assert repos_relative(iso, 5 * minute) == "5m ago"
+    assert repos_relative(iso, 2 * hour) == "2h ago"
+    assert repos_relative(iso, day) == "yesterday"
+    assert repos_relative(iso, 3 * day) == "3d ago"
+    assert repos_relative(iso, 14 * day) == "2w ago"
+    assert repos_relative(iso, 40 * day) == "1970-01-01"
+    assert repos_relative("bad", 0) == ""
+}
+
+test "repos_unwrap_listing splits the clock, home and file body" {
+    let (now_s, home, body) = repos_unwrap_listing("100\n/home/me\n{\"recentRepos\":[]}")
+    assert now_s == 100
+    assert home == "/home/me"
+    assert body == "{\"recentRepos\":[]}"
+    let (_, missing_home, missing_body) = repos_unwrap_listing("100\n/home/me\n")
+    assert missing_home == "/home/me"
+    assert missing_body == ""
+}
+
+test "repos_ran opens the recent choose modal without the current repo" {
+    let s = test_state()
+    let now_s: i64 = 1766496000
+    let iso = repos_iso_time(now_s * 1_000_000_000i64)
+    let body = "{\n  \"recentRepos\": [\n    {\"path\": \"/Users/me/proj\", \"lastOpened\": \"${iso}\"},\n    {\"path\": \"/tmp/repo\", \"lastOpened\": \"${iso}\"}\n  ]\n}"
+    let stdout = "${now_s}\n/Users/me\n${body}"
+    repos_ran(mut s, "repos.list", true, stdout, "")
+    assert s.modal.kind == ModalKind.Choose
+    assert s.modal.purpose == Purpose.RecentRepos
+    assert s.modal.title == "Recent repositories"
+    assert s.modal.items.len() == 1
+    assert s.modal.items[0].label == "~/proj"
+    assert s.modal.items[0].key == "/Users/me/proj"
+    assert s.modal.items[0].detail == "just now"
+    repos_submit(mut s, s.modal.items[0].clone())
+    assert s.switch_repo == "/Users/me/proj"
+    assert s.quit
+}
+
+test "repos_ran shows a notice when nothing recent is left" {
+    let s = test_state()
+    repos_ran(mut s, "repos.list", true, "100\n/Users/me\n{\"recentRepos\":[{\"path\":\"/tmp/repo\",\"lastOpened\":\"1970-01-01T00:00:00Z\"}]}", "")
+    assert s.modal.kind == ModalKind.None
+    assert s.notice == "No recent repositories"
+    let missing = test_state()
+    repos_ran(mut missing, "repos.list", false, "", "cat: no such file")
+    assert missing.modal.kind == ModalKind.None
+    assert missing.notice == "No recent repositories"
+}
+
+test "repos_open asks the worker for the listing" {
+    let s = test_state()
+    s.outbox.clear()
+    repos_open(mut s)
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, .. } {
+        assert tag == "repos.list"
+    } else {
+        assert false
+    }
+}

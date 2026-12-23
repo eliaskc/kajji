@@ -57,12 +57,18 @@ pub fn Commit.rev(c: Commit) -> str {
 /// One bookmark from `jj bookmark list`. `remote` is "" for a local bookmark.
 pub struct Bookmark {
     name: str = ""
+    /// The bookmark name as jj styles it (ANSI included).
+    name_display: str = ""
     remote: str = ""
     change_id: str = ""
     commit_id: str = ""
     /// The short change id jj would print.
     change_short: str = ""
+    /// The short change id as jj styles it (ANSI included).
+    change_display: str = ""
     description: str = ""
+    /// The description as jj styles it (ANSI included), with its `(empty) ` and placeholders.
+    description_display: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -143,6 +149,12 @@ pub struct Detail {
     /// `jj diff --stat`, with jj's colors.
     stat: Vec<Text> = []
     files: Vec<DiffFile> = []
+    /// jj's colored commit summary line (builtin_log_compact), already without the author email.
+    ref_line: Text = Text {}
+    /// jj's colored subject line, including the "(empty) " prefix when the revision is empty.
+    subject: Text = Text {}
+    /// Trimmed body of the description, without the subject line.
+    body: str = ""
 }
 
 /// One command kajji ran, for the command log panel.

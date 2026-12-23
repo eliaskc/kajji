@@ -39,7 +39,7 @@ priv fn open_menu(mut s: State, purpose: Purpose, title: str, move items: Vec<Me
     s.modal.subject = subject
 }
 
-priv fn open_choose(mut s: State, purpose: Purpose, title: str, body: str, move items: Vec<MenuItem>, move subject: Vec<str>) {
+pub fn open_choose(mut s: State, purpose: Purpose, title: str, body: str, move items: Vec<MenuItem>, move subject: Vec<str>) {
     s.modal = ModalState.closed()
     s.modal.kind = ModalKind.Choose
     s.modal.purpose = purpose
@@ -105,7 +105,7 @@ priv fn act_any_immutable(s: State, revs: Vec<str>) -> bool {
 }
 
 priv fn act_open_palette(mut s: State) {
-    let all = commands()
+    let all = s.commands()
     let ctx = s.ctx()
     let items: Vec<MenuItem> = []
     for i in 0..all.len() {
@@ -643,7 +643,7 @@ pub fn modal_submit(mut s: State) {
         .Palette => {
             let .Some(item) = act_choose_item(items, matches, sel) else { return }
             let idx = item.code.to_u64()
-            let all = commands()
+            let all = s.commands()
             if idx < all.len() {
                 let act = all[idx].act
                 perform(mut s, act)

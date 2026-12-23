@@ -27,7 +27,7 @@ pub fn log_wheel(mut s: State, down: bool) {
     let height = log_height(s)
     let delta: i64 = if down { 3i64 } else { -3i64 }
     if s.files_open {
-        let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+        let rows = log_tree_rows(s)
         s.file_top = kit_scroll(s.file_top, delta, rows.len(), height)
     } else if s.log_tab == LogTab.Oplog {
         s.op_top = kit_scroll(s.op_top, delta, log_ops_total(s.ops), height)
@@ -74,10 +74,23 @@ pub fn log_loaded(mut s: State) {
 
 // ---- shared geometry and helpers ----
 
-priv fn log_list_height(r: Rect, footer: bool) -> u64 {
+priv fn log_list_height(r: Rect, footer: u64) -> u64 {
     if r.h <= 1 { return 0 }
     let h = r.h.to_u64() - 1
-    if footer && h > 0 { h - 1 } else { h }
+    if h > footer { h - footer } else { 0 }
+}
+
+priv fn log_rev_footer_rows(s: State) -> u64 {
+    if s.revset.is_empty() { return 0 }
+    if s.log_error.is_empty() { 2 } else { 3 }
+}
+
+priv fn log_rev_more_rows(s: State) -> u64 {
+    if s.log_more { 1 } else { 0 }
+}
+
+priv fn log_op_more_rows(s: State) -> u64 {
+    if s.op_more { 1 } else { 0 }
 }
 
 priv fn log_list_width(r: Rect) -> u16 {
@@ -86,11 +99,62 @@ priv fn log_list_width(r: Rect) -> u16 {
 
 priv fn log_height(s: State) -> u64 {
     let r = s.layout.log
-    if s.files_open || s.log_tab == LogTab.Oplog {
-        log_list_height(r, false)
+    if s.files_open {
+        log_list_height(r, 0)
+    } else if s.log_tab == LogTab.Oplog {
+        log_list_height(r, log_op_more_rows(s))
     } else {
-        log_list_height(r, !s.revset.is_empty())
+        log_list_height(r, log_rev_footer_rows(s) + log_rev_more_rows(s))
     }
+}
+
+/// The first non-empty line of a jj error without its leading severity word, as the revset
+/// error line shows it.
+priv fn log_error_first(msg: str) -> str {
+    let cleaned = ""
+    for line in msg.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            cleaned = t.clone()
+            break
+        }
+    }
+    if cleaned.is_empty() { cleaned = msg.trim() }
+    let again = true
+    while again {
+        again = false
+        if cleaned.starts_with("jj log failed: ") {
+            let part: view str = cleaned[15..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("Error: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("error: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("fatal: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        }
+    }
+    let out = cleaned.trim()
+    if out.is_empty() { "Failed to load log" } else { out.clone() }
+}
+
+priv fn log_tree_rows(s: State) -> Vec<TreeRow> {
+    if s.file_tree {
+        tree_rows_with_root(s.files, s.collapsed, s.file_tree, s.repo_name)
+    } else {
+        tree_rows(s.files, s.collapsed, s.file_tree)
+    }
+}
+
+priv fn log_draw_more_hint(mut v: tui.View<Msg>, pal: Palette) {
+    v.text("Loading more…", tui.TextOptions { width: .Fill, foreground: pal.text_muted })
 }
 
 priv fn log_page_step(height: u64) -> u64 {
@@ -118,10 +182,30 @@ priv fn log_sel_options(pal: Palette, focused: bool, selected: bool) -> tui.Text
     tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_element }
 }
 
+priv fn log_marked_bg(pal: Palette, focused: bool) -> tui.Color {
+    let alpha: u8 = if focused { 115u8 } else { 58u8 }
+    tui.Color.tint(pal.background, pal.selection_background, alpha)
+}
+
+priv fn log_marked_sel_bg(pal: Palette, focused: bool) -> tui.Color {
+    let base = if focused {
+        pal.selection_background
+    } else {
+        tui.Color.tint(pal.background, pal.selection_background, 128u8)
+    }
+    tui.Color.tint(base, pal.text, 38u8)
+}
+
 priv fn log_rev_options(pal: Palette, focused: bool, selected: bool, marked: bool) -> tui.TextOptions {
-    if selected { return log_sel_options(pal, focused, true) }
+    if selected {
+        if marked {
+            let fg = if focused { pal.selection_text } else { pal.text }
+            return tui.TextOptions { width: .Fill, foreground: fg, background: log_marked_sel_bg(pal, focused) }
+        }
+        return log_sel_options(pal, focused, true)
+    }
     if marked {
-        return tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_element }
+        return tui.TextOptions { width: .Fill, foreground: pal.text, background: log_marked_bg(pal, focused) }
     }
     kit_row_options(pal, false)
 }
@@ -188,34 +272,29 @@ priv fn log_op_window(ops: Vec<OpEntry>, sel: u64, top: u64, height: u64) -> u64
 
 // ---- revisions view ----
 
-priv fn log_revisions_right(s: State) -> str {
-    let out = ""
-    if s.visual { out.push("VISUAL") }
-    if s.marked.len() > 0 {
-        if out.len() > 0 { out.push(" ") }
-        let n = s.marked.len()
-        out.push("${n} selected")
-    }
-    out
-}
-
 priv fn log_draw_revisions(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
-    let footer = !s.revset.is_empty()
-    let right = log_revisions_right(s)
-    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 0, focused, right)
-    let h = log_list_height(r, footer)
+    let footer_rows = log_rev_footer_rows(s)
+    let more_rows = log_rev_more_rows(s)
+    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 0, focused, "")
+    let h = log_list_height(r, footer_rows + more_rows)
     let total = log_commits_total(s.commits)
     if h > 0 && r.w > 0 {
         let top = kit_scroll(s.log_top, 0, total, h)
         let list_w = log_list_width(r)
         v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
             v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
-                if !s.log_error.is_empty() {
-                    v.text_untrusted(s.log_error, tui.TextOptions { width: .Fill, foreground: s.pal.error, wrap: true })
-                } else if s.log_loading && s.commits.len() == 0 {
-                    kit_empty(mut v, s.pal, "Loading…")
+                if !s.revset.is_empty() && !s.log_error.is_empty() {
+                    kit_empty(mut v, s.pal, "nothing matching")
+                } else if !s.log_error.is_empty() && s.revset.is_empty() {
+                    v.text_untrusted("Error: ${log_error_first(s.log_error)}", tui.TextOptions { width: .Fill, foreground: s.pal.error, wrap: true })
                 } else if s.commits.len() == 0 {
-                    kit_empty(mut v, s.pal, "No revisions")
+                    if s.log_loading {
+                        kit_empty(mut v, s.pal, "Loading…")
+                    } else if !s.revset.is_empty() {
+                        kit_empty(mut v, s.pal, "No matching revisions")
+                    } else {
+                        kit_empty(mut v, s.pal, "No revisions")
+                    }
                 } else {
                     log_draw_commit_rows(s, mut v, top, h, focused)
                 }
@@ -223,8 +302,15 @@ priv fn log_draw_revisions(s: State, mut v: tui.View<Msg>, r: Rect, focused: boo
             if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
         }
     }
-    if footer && r.h > 1 {
-        v.text_untrusted(" ${s.revset}", tui.TextOptions { width: .Fill, foreground: s.pal.text_muted })
+    if more_rows > 0 && r.h > footer_rows + 1 { log_draw_more_hint(mut v, s.pal) }
+    if !s.revset.is_empty() && r.h.to_u64() >= 1 + footer_rows {
+        if !s.log_error.is_empty() {
+            v.text_untrusted(log_error_first(s.log_error), tui.TextOptions { width: .Fill, foreground: s.pal.error })
+        }
+        let rule = ""
+        for _i in 0..200 { rule.push("─") }
+        v.text(rule, tui.TextOptions { width: .Fill, foreground: s.pal.text_muted })
+        v.text_untrusted(s.revset, tui.TextOptions { width: .Fill, foreground: s.pal.text })
     }
 }
 
@@ -388,10 +474,12 @@ priv fn log_revisions_act(mut s: State, act: Act) -> bool {
         }
         .NextTab => {
             s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
             true
         }
         .PrevTab => {
             s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
             true
         }
         _ => false,
@@ -401,8 +489,9 @@ priv fn log_revisions_act(mut s: State, act: Act) -> bool {
 // ---- oplog view ----
 
 priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    let more_rows = log_op_more_rows(s)
     kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 1, focused, "")
-    let h = log_list_height(r, false)
+    let h = log_list_height(r, more_rows)
     let total = log_ops_total(s.ops)
     if h > 0 && r.w > 0 {
         let top = kit_scroll(s.op_top, 0, total, h)
@@ -410,7 +499,11 @@ priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
         v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
             v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
                 if s.ops.len() == 0 {
-                    kit_empty(mut v, s.pal, "No operations")
+                    if s.op_loading {
+                        kit_empty(mut v, s.pal, "Loading…")
+                    } else {
+                        kit_empty(mut v, s.pal, "No operations")
+                    }
                 } else {
                     log_draw_op_rows(s, mut v, top, h, focused)
                 }
@@ -418,6 +511,7 @@ priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
             if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
         }
     }
+    if more_rows > 0 && r.h > 1 { log_draw_more_hint(mut v, s.pal) }
 }
 
 priv fn log_draw_op_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, focused: bool) {
@@ -495,10 +589,12 @@ priv fn log_oplog_act(mut s: State, act: Act) -> bool {
         }
         .NextTab => {
             s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
             true
         }
         .PrevTab => {
             s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
             true
         }
         _ => false,
@@ -529,6 +625,7 @@ priv fn log_status_color(st: FileStatus, pal: Palette) -> tui.Color {
 
 priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64) -> Option<u64> {
     if rows.len() == 0 { return .None }
+    if rows[0].is_dir && rows[0].path.is_empty() && rows[0].collapsed { return .Some(0) }
     for i in 0..rows.len() {
         if !rows[i].is_dir && rows[i].file == sel { return .Some(i) }
     }
@@ -569,7 +666,7 @@ priv fn log_remove_collapsed(mut s: State, path: str) {
 }
 
 priv fn log_file_sync_top(mut s: State, height: u64) {
-    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    let rows = log_tree_rows(s)
     if rows.len() == 0 {
         s.file_top = 0
         return
@@ -582,7 +679,7 @@ priv fn log_file_sync_top(mut s: State, height: u64) {
 }
 
 priv fn log_files_move(mut s: State, down: bool, count: u64, height: u64) {
-    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    let rows = log_tree_rows(s)
     if rows.len() == 0 {
         s.request_detail(false)
         return
@@ -618,7 +715,7 @@ priv fn log_files_move(mut s: State, down: bool, count: u64, height: u64) {
 }
 
 priv fn log_files_jump(mut s: State, to_end: bool, height: u64) {
-    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    let rows = log_tree_rows(s)
     if rows.len() == 0 {
         s.request_detail(false)
         return
@@ -661,7 +758,7 @@ priv fn log_file_toggle(mut s: State) {
         log_remove_collapsed(mut s, parent)
     } else {
         s.collapsed.push(parent.clone())
-        let full_rows = tree_rows(s.files, [], true)
+        let full_rows = tree_rows_with_root(s.files, [], true, s.repo_name)
         let prefix = "${parent}/"
         for i in 0..full_rows.len() {
             if !full_rows[i].is_dir && full_rows[i].path.starts_with(prefix) {
@@ -676,32 +773,38 @@ priv fn log_file_toggle(mut s: State) {
 }
 
 priv fn log_draw_file_row(mut v: tui.View<Msg>, pal: Palette, row: TreeRow, status: FileStatus, selected: bool, focused: bool, as_tree: bool) {
-    let opts = log_sel_options(pal, focused, selected)
-    let fg = opts.foreground
-    let bg = opts.background
-    v.rich(tui.TextOptions { width: .Fill, foreground: fg, background: bg }) { mut v =>
+    let bg = if selected {
+        if focused { pal.selection_background } else { pal.background_element }
+    } else {
+        tui.Color {}
+    }
+    v.rich(tui.TextOptions { width: .Fill, background: bg }) { mut v =>
         if as_tree && row.depth > 0 {
             v.span(log_indent(row.depth), tui.Style { foreground: pal.text_muted })
         }
         if row.is_dir {
-            let icon = if row.collapsed { "▸ " } else { "▾ " }
-            let label = "${icon}${row.name}/"
-            v.span(label, tui.Style { foreground: pal.text_muted })
+            let icon = if row.collapsed { "▶ " } else { "▼ " }
+            v.span("${icon}${row.name}", tui.Style { foreground: pal.info })
         } else {
+            if as_tree { v.span("  ", tui.Style { foreground: pal.text_muted }) }
             let ch = log_status_char(status)
             let sc = log_status_color(status, pal)
             v.span("${ch} ", tui.Style { foreground: sc })
-            v.span(row.name.clone(), tui.Style { foreground: fg })
+            v.span(row.name.clone(), tui.Style { foreground: pal.text })
         }
     }
 }
 
+priv fn log_files_title(s: State) -> str {
+    if s.files_rev.is_empty() { "Files" } else { "Files (${log_short_rev(s.files_rev)})".clone() }
+}
+
 priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
-    let right = log_short_rev(s.files_rev)
-    kit_title(mut v, s.pal, "1", ["Files"], 0, focused, right)
-    let h = log_list_height(r, false)
+    let title = log_files_title(s)
+    kit_title(mut v, s.pal, "1", [title], 0, focused, "")
+    let h = log_list_height(r, 0)
     if h > 0 && r.w > 0 {
-        let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+        let rows = log_tree_rows(s)
         let total = rows.len()
         let top = kit_scroll(s.file_top, 0, total, h)
         let list_w = log_list_width(r)
@@ -715,7 +818,7 @@ priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
         v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
             v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
                 if s.files.len() == 0 {
-                    kit_empty(mut v, s.pal, "No files")
+                    kit_empty(mut v, s.pal, "No changed files")
                 } else {
                     let end = std.num.min<u64>(rows.len(), top + h)
                     for row_i in top..end {

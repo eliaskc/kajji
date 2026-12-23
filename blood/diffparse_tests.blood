@@ -391,3 +391,55 @@ test "the fixture diff parses" {
     assert files[4].adds == 3 && files[4].dels == 0
 }
 
+
+test "CRLF lines lose their carriage returns and keep the expected rows" {
+    let d = "diff --git a/c.txt b/c.txt\r\n--- a/c.txt\r\n+++ b/c.txt\r\n@@ -1,3 +1,3 @@\r\n one\r\n-old\r\n+new\r\n two\r\n"
+    let files = diff_parse(d)
+    assert files.len() == 1
+    assert files[0].path == "c.txt"
+    let h = files[0].hunks[0].clone()
+    assert h.lines.len() == 4
+    assert h.lines[0].kind == LineKind.Context && h.lines[0].text == "one"
+    assert h.lines[1].kind == LineKind.Del && h.lines[1].text == "old"
+    assert h.lines[2].kind == LineKind.Add && h.lines[2].text == "new"
+    assert h.lines[3].kind == LineKind.Context && h.lines[3].text == "two"
+}
+
+test "tabs expand to four-column stops" {
+    let d = diff_test_join([
+        "diff --git a/t.txt b/t.txt",
+        "--- a/t.txt",
+        "+++ b/t.txt",
+        "@@ -1,3 +1,3 @@",
+        " a\tb",
+        "-\tx",
+        "+ab\t\tc",
+    ])
+    let files = diff_parse(d)
+    let lines = files[0].hunks[0].lines
+    assert lines[0].text == "a   b"
+    assert lines[1].text == "    x"
+    assert lines[2].text == "ab      c"
+}
+
+test "word emphasis marks changed words without whitespace-only noise" {
+    let (old, new) = diff_word_emphasis("second", "second changed")
+    assert old.len() == 0
+    assert new.len() == 1
+    assert new[0].off == 7 && new[0].len == 7
+
+    let (old2, new2) = diff_word_emphasis("foo bar", "foo baz")
+    assert old2.len() == 1 && old2[0].off == 4 && old2[0].len == 3
+    assert new2.len() == 1 && new2[0].off == 4 && new2[0].len == 3
+
+    let (old3, new3) = diff_word_emphasis("a  b", "a b")
+    assert old3.len() == 0
+    assert new3.len() == 0
+
+    let (old4, new4) = diff_word_emphasis("line 50 of the long file", "line 50 modified differently")
+    assert old4.len() == 1 && old4[0].off == 8 && old4[0].len == 16
+    assert new4.len() == 1 && new4[0].off == 8 && new4[0].len == 20
+
+    let (old5, new5) = diff_word_emphasis("same", "same")
+    assert old5.len() == 0 && new5.len() == 0
+}

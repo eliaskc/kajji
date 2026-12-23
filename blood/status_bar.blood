@@ -40,10 +40,14 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
 
     let hints: Vec<Hint> = []
     let ctx = s.ctx()
-    for c in commands() {
+    let all = s.commands()
+    for c in all {
         if c.ctx == ctx && c.hint { hints.push(hint(command_first_key(c), c.title)) }
     }
-    let globals: Vec<Hint> = [hint("ctrl+p", "commands"), hint("ctrl+x", "layout")]
+    let globals: Vec<Hint> = [
+        hint(command_first_key_for(all, Act.Palette), "commands"),
+        hint(command_first_key_for(all, Act.ToggleFocusMode), "layout"),
+    ]
 
     let right_w: u64 = 0
     if !s.notice.is_empty() {

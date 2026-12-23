@@ -9,7 +9,7 @@ pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
     // Viewing files or diff focus mode: the detail panel takes most of the width and the two
     // lower panels are hidden.
     let wide = s.focus_mode || s.files_open
-    let left_w: u16 = if !wide { inner_w / 2 } else {
+    let left_w: u16 = if !wide { (inner_w + 1) / 2 } else {
         let third = inner_w * 3 / 10
         let min_w: u16 = 32
         if third < min_w && inner_w > min_w * 2 { min_w } else { third }
@@ -70,7 +70,7 @@ pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
             }
             v.divider(tui.DividerOptions { axis: .Vertical, foreground: pal.background_element })
             v.col(tui.Box { width: .fixed(l.detail.w), height: .Fill }) { mut v =>
-                detail_draw(s, mut v, l.detail)
+                detail_draw(mut s, mut v, l.detail)
                 if l.command_log.h > 0 {
                     divider_h(mut v, pal)
                     command_log_draw(s, mut v, l.command_log)
@@ -103,14 +103,18 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
         }
         .BookmarksLoaded { all, bookmarks } => {
             // A local-only answer is stale once a view shows the remote ones.
-            if !all && s.bookmark_view != BookmarkView.Local { return tui.Action.None }
+            if !all && (s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All) {
+                return tui.Action.None
+            }
             s.bookmarks_loading = false
             s.bookmarks_all = all
             s.bookmarks = bookmarks
             bookmarks_loaded(mut s)
         }
-        .OplogLoaded { ops } => {
+        .OplogLoaded { ops, more } => {
+            s.op_loading = false
             s.ops = ops
+            s.op_more = more
             log_loaded(mut s)
         }
         .FilesLoaded { rev, files } => {
@@ -166,6 +170,13 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
 
 /// Handles a key, a mouse wheel turn or a paste that no widget took.
 pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if ev is terminal.Event.Background { light, .. } {
+        if s.theme_mode == ConfigThemeMode.System {
+            s.pal = if light { Palette.light() } else { Palette.dark() }
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
     if s.modal.kind != ModalKind.None {
         return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
     }
@@ -181,7 +192,7 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
         }
         return tui.Action.Redraw
     }
-    let .Some(act) = command_for(s.ctx(), ev) else { return tui.Action.None }
+    let .Some(act) = s.command_for_event(ev) else { return tui.Action.None }
     perform(mut s, act)
     action_of(s)
 }
@@ -205,16 +216,27 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
             let out = jj_run(repo, jj_bookmark_args(all), true)
             Msg.BookmarksLoaded { all, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
         }
-        .Oplog => {
-            let out = jj_run(repo, jj_oplog_args(), true)
-            Msg.OplogLoaded { ops: if out.ok { jj_parse_oplog(out.stdout) } else { [] } }
+        .Oplog { limit } => {
+            let out = jj_run(repo, jj_oplog_args_limit(limit + 1), true)
+            if out.ok {
+                let ops = jj_parse_oplog(out.stdout)
+                let more = ops.len() > limit
+                if more { ops.truncate(limit) }
+                Msg.OplogLoaded { ops, more }
+            } else {
+                Msg.OplogLoaded { ops: [], more: false }
+            }
         }
         .Files { rev } => {
             let out = jj_run(repo, jj_files_args(rev), false)
             Msg.FilesLoaded { rev: rev.clone(), files: if out.ok { jj_parse_files(out.stdout) } else { [] } }
         }
-        .Detail { gen, rev, path } => {
-            let (detail, error) = jj_load_detail(repo, rev, path)
+        .Detail { gen, rev, path, from } => {
+            let (detail, error) = if from.is_empty() {
+                jj_load_detail(repo, rev, path)
+            } else {
+                jj_load_detail_from(repo, from, rev)
+            }
             Msg.DetailLoaded { gen, detail, error }
         }
         .Run { tag, program, args } => {
@@ -247,6 +269,7 @@ priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<M
 
 priv fn send_outbox(mut s: State, reqs: std.sync.Channel<Req>) {
     s.request_more_log()
+    s.request_more_oplog()
     let out = std.mem.take(mut s.outbox)
     for r in move out {
         let _ = reqs.send(move r)
@@ -285,7 +308,9 @@ priv fn run_on_terminal(repo: str, args: Vec<str>) -> CmdEntry needs { std.sys.P
         reset_sigpipe: false,
     }
     let ok = try {
-        let exit = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?
+        let raw = std.sys.RawCommand.new(move argv)
+        raw.in_dir(repo)
+        let exit = std.sys.run_raw_inherit(raw, opts)?
         if exit is std.sys.Exit.Code { code } { code == 0 } else { false }
     } catch {
         std.sys.IoError { .. } => false
@@ -304,10 +329,12 @@ pub fn main() -> u8 {
         }
         let repo = root.stdout.clone()
         repos_record(repo)
+        let cfg = config_load()
         let state = State.new(repo.clone(), base_name(repo))
+        config_apply(mut state, cfg)
         state.request_log()
         state.request_bookmarks()
-        state.outbox.push(Req.Oplog)
+        state.request_oplog()
         let status: i32 = 0
         loop {
             let config = tui.RunConfig { title: "kajji" }
@@ -355,9 +382,10 @@ pub fn main() -> u8 {
                     repo = next.stdout.clone()
                     repos_record(repo)
                     state = State.new(repo.clone(), base_name(repo))
+                    config_apply(mut state, cfg)
                     state.request_log()
                     state.request_bookmarks()
-                    state.outbox.push(Req.Oplog)
+                    state.request_oplog()
                 } else {
                     state.set_notice("Not a jj repository", true)
                 }

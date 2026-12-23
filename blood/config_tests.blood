@@ -1,0 +1,171 @@
+namespace kajji
+
+priv fn config_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "a missing config file gives defaults without a notice" {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/kajji-test-no-home")
+        let cfg = config_load()
+        assert cfg.notice.is_empty()
+        assert cfg.theme_mode == ConfigThemeMode.System
+        assert cfg.show_file_tree
+        assert cfg.diff_layout == ConfigDiffLayout.Auto
+        assert cfg.diff_auto_switch_width == 120
+        assert cfg.diff_wrap
+        assert cfg.keybinds.get("quit") == .None
+    }
+}
+
+test "a full config parses every honoured field including comments and trailing commas" {
+    let text = """
+{
+  // comments and trailing commas are JSONC
+  "ui": {
+    "theme": "kajji",
+    "themeMode": "light",
+    "syntaxTheme": { "dark": "ayu-dark" },
+    "showFileTree": false,
+  },
+  "diff": {
+    "layout": "split",
+    "autoSwitchWidth": 100,
+    "wrap": false,
+    "engine": "structural",
+  },
+  "keybinds": {
+    "quit": "ctrl+q",
+    "jj_new": "x",
+    "command_palette": "ctrl+k",
+  },
+  "whatsNewDisabled": true,
+}
+"""
+    let cfg = config_parse(text)
+    assert cfg.notice.is_empty()
+    assert cfg.theme_mode == ConfigThemeMode.Light
+    assert !cfg.show_file_tree
+    assert cfg.diff_layout == ConfigDiffLayout.Split
+    assert cfg.diff_auto_switch_width == 100
+    assert !cfg.diff_wrap
+    assert (cfg.keybinds.get("quit") ?? "") == "ctrl+q"
+    assert (cfg.keybinds.get("jj_new") ?? "") == "x"
+    assert (cfg.keybinds.get("command_palette") ?? "") == "ctrl+k"
+    assert cfg.keybinds.get("missing") == .None
+}
+
+test "a broken config falls back to defaults and sets a notice" {
+    let cfg = config_parse("{ \"ui\": { \"themeMode\": \"light\" ")
+    assert !cfg.notice.is_empty()
+    assert cfg.theme_mode == ConfigThemeMode.System
+    assert cfg.show_file_tree
+    assert cfg.diff_wrap
+    assert cfg.keybinds.is_empty()
+
+    let cfg2 = config_parse("\"not an object\"")
+    assert !cfg2.notice.is_empty()
+    assert cfg2.theme_mode == ConfigThemeMode.System
+}
+
+test "config_apply sets the light palette, diff wrap and file tree" {
+    let full = """
+{
+  "ui": { "themeMode": "light", "showFileTree": false },
+  "diff": { "layout": "split", "wrap": false }
+}
+"""
+    let s = test_state()
+    config_apply(mut s, config_parse(full))
+    assert s.pal.background == Palette.light().background
+    assert s.pal.text == Palette.light().text
+    assert s.pal.text != Palette.dark().text
+    assert !s.file_tree
+    assert s.diff_wrap == false
+    assert s.diff_split
+
+    let s2 = test_state()
+    config_apply(mut s2, config_parse("{\"ui\": {\"themeMode\": \"dark\"}}"))
+    assert s2.pal.background == Palette.dark().background
+    assert s2.diff_wrap
+    assert s2.file_tree
+}
+
+test "a keybind override changes which key runs a command" {
+    let cfg = config_parse("""
+{
+  "keybinds": {
+    "quit": "ctrl+q",
+    "jj_new": "x",
+  }
+}
+""")
+    let s = test_state()
+    config_apply(mut s, cfg)
+    assert s.command_for_event(config_test_key('q', 0)) == .None
+    assert s.command_for_event(config_test_key('q', terminal.MOD_CTRL)) == .Some(Act.Quit)
+    assert s.command_for_event(config_test_key('x', 0)) == .Some(Act.JjNew)
+    assert s.command_for_event(config_test_key('n', 0)) == .None
+    // Global default keys still work through the overridden table.
+    assert s.command_for_event(config_test_key('d', 0)) == .Some(Act.JjDescribe)
+}
+
+test "the status bar shows overridden keys" {
+    let cfg = config_parse("""
+{
+  "keybinds": {
+    "jj_new": "x",
+    "command_palette": "ctrl+k",
+    "toggle_focus_mode": "ctrl+y",
+  }
+}
+""")
+    let s = test_state()
+    config_apply(mut s, cfg)
+    let app = tui.TestApp.new<Msg>(150, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("x new")
+    assert !app.contains("n new")
+    assert app.contains("ctrl+k commands")
+    assert !app.contains("ctrl+p commands")
+    assert app.contains("ctrl+y layout")
+    assert !app.contains("ctrl+x layout")
+}
+
+test "the command palette lists overridden keys" {
+    let cfg = config_parse("""
+{
+  "keybinds": {
+    "jj_new": "x",
+    "command_palette": "ctrl+k",
+  }
+}
+""")
+    let s = test_state()
+    config_apply(mut s, cfg)
+    perform(mut s, Act.Palette)
+    assert s.modal.kind == ModalKind.Choose
+    let new_key = ""
+    let palette_key = ""
+    for item in s.modal.items {
+        if item.label == "new" { new_key = item.key.clone() }
+        if item.label == "commands" { palette_key = item.key.clone() }
+    }
+    assert new_key == "x"
+    assert palette_key == "ctrl+k"
+}
+
+test "system theme mode follows terminal background reports and defaults dark" {
+    let s = test_state()
+    config_apply(mut s, Config {})
+    assert s.pal.background == Palette.dark().background
+    let _ = app_event(mut s, terminal.Event.Background { light: true, rgb: .None }, b"")
+    assert s.pal.background == Palette.light().background
+    let _ = app_event(mut s, terminal.Event.Background { light: false, rgb: .None }, b"")
+    assert s.pal.background == Palette.dark().background
+
+    let s2 = test_state()
+    config_apply(mut s2, config_parse("{\"ui\": {\"themeMode\": \"dark\"}}"))
+    let _ = app_event(mut s2, terminal.Event.Background { light: true, rgb: .None }, b"")
+    assert s2.pal.background == Palette.dark().background
+}
