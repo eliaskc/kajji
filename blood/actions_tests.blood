@@ -390,6 +390,12 @@ test "focus cycling skips hidden panels in focus mode" {
     files.files_open = true
     files.focus = Focus.Log
     perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Bookmarks
+    perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Detail
+    perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Log
+    perform(mut files, Act.FocusPrev)
     assert files.focus == Focus.Detail
 
     let off = test_state()
@@ -402,34 +408,38 @@ test "focus cycling skips hidden panels in focus mode" {
     let on = test_state()
     on.focus = Focus.Bookmarks
     perform(mut on, Act.ToggleFocusMode)
-    assert on.focus_mode
-    assert on.focus == Focus.Detail
+    assert on.files_open
+    assert !on.focus_mode
+    assert on.focus == Focus.Log
+    perform(mut on, Act.ToggleFocusMode)
+    assert !on.files_open
+    assert on.focus == Focus.Log
 }
 
-test "search edits the revset or the bookmark filter" {
+test "search opens the inline bar for the revset or the bookmark filter" {
     let s = test_state()
     s.revset = "old"
     perform(mut s, Act.Search)
-    assert s.modal.kind == ModalKind.Input
-    assert s.modal.purpose == Purpose.Revset
-    assert s.modal.title == "Filter revisions"
-    assert s.modal.body == "A jj revset, such as mine() or main..@"
-    assert s.modal.input.text() == "old"
-    s.modal.input.set_text(" mine() ")
-    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    assert filter_bar_is_open(s, Focus.Log)
+    assert s.filter_input.text() == "old"
+    s.filter_input.set_text(" mine() ")
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = app_event(mut s, enter, b"")
     assert s.revset == "mine()"
+    assert !filter_bar_is_open(s, Focus.Log)
     assert act_test_has_log(s)
 
     let b = test_state()
     b.focus = Focus.Bookmarks
     b.bookmark_filter = "ma"
     perform(mut b, Act.Search)
-    assert b.modal.purpose == Purpose.BookmarkFilter
-    assert b.modal.title == "Filter bookmarks"
-    assert b.modal.input.text() == "ma"
-    b.modal.input.set_text(" main ")
-    modal_submit(mut b)
+    assert filter_bar_is_open(b, Focus.Bookmarks)
+    assert b.filter_input.text() == "ma"
+    b.filter_input.set_text(" main ")
+    let _ = app_event(mut b, enter, b"")
     assert b.bookmark_filter == "main"
+    assert !filter_bar_is_open(b, Focus.Bookmarks)
 }
 
 test "file and operation restore confirm first" {

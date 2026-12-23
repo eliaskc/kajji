@@ -61,21 +61,28 @@ test "the command log shows short change ids" {
     assert display_arg("0123456789abcdef0123456789abcdef") == "0123456789abcdef0123456789abcdef"
 }
 
-test "the log asks for more revisions as the selection nears the end" {
+test "the log loads ahead of the selection" {
     let s = State.new("/repo", "repo")
     s.log_loading = false
     for i in 0..50 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
     s.log_more = true
     s.outbox.clear()
-    s.log_sel = 10
+    // Right after the first page, the next batch is fetched without waiting for the user.
     s.request_more_log()
-    assert s.outbox.len() == 0
-    s.log_sel = 40
-    s.request_more_log()
-    assert s.log_limit == 100
-    assert s.log_loading
+    assert s.log_limit == 300
+    assert s.log_loading && s.log_growing
     s.request_more_log()
     assert s.outbox.len() == 1
+    // After that, only once the selection is halfway through what is loaded.
+    s.log_loading = false
+    for i in 50..300 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
+    s.outbox.clear()
+    s.log_sel = 100
+    s.request_more_log()
+    assert s.outbox.len() == 0
+    s.log_sel = 150
+    s.request_more_log()
+    assert s.log_limit == 900
     s.log_loading = false
     s.revset = "main"
     s.request_log()
@@ -86,27 +93,28 @@ test "the remote bookmarks load only when a view shows them" {
     let s = State.new("/repo", "repo")
     s.outbox.clear()
     s.request_bookmarks()
-    assert s.outbox[0] is Req.Bookmarks { all } && !all
+    assert s.outbox[0] is Req.Bookmarks { all, .. } && !all
     s.focus = Focus.Bookmarks
     perform(mut s, Act.BookmarkCycleView)
-    assert s.outbox[1] is Req.Bookmarks { all } && all
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: false, bookmarks: [] })
+    assert s.outbox[2] is Req.Bookmarks { all, .. } && all
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: false, quick: false, seq: s.bookmarks_seq, bookmarks: [] })
     assert s.bookmarks_loading
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [] })
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, quick: false, seq: s.bookmarks_seq, bookmarks: [] })
     assert !s.bookmarks_loading && s.bookmarks_all
 }
 
-test "the log asks for more revisions when scrolled near the end" {
+test "the log loads ahead of the scroll position" {
     let s = State.new("/repo", "repo")
     s.log_loading = false
-    for i in 0..50 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
+    s.log_limit = 300
+    for i in 0..300 { s.commits.push(Commit { change_id: "c${i}", lines: [Text {}, Text {}] }) }
     s.log_more = true
     s.outbox.clear()
     s.layout.log.h = 20
-    s.log_top = 10
+    s.log_top = 100
     s.request_more_log()
     assert s.outbox.len() == 0
-    s.log_top = 60
+    s.log_top = 290
     s.request_more_log()
-    assert s.log_limit == 100
+    assert s.log_limit == 900
 }

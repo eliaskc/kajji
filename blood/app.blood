@@ -6,9 +6,24 @@ namespace kajji
 pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
     let body_h: u16 = if rows > 2 { rows - 2 } else { 0 }
     let inner_w: u16 = if cols > 1 { cols - 1 } else { 0 }
-    // Viewing files or diff focus mode: the detail panel takes most of the width and the two
-    // lower panels are hidden.
-    let wide = s.focus_mode || s.files_open
+    if s.files_open {
+        // The files layout: Files over Revisions in a narrow left column, the diff alone on the
+        // right. The column weights follow the TypeScript app's getFilesLayoutWeights.
+        let left_w = files_left_width(cols)
+        let right_w = inner_w - left_w
+        let right_x = left_w + 1
+        let avail: u16 = if body_h > 1 { body_h - 1 } else { 0 }
+        let files_h = (avail * 3 + 2) / 4
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: files_h },
+            bookmarks: Rect { x: 0, y: files_h + 1, w: left_w, h: avail - files_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    // Diff focus mode: the detail panel takes most of the width and the two lower panels are
+    // hidden.
+    let wide = s.focus_mode
     let left_w: u16 = if !wide { (inner_w + 1) / 2 } else {
         let third = inner_w * 3 / 10
         let min_w: u16 = 32
@@ -53,7 +68,7 @@ pub fn layout_panel_at(l: Layout, col: u32, row: u32) -> Option<Focus> {
 priv fn scroll_panel_to(mut s: State, panel: Focus, num: u64, den: u64) {
     match panel {
         .Log => log_scroll_to(mut s, num, den),
-        .Bookmarks => bookmarks_scroll_to(mut s, num, den),
+        .Bookmarks => if s.files_open { log_revisions_scroll_to(mut s, num, den) } else { bookmarks_scroll_to(mut s, num, den) },
         .Detail => detail_scroll_to(mut s, num, den),
         .CommandLog => command_log_scroll_to(mut s, num, den),
     }
@@ -65,6 +80,10 @@ priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
 
 /// Draws the whole screen from the state.
 pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
+    if s.start_screen {
+        start_screen_draw(s, mut v)
+        return
+    }
     let l = layout_compute(v.width(), v.height(), s)
     s.layout = l
     let pal = s.pal.clone()
@@ -72,10 +91,14 @@ pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
         let body_h: u16 = if l.rows > 2 { l.rows - 2 } else { 0 }
         v.row(tui.Box { width: .Fill, height: .fixed(body_h) }) { mut v =>
             v.col(tui.Box { width: .fixed(l.log.w), height: .Fill }) { mut v =>
-                log_draw(s, mut v, l.log)
+                log_draw(mut s, mut v, l.log)
                 if l.bookmarks.h > 0 {
                     divider_h(mut v, pal)
-                    bookmarks_draw(s, mut v, l.bookmarks)
+                    if s.files_open {
+                        log_draw_revisions_panel(mut s, mut v, l.bookmarks, s.focus == Focus.Bookmarks)
+                    } else {
+                        bookmarks_draw(mut s, mut v, l.bookmarks)
+                    }
                 }
             }
             v.divider(tui.DividerOptions { axis: .Vertical, foreground: pal.background_element })
@@ -110,8 +133,13 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             }
             log_loaded(mut s)
             s.request_detail(false)
+            s.refresh_stale_detail()
         }
-        .BookmarksLoaded { all, bookmarks } => {
+        .BookmarksLoaded { all, quick, seq, bookmarks } => {
+            if seq != s.bookmarks_seq { return tui.Action.None }
+            // The quick answer only fills in until the complete one is there.
+            if quick && s.bookmarks_full { return tui.Action.None }
+            if !quick { s.bookmarks_full = true }
             // A local-only answer is stale once a view shows the remote ones.
             if !all && (s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All) {
                 return tui.Action.None
@@ -120,6 +148,7 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             s.bookmarks_all = all
             s.bookmarks = bookmarks
             bookmarks_loaded(mut s)
+            github_prs_refresh(mut s)
         }
         .OplogLoaded { ops, more } => {
             s.op_loading = false
@@ -131,6 +160,10 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             if rev != s.files_rev { return tui.Action.None }
             s.files = files
             log_loaded(mut s)
+            if s.files_open && s.file_sel < s.files.len() {
+                let path = s.files[s.file_sel].path.clone()
+                detail_scroll_to_file(mut s, path)
+            }
         }
         .DetailLoaded { gen, detail, error } => {
             if gen != s.detail_gen { return tui.Action.None }
@@ -138,6 +171,7 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             s.detail_error = error
             s.detail = detail
             detail_loaded(mut s)
+            s.refresh_stale_detail()
         }
         .OpDone { entry } => op_done(mut s, move entry),
         .Ran { tag, ok, stdout, stderr } => {
@@ -147,8 +181,11 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 repos_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("bookmark.") {
                 bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("start.") {
+                start_screen_ran(mut s, tag, ok, stdout, stderr)
             }
         }
+        .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,
         .ScrollTo { panel, num, den } => {
@@ -160,18 +197,24 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             s.log_tab = tab
         }
         .PickCommit { index } => {
-            s.focus = Focus.Log
+            if s.files_open {
+                s.focus = Focus.Bookmarks
+            } else {
+                s.focus = Focus.Log
+            }
             if index < s.commits.len() { s.log_sel = index }
-            s.request_detail(false)
+            log_reveal_selection(mut s)
+            if s.files_open {
+                log_files_follow_revision(mut s)
+            } else {
+                s.request_detail(false)
+            }
         }
-        .PickFile { index } => {
-            s.focus = Focus.Log
-            if index < s.files.len() { s.file_sel = index }
-            s.request_detail(false)
-        }
+        .PickFile { index } => log_pick_file(mut s, index),
         .PickOp { index } => {
             s.focus = Focus.Log
             if index < s.ops.len() { s.op_sel = index }
+            log_reveal_selection(mut s)
         }
         .PickBookmark { index } => {
             s.focus = Focus.Bookmarks
@@ -190,6 +233,9 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
             return tui.Action.Redraw
         }
         return tui.Action.None
+    }
+    if s.start_screen {
+        return start_screen_event(mut s, ev, bytes)
     }
     if s.modal.kind != ModalKind.None {
         return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
@@ -219,11 +265,14 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
         let .Some(panel) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
         match panel {
             .Log => log_wheel(mut s, down),
-            .Bookmarks => bookmarks_wheel(mut s, down),
+            .Bookmarks => if s.files_open { log_revisions_wheel(mut s, down) } else { bookmarks_wheel(mut s, down) },
             .Detail => detail_wheel(mut s, down),
             .CommandLog => command_log_wheel(mut s, down),
         }
         return tui.Action.Redraw
+    }
+    if s.filter_panel is .Some(_) {
+        return if filter_bar_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
     }
     let .Some(act) = s.command_for_event(ev) else { return tui.Action.None }
     perform(mut s, act)
@@ -245,9 +294,9 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
                 Msg.LogLoaded { gen, commits: [], more: false, error: ansi_strip(out.stderr).trim() }
             }
         }
-        .Bookmarks { all } => {
-            let out = jj_run(repo, jj_bookmark_args(all), true)
-            Msg.BookmarksLoaded { all, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
+        .Bookmarks { all, quick, seq } => {
+            let out = jj_run(repo, jj_bookmark_args_for(all, quick), true)
+            Msg.BookmarksLoaded { all, quick, seq, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
         }
         .Oplog { limit } => {
             let out = jj_run(repo, jj_oplog_args_limit(limit + 1), true)
@@ -318,14 +367,30 @@ priv fn base_name(path: str) -> str {
     path.clone()
 }
 
-/// Runs `jj` with `args` on the terminal itself, for commands that talk to the user.
-priv fn run_on_terminal(repo: str, args: Vec<str>) -> CmdEntry needs { std.sys.Process } {
-    let command = "jj"
-    let words: Vec<str> = ["jj", "-R", repo.clone()]
+/// Runs `program` (default `jj` when empty) with `args` on the terminal itself, for commands
+/// that talk to the user.
+priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -> CmdEntry needs { std.sys.Process } {
+    let use_jj = program.is_empty() || program == "jj"
+    let command = if !display.is_empty() {
+        display.clone()
+    } else if use_jj {
+        let cmd = "jj"
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    } else {
+        let cmd = program.clone()
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    }
+    let words: Vec<str> = if use_jj { ["jj".clone(), "-R".clone(), repo.clone()] } else { [program.clone()] }
     for a in args {
         words.push(a.clone())
-        command.push(" ")
-        command.push(display_arg(a))
     }
     let argv: Vec<std.bytes.Bytes> = []
     for w in words {
@@ -356,18 +421,22 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "" }
         let root = jj_root(dir)
-        if !root.ok {
-            std.sys.Stdio.eprintln(if root.stderr.trim().is_empty() { "kajji: not a jj repository" } else { ansi_strip(root.stderr).trim() })
-            return 1
-        }
-        let repo = root.stdout.clone()
-        repos_record(repo)
+        let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
         let cfg = config_load()
         let state = State.new(repo.clone(), base_name(repo))
+        state.editor = files_editor_from_env()
         config_apply(mut state, cfg)
-        state.request_log()
-        state.request_bookmarks()
-        state.request_oplog()
+        if root.ok {
+            repos_record(repo)
+            state.request_log()
+            state.request_start_detail()
+            state.request_bookmarks()
+            state.request_oplog()
+            github_prs_start(mut state)
+        } else {
+            state.start_screen = true
+            start_screen_request(mut state)
+        }
         let status: i32 = 0
         loop {
             let config = tui.RunConfig { title: "kajji" }
@@ -378,32 +447,41 @@ pub fn main() -> u8 {
             defer std.sync.Channel.release(inbox)
             let reqs = std.sync.Channel.new<Req>(0)
             defer std.sync.Channel.release(reqs)
+            let tick_ctl = std.sync.Channel.new<u8>(16)
+            defer std.sync.Channel.release(tick_ctl)
             let waker = wake.waker()
             scope {
                 // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
                 let task = fork { worker(repo, reqs, inbox, waker) }
                 let task2 = fork { worker(repo, reqs, inbox, waker) }
                 let task3 = fork { worker(repo, reqs, inbox, waker) }
+                let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
                 send_outbox(mut state, reqs)
+                state.ticking = false
+                animation_sync(mut state, std.perf.now_ns(), tick_ctl)
                 status = tui.run(
                     mut rt, mut state, config, wake, inbox,
                     { mut s, mut v => app_draw(mut s, mut v) },
                     { mut s, move msg =>
                         let action = app_update(mut s, move msg)
                         send_outbox(mut s, reqs)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
                     { mut s, ev, bytes =>
                         let action = app_event(mut s, ev, bytes)
                         send_outbox(mut s, reqs)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
                 )
                 std.sync.Channel.close(inbox)
                 std.sync.Channel.close(reqs)
+                std.sync.Channel.close(tick_ctl)
                 let _ = std.tasks.Task.join(move task)
                 let _ = std.tasks.Task.join(move task2)
                 let _ = std.tasks.Task.join(move task3)
+                let _ = std.tasks.Task.join(move tick_task)
             }
             if status == 0 && !state.switch_repo.is_empty() {
                 // Open another repository: start over there, or stay with a notice when it isn't one.
@@ -415,19 +493,24 @@ pub fn main() -> u8 {
                     repo = next.stdout.clone()
                     repos_record(repo)
                     state = State.new(repo.clone(), base_name(repo))
+                    state.editor = files_editor_from_env()
                     config_apply(mut state, cfg)
                     state.request_log()
+                    state.request_start_detail()
                     state.request_bookmarks()
                     state.request_oplog()
+                    github_prs_start(mut state)
                 } else {
                     state.set_notice("Not a jj repository", true)
                 }
                 continue
             }
             if status != 0 || state.interactive.len() == 0 { break }
-            // The screen is back to normal here: give it to jj, then come back and reload.
+            // The screen is back to normal here: give it to the program, then come back and reload.
+            let program = std.mem.take(mut state.interactive_program)
+            let display = std.mem.take(mut state.interactive_command)
             let args = std.mem.take(mut state.interactive)
-            let entry = run_on_terminal(repo, args)
+            let entry = run_on_terminal(repo, program, args, display)
             state.quit = false
             state.outbox.clear()
             state.busy += 1

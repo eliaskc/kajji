@@ -1,0 +1,301 @@
+/// Pull request metadata fetched in the background from GitHub, and the bookmarks row marker.
+/// The fetch mirrors the TypeScript app: one GraphQL query for the local bookmarks, keyed by
+/// branch name. It fails silently when `gh` is missing or the repository is not on GitHub.
+namespace kajji
+
+/// One open pull request from the GitHub GraphQL answer.
+@derive(Eq, Show)
+pub struct GithubPr {
+    /// The branch name (`headRefName`), the key `github_prs` is looked up by.
+    branch: str = ""
+    number: u64 = 0
+    state: str = ""
+    base: str = ""
+    merged: bool = false
+    updated_at: str = ""
+    created_at: str = ""
+}
+
+/// The local bookmarks with a target, sorted and unique, as the GraphQL query heads.
+pub fn github_prs_heads(bookmarks: Vec<Bookmark>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..bookmarks.len() {
+        let b = bookmarks[i]
+        if !b.remote.is_empty() || b.change_id.is_empty() || b.name.is_empty() { continue }
+        if !out.contains(b.name) { out.push(b.name.clone()) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// `s` between double quotes for the GraphQL query, like JSON.stringify does in the TS app.
+priv fn github_pr_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\")
+    escaped = escaped.replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// The `query` argument the TS app passes to `gh api graphql`: for each head both the branch
+/// ref's associated pull requests and the pull requests by head name. `OPEN` only.
+pub fn github_prs_query(heads: Vec<str>) -> str {
+    let body = ""
+    for i in 0..heads.len() {
+        let head = github_pr_quote(heads[i])
+        body.push("    h${i}: ref(qualifiedName: ${github_pr_quote("refs/heads/${heads[i]}")}) { associatedPullRequests(first: 20, states: OPEN) { nodes { number headRefName baseRefName state merged updatedAt createdAt } } }\n")
+        body.push("    p${i}: pullRequests(first: 20, states: OPEN, headRefName: ${head}) { nodes { number headRefName baseRefName state merged updatedAt createdAt } }\n")
+    }
+    let query = "query PullRequestsByHead($$owner: String!, $$name: String!) {\n"
+    query.push("  repository(owner: $$owner, name: $$name) {\n")
+    query.push(body)
+    query.push("  }\n")
+    query.push("}")
+    query
+}
+
+priv fn github_pr_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+/// A field of a JSON object by name, or `.None`.
+priv fn github_pr_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Whether `a` sorts after `b` byte for byte (ISO timestamps compare chronologically this way).
+priv fn github_pr_str_gt(a: str, b: str) -> bool {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return x > y }
+    }
+    a.len() > b.len()
+}
+
+/// The TS `preferPullRequest`: newer `updatedAt`/`createdAt` wins, else the larger number.
+priv fn github_pr_prefer(candidate: GithubPr, existing: GithubPr) -> bool {
+    let ct = if !candidate.updated_at.is_empty() { candidate.updated_at.clone() } else { candidate.created_at.clone() }
+    let et = if !existing.updated_at.is_empty() { existing.updated_at.clone() } else { existing.created_at.clone() }
+    if !ct.is_empty() && !et.is_empty() { return github_pr_str_gt(ct, et) }
+    candidate.number > existing.number
+}
+
+priv fn github_pr_add(mut out: Vec<GithubPr>, move candidate: GithubPr) {
+    for i in 0..out.len() {
+        if out[i].branch == candidate.branch {
+            if github_pr_prefer(candidate, out[i]) { out[i] = candidate }
+            return
+        }
+    }
+    out.push(move candidate)
+}
+
+priv fn github_pr_parse_node(node: std.json.Value, mut out: Vec<GithubPr>) {
+    if !github_pr_is_object(node) { return }
+    let .Some(num_v) = github_pr_json_get(node, "number") else { return }
+    let .Some(number) = num_v.as_u64() else { return }
+    let .Some(head_v) = github_pr_json_get(node, "headRefName") else { return }
+    let .Some(head) = head_v.as_str() else { return }
+    let state: str = ""
+    if github_pr_json_get(node, "state") is .Some(sv) {
+        if sv.as_str() is .Some(s) {
+            if s != "OPEN" { return }
+            state = s.clone()
+        }
+    }
+    let base: str = ""
+    if github_pr_json_get(node, "baseRefName") is .Some(bv) {
+        if bv.as_str() is .Some(s) { base = s.clone() }
+    }
+    let merged = false
+    if github_pr_json_get(node, "merged") is .Some(mv) {
+        if mv.as_bool() is .Some(b) { merged = b }
+    }
+    let updated_at: str = ""
+    if github_pr_json_get(node, "updatedAt") is .Some(uv) {
+        if uv.as_str() is .Some(s) { updated_at = s.clone() }
+    }
+    let created_at: str = ""
+    if github_pr_json_get(node, "createdAt") is .Some(cv) {
+        if cv.as_str() is .Some(s) { created_at = s.clone() }
+    }
+    let pr = GithubPr {
+        branch: head,
+        number,
+        state,
+        base,
+        merged,
+        updated_at,
+        created_at,
+    }
+    github_pr_add(mut out, move pr)
+}
+
+/// Parse the `gh api graphql` answer: open pull requests keyed by branch name. An invalid or
+/// failed answer is an empty list, matching the TS app's catch handler.
+pub fn github_parse_prs(ok: bool, stdout: str) -> Vec<GithubPr> {
+    let out: Vec<GithubPr> = []
+    if !ok { return out }
+    let root: std.json.Value = try {
+        std.json.Value.parse(stdout)?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if github_pr_json_get(root, "errors") is .Some(errs) {
+        if errs is .List { items } {
+            if items.len() > 0 { return out }
+        }
+    }
+    let .Some(data) = github_pr_json_get(root, "data") else { return out }
+    let .Some(repo) = github_pr_json_get(data, "repository") else { return out }
+    if !github_pr_is_object(repo) { return out }
+    let .Object { keys, values } = repo else { return out }
+    if keys.len() == 0 { return out }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let conn = values[i].clone()
+        if conn is .Null { continue }
+        if !github_pr_is_object(conn) { return [] }
+        let pull_conn: std.json.Value = match github_pr_json_get(conn, "associatedPullRequests") {
+            .Some(assoc) => match assoc {
+                .Null => conn.clone(),
+                _ => assoc,
+            },
+            .None => conn.clone(),
+        }
+        if !github_pr_is_object(pull_conn) { return [] }
+        let .Some(nodes) = github_pr_json_get(pull_conn, "nodes") else { return [] }
+        let .List { items } = nodes else { return [] }
+        for j in 0..items.len() {
+            github_pr_parse_node(items[j].clone(), mut out)
+        }
+    }
+    out
+}
+
+/// The pull request for a branch name.
+pub fn github_pr_for_branch(prs: Vec<GithubPr>, branch: str) -> Option<GithubPr> {
+    for i in 0..prs.len() {
+        if prs[i].branch == branch { return .Some(prs[i].clone()) }
+    }
+    .None
+}
+
+/// The pull request number for a branch name.
+pub fn github_pr_number(prs: Vec<GithubPr>, branch: str) -> Option<u64> {
+    if github_pr_for_branch(prs, branch) is .Some(pr) { .Some(pr.number) } else { .None }
+}
+
+/// The `#N` marker the bookmarks row shows right after the bookmark name, in the same colour
+/// as the row's content: `selection_text` when selected, else `text_muted`.
+pub fn github_pr_marker(prs: Vec<GithubPr>, branch: str, active: bool, pal: Palette) -> Option<Text> {
+    let .Some(number) = github_pr_number(prs, branch) else { return .None }
+    let text = "#${number}"
+    let fg = if active { pal.selection_text } else { pal.text_muted }
+    let t = Text { s: text.clone() }
+    t.spans.push(Span { off: 0, len: text.len().to_u32(), fg })
+    .Some(t)
+}
+
+priv fn github_pr_enqueue(mut s: State, tag: str, program: str, args: Vec<str>) {
+    s.outbox.push(Req.Run { tag: tag.clone(), program: program.clone(), args: args.clone() })
+}
+
+priv fn github_pr_start_query(mut s: State, heads: Vec<str>) {
+    let repo = s.github_prs_repo.clone()
+    let parts = repo.split("/")
+    if parts.len() != 2 {
+        s.github_prs_loading = false
+        s.github_prs = []
+        return
+    }
+    let query = github_prs_query(heads)
+    let args: Vec<str> = ["api", "graphql", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-f", "query=${query}"]
+    github_pr_enqueue(mut s, "github.prs.data", "gh", args)
+}
+
+/// Fetch the open pull requests for the local bookmarks in the background. Does nothing when
+/// the app has not enabled it (`main` does), while another fetch is in flight, or when there
+/// are no local bookmarks with a target. A failure clears the list without a notice.
+pub fn github_prs_refresh(mut s: State) {
+    if !s.github_prs_enabled || s.github_prs_loading { return }
+    let heads = github_prs_heads(s.bookmarks)
+    if heads.len() == 0 {
+        s.github_prs = []
+        return
+    }
+    s.github_prs_loading = true
+    if s.github_prs_repo.is_empty() {
+        github_pr_enqueue(mut s, "github.prs.remote", "git", ["remote", "get-url", "origin"])
+    } else {
+        github_pr_start_query(mut s, heads)
+    }
+}
+
+/// Refresh after a PR was created or opened, even if another fetch is in flight.
+pub fn github_prs_refresh_now(mut s: State) {
+    s.github_prs_loading = false
+    github_prs_refresh(mut s)
+}
+
+/// Enables the background fetch and starts it when bookmarks are already loaded.
+pub fn github_prs_start(mut s: State) {
+    s.github_prs_enabled = true
+    github_prs_refresh(mut s)
+}
+
+/// The answer to a `Req.Run` whose tag starts with "github.prs.".
+pub fn github_prs_ran(mut s: State, tag: str, ok: bool, stdout: str) {
+    if tag == "github.prs.remote" {
+        if ok {
+            if github_parse_remote_url(stdout) is .Some(repo) {
+                s.github_prs_repo = repo
+                let heads = github_prs_heads(s.bookmarks)
+                if heads.len() == 0 {
+                    s.github_prs = []
+                    s.github_prs_loading = false
+                    return
+                }
+                github_pr_start_query(mut s, heads)
+                return
+            }
+        }
+        github_pr_enqueue(mut s, "github.prs.repo", "gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+        return
+    }
+    if tag == "github.prs.repo" {
+        if ok {
+            if github_parse_repo_view(ok, stdout) is .Some(repo) {
+                s.github_prs_repo = repo
+                let heads = github_prs_heads(s.bookmarks)
+                if heads.len() == 0 {
+                    s.github_prs = []
+                    s.github_prs_loading = false
+                    return
+                }
+                github_pr_start_query(mut s, heads)
+                return
+            }
+        }
+        s.github_prs_loading = false
+        s.github_prs = []
+        return
+    }
+    if tag == "github.prs.data" {
+        s.github_prs_loading = false
+        s.github_prs = github_parse_prs(ok, stdout)
+        return
+    }
+}

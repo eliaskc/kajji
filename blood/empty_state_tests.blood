@@ -1,0 +1,94 @@
+namespace kajji
+
+test "the empty-state particle frame is deterministic for a size and time" {
+    let a = empty_state_frame(46, 20, 1234, true)
+    let b = empty_state_frame(46, 20, 1234, true)
+    assert a == b
+    assert a.width == 46 && a.height == 20
+    assert a.chars.len() == 46 * 20
+    assert a.alphas.len() == 46 * 20
+}
+
+test "empty-state particles drift as time advances" {
+    let a = empty_state_frame(46, 20, 0, true)
+    let b = empty_state_frame(46, 20, 3000, true)
+    assert a != b
+}
+
+test "normal empty-state mode keeps the top row and particle characters in range" {
+    let frame = empty_state_frame(46, 20, 700, true)
+    for x in 0..frame.width {
+        assert frame.chars[x] == 0
+    }
+    let count: u64 = 0
+    for i in 0..frame.chars.len() {
+        let c = frame.chars[i]
+        assert c <= 2
+        if c != 0 { count += 1 }
+    }
+    assert count > 0
+    assert count <= 36
+}
+
+test "the non-normal empty-state field attenuates around its centre" {
+    let normal = empty_state_frame(46, 20, 500, true)
+    let files = empty_state_frame(46, 20, 500, false)
+    assert normal != files
+}
+
+test "the empty empty-state frame is still well formed" {
+    let frame = empty_state_frame(0, 0, 100, true)
+    assert frame.width == 1 && frame.height == 1
+    assert frame.chars.len() == 1
+}
+
+test "the empty animation is visible only for a loaded empty revision" {
+    let s = State.new("/tmp/repo", "repo")
+    s.detail = Detail { rev: "rev1" }
+    s.layout.detail = Rect { x: 0, y: 0, w: 40, h: 10 }
+    assert empty_state_visible(s)
+    s.detail.files = [DiffFile { path: "a.txt" }]
+    assert !empty_state_visible(s)
+    s.detail.files = []
+    s.detail_loading = true
+    assert !empty_state_visible(s)
+    s.detail_loading = false
+    s.detail_error = "boom"
+    assert !empty_state_visible(s)
+    s.detail_error = ""
+    s.layout.detail = Rect { x: 0, y: 0, w: 40, h: 1 }
+    assert !empty_state_visible(s)
+}
+
+test "the empty revision still draws its copy over the particle field" {
+    let s = State.new("/tmp/repo", "repo")
+    s.log_loading = false
+    s.commits = [Commit { change_id: "aaaa", description: "empty" }]
+    s.detail = Detail {
+        rev: "aaaa",
+        change_id: "aaaa",
+        subject: text_plain("(empty) empty"),
+    }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("NO CHANGES")
+    assert app.contains("this revision is empty")
+}
+
+test "the empty revision field changes its frame between ticks" {
+    let s1 = State.new("/tmp/repo", "repo")
+    s1.log_loading = false
+    s1.commits = [Commit { change_id: "aaaa", description: "empty" }]
+    s1.detail = Detail { rev: "aaaa", change_id: "aaaa", subject: text_plain("empty") }
+    s1.anim_ms = 0
+    let s2 = State.new("/tmp/repo", "repo")
+    s2.log_loading = false
+    s2.commits = [Commit { change_id: "aaaa", description: "empty" }]
+    s2.detail = Detail { rev: "aaaa", change_id: "aaaa", subject: text_plain("empty") }
+    s2.anim_ms = 900
+    let a = tui.TestApp.new<Msg>(100, 30)
+    a.draw { mut v => app_draw(mut s1, mut v) }
+    let b = tui.TestApp.new<Msg>(100, 30)
+    b.draw { mut v => app_draw(mut s2, mut v) }
+    assert a.ansi_str() != b.ansi_str()
+}

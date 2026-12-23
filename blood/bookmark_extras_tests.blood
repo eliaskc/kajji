@@ -270,15 +270,15 @@ test "origin actions wait for remote bookmarks before deciding" {
     assert s.notice.is_empty()
     // The local-only answer asks for the full list so origin can be checked.
     let local = bookmark_extras_test_local("main", "aaaa", "1111")
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: false, bookmarks: [local] })
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: false, quick: false, seq: s.bookmarks_seq, bookmarks: [local] })
     assert s.bookmark_pending == "compare"
     assert s.outbox.len() == 1
-    assert s.outbox[0] is Req.Bookmarks { all: true }
+    assert s.outbox[0] is Req.Bookmarks { all: true, .. }
     // The full list arrives with an origin copy on the same target: no diff.
     s.outbox.clear()
     let local = bookmark_extras_test_local("main", "aaaa", "1111")
     let origin = bookmark_extras_test_origin("main", "1111")
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [local, origin] })
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, quick: false, seq: s.bookmarks_seq, bookmarks: [local, origin] })
     assert s.bookmarks_all
     assert s.bookmark_pending.is_empty()
     assert s.outbox.len() == 0
@@ -294,11 +294,11 @@ test "origin actions wait for remote bookmarks before deciding" {
     assert s.bookmark_pending == "reset"
     assert s.modal.kind == ModalKind.None
     assert s.outbox.len() == 1
-    assert s.outbox[0] is Req.Bookmarks { all: true }
+    assert s.outbox[0] is Req.Bookmarks { all: true, .. }
     s.outbox.clear()
     let local = bookmark_extras_test_local("main", "aaaa", "1111")
     let origin = bookmark_extras_test_origin("main", "1111")
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [local, origin] })
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, quick: false, seq: s.bookmarks_seq, bookmarks: [local, origin] })
     assert s.bookmark_pending.is_empty()
     assert s.modal.kind == ModalKind.None
     assert s.outbox.len() == 0
@@ -321,7 +321,7 @@ test "a pending origin action keeps the selected bookmark after the full list lo
     assert s.bookmark_pending_name == "main"
     assert s.bookmark_pending_remote == ""
     assert s.outbox.len() == 1
-    assert s.outbox[0] is Req.Bookmarks { all: true }
+    assert s.outbox[0] is Req.Bookmarks { all: true, .. }
     // Remote entries before the local one shift its index, but the action still targets main.
     let full: Vec<Bookmark> = [
         bookmark_extras_test_origin("zz-remote", "9999"),
@@ -330,7 +330,7 @@ test "a pending origin action keeps the selected bookmark after the full list lo
         bookmark_extras_test_local("main", "aaaa", "1111"),
     ]
     s.outbox.clear()
-    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: full })
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, quick: false, seq: s.bookmarks_seq, bookmarks: full })
     assert s.bookmark_pending.is_empty()
     assert s.bookmark_pending_name.is_empty()
     assert s.bookmark_sel == 3

@@ -79,6 +79,8 @@ pub enum Act {
     OpenRecent
     OpenPr
     OpenPrDirect
+    OpenEditor
+    OpenEditorAll
     BookmarkCompareOrigin
     BookmarkResetOrigin
     JjResolve
@@ -223,6 +225,12 @@ pub struct State {
     /// A `jj` command that needs the terminal for itself (`jj split`, `jj resolve`). When set
     /// together with `quit`, the screen is handed to it and kajji comes back when it ends.
     interactive: Vec<str> = []
+    /// The program `interactive` runs; "" means `jj`.
+    interactive_program: str = ""
+    /// What the command log and status notice call that interactive command.
+    interactive_command: str = ""
+    /// The editor command from `$VISUAL` / `$EDITOR` / "vi", read once at startup.
+    editor: str = "vi"
     /// A directory to open instead of this repository. Set it together with `quit`.
     switch_repo: str = ""
     /// The panel whose scrollbar the mouse is dragging.
@@ -244,9 +252,15 @@ pub struct State {
     log_limit_revset: str = ""
     /// True when jj has more revisions than `log_limit`.
     log_more: bool = false
+    /// True while the request in flight only makes the log longer (see `request_more_log`).
+    log_growing: bool = false
     /// True once the remote bookmarks are in `bookmarks`, not just the local ones.
     bookmarks_all: bool = false
     bookmarks_loading: bool = true
+    /// Counts bookmark requests, so an answer to an older one is dropped.
+    bookmarks_seq: u64 = 0
+    /// True once the complete answer to the latest request arrived.
+    bookmarks_full: bool = false
     /// Change ids picked with space or visual mode.
     marked: Vec<str> = []
     visual: bool = false
@@ -321,23 +335,54 @@ pub struct State {
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
     keybinds: ConfigKeybinds = ConfigKeybinds {}
 
+    /// Which panel's inline filter bar is open, or .None.
+    filter_panel: Option<Focus> = .None
+    /// The text typed into the open filter bar.
+    filter_input: tui.TextInputState
+    /// The revset active before the revision filter bar opened, restored on escape.
+    filter_prev_revset: str = ""
+
     modal: ModalState
     /// The pull request flow in progress, if any.
     github_flow: GithubFlow = GithubFlow {}
+    /// Open pull requests fetched in the background from GitHub, looked up by branch name.
+    github_prs: Vec<GithubPr> = []
+    /// The GitHub repository "owner/name" the PR query uses, once resolved, else "".
+    github_prs_repo: str = ""
+    /// True while a background PR fetch is in flight.
+    github_prs_loading: bool = false
+    /// True once `main` started the background PR fetch; tests leave it off.
+    github_prs_enabled: bool = false
+
+    /// True while the startup screen replaces the panels (the directory is not a jj repo).
+    start_screen: bool = false
+    /// What the startup screen shows: recent repositories, selection and init details.
+    start: StartState = StartState {}
+    /// Animation clock in milliseconds since `anim_origin_ns`, and its monotonic origin.
+    anim_ms: u64 = 0
+    anim_origin_ns: u64 = 0
+    /// True while the animation ticker is feeding frames to this screen.
+    ticking: bool = false
 
     /// Requests for the worker. Anything may push here: the app sends them after each event.
     outbox: Vec<Req> = []
 }
 
 pub fn State.new(move repo: str, move repo_name: str) -> State {
-    State { repo, repo_name, pal: Palette.dark(), modal: ModalState.closed() }
+    State {
+        repo,
+        repo_name,
+        pal: Palette.dark(),
+        modal: ModalState.closed(),
+        filter_input: tui.TextInputState.single_line(),
+    }
 }
 
 /// The context commands are looked up in for the focused panel.
 pub fn State.ctx(s: State) -> Ctx {
     match s.focus {
         .Log => if s.log_tab == LogTab.Oplog { Ctx.Oplog } else if s.files_open { Ctx.Files } else { Ctx.Revisions },
-        .Bookmarks => Ctx.Bookmarks,
+        .Bookmarks => if s.files_open { Ctx.Revisions } else { Ctx.Bookmarks },
         .Detail => Ctx.Detail,
         .CommandLog => Ctx.CommandLog,
     }
@@ -358,7 +403,7 @@ pub fn State.target_revs(s: State) -> Vec<str> {
 /// What the worker sends back, and what clicks send.
 pub enum Msg {
     LogLoaded { gen: u64, commits: Vec<Commit>, more: bool, error: str }
-    BookmarksLoaded { all: bool, bookmarks: Vec<Bookmark> }
+    BookmarksLoaded { all: bool, quick: bool, seq: u64, bookmarks: Vec<Bookmark> }
     OplogLoaded { ops: Vec<OpEntry>, more: bool }
     FilesLoaded { rev: str, files: Vec<FileChange> }
     DetailLoaded { gen: u64, detail: Detail, error: str }
@@ -366,6 +411,8 @@ pub enum Msg {
     OpDone { entry: CmdEntry }
     /// The answer to `Req.Run`.
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
+    /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
+    Tick { now_ns: u64 }
     Do { act: Act }
     FocusPanel { focus: Focus }
     /// A press on a panel's scrollbar, `num` / `den` of the way down.
@@ -383,7 +430,9 @@ pub enum Req {
     /// The first `limit` revisions of `revset`.
     Log { gen: u64, revset: str, limit: u64 }
     /// `all` adds the bookmarks on remotes, which is slow in repositories with many.
-    Bookmarks { all: bool }
+    /// `quick` skips the slow part of the list (see `jj_bookmark_args_for`). `seq` comes back
+    /// in the answer.
+    Bookmarks { all: bool, quick: bool, seq: u64 }
     Oplog { limit: u64 }
     Files { rev: str }
     /// `path` is "" for the whole revision. `from` diffs from that revision instead of the
@@ -398,6 +447,16 @@ pub enum Req {
 
 /// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.
 pub fn State.run_interactive(mut s: State, move args: Vec<str>) {
+    s.interactive_program = ""
+    s.interactive_command = ""
+    s.interactive = args
+    s.quit = true
+}
+
+/// Leaves the screen to another program with `args`, such as the user's editor.
+pub fn State.run_interactive_program(mut s: State, program: str, move args: Vec<str>, command: str) {
+    s.interactive_program = program.clone()
+    s.interactive_command = command.clone()
     s.interactive = args
     s.quit = true
 }
@@ -410,6 +469,7 @@ pub fn State.request_log(mut s: State) {
     }
     s.log_gen += 1
     s.log_loading = true
+    s.log_growing = false
     s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone(), limit: s.log_limit })
 }
 
@@ -419,11 +479,18 @@ pub fn State.request_more_log(mut s: State) {
     // Near the end means the selection or the scrolled window, whichever is further down.
     let lines: u64 = 0
     for c in s.commits { lines += c.lines.len() }
-    let sel_far = s.log_sel + log_page / 2 >= s.commits.len()
-    let view_far = s.log_top + s.layout.log.h.to_u64() + log_page / 2 >= lines
-    if !sel_far && !view_far { return }
-    s.log_limit += std.num.max<u64>(log_page, s.log_limit)
-    s.request_log()
+    // Stay well ahead: load more once the user is halfway through what is loaded, and always
+    // right after the first page, so that scrolling never has to wait for jj.
+    // Not while a revset is being typed: every keystroke asks for a first page already.
+    let first_page = s.log_limit <= log_page && s.filter_panel is .None
+    let sel_far = s.log_sel * 2 >= s.commits.len()
+    let view_far = (s.log_top + s.layout.log.h.to_u64()) * 2 >= lines
+    if !first_page && !sel_far && !view_far { return }
+    s.log_limit = if first_page { log_page * 6 } else { s.log_limit * 3 }
+    s.log_gen += 1
+    s.log_loading = true
+    s.log_growing = true
+    s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone(), limit: s.log_limit })
 }
 
 /// Asks the worker for the op log again at its current limit.
@@ -448,11 +515,17 @@ pub fn State.request_more_oplog(mut s: State) {
 pub fn State.request_bookmarks(mut s: State) {
     s.bookmarks_loading = true
     let all = s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All
-    s.outbox.push(Req.Bookmarks { all })
+    // Two answers: a quick one to show at once, then the complete one.
+    s.bookmarks_seq += 1
+    s.bookmarks_full = false
+    s.outbox.push(Req.Bookmarks { all, quick: true, seq: s.bookmarks_seq })
+    s.outbox.push(Req.Bookmarks { all, quick: false, seq: s.bookmarks_seq })
 }
 
 /// Reloads everything jj can change: call it after a command ran or when the user refreshes.
 pub fn State.request_refresh(mut s: State) {
+    // Near the top, go back to the first page: it answers at once, and the rest follows.
+    if s.log_sel * 2 < log_page && s.log_top < log_page { s.log_limit = log_page }
     s.bookmark_diff = ""
     s.request_log()
     s.request_bookmarks()
@@ -477,12 +550,14 @@ pub fn State.request_detail(mut s: State, force: bool) {
     } else {
         s.selected_rev()
     }
-    let path = if !comparing && s.files_open && s.file_sel < s.files.len() {
-        s.files[s.file_sel].path.clone()
-    } else {
-        ""
-    }
+    // The files layout loads the whole revision once and scrolls to the selected file.
+    let path = ""
     let from = if comparing { "${s.bookmark_diff}@origin" } else { "" }
+    // At startup the working copy's diff is requested as "@", before the log says what its
+    // id is. When the selection turns out to be that revision, it is the same request.
+    if !comparing && !s.files_open && s.detail_rev == "@" && s.log_sel < s.commits.len() && s.commits[s.log_sel].is_working_copy {
+        s.detail_rev = rev.clone()
+    }
     if !force && rev == s.detail_rev && path == s.detail_path && from == s.detail_from { return }
     if rev != s.detail_rev || path != s.detail_path || from != s.detail_from {
         s.detail_top = 0
@@ -501,6 +576,28 @@ pub fn State.request_detail(mut s: State, force: bool) {
     s.detail_gen += 1
     s.detail_loading = true
     s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from })
+}
+
+/// Asks for the working copy's diff without waiting for the log, so both arrive together when
+/// the app starts.
+pub fn State.request_start_detail(mut s: State) {
+    s.detail_rev = "@"
+    s.detail_path = ""
+    s.detail_from = ""
+    s.detail_gen += 1
+    s.detail_loading = true
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "" })
+}
+
+/// Reloads the diff when it shows an older commit of the selected revision than the log has.
+/// Diffs are read without snapshotting the working copy, so one that raced the log's snapshot
+/// can be a step behind.
+pub fn State.refresh_stale_detail(mut s: State) {
+    if s.detail_loading || s.log_loading || s.files_open || !s.bookmark_diff.is_empty() { return }
+    if s.log_sel >= s.commits.len() { return }
+    let c = s.commits[s.log_sel]
+    if c.rev() != s.detail_rev || s.detail.commit_id.is_empty() || c.commit_id.is_empty() { return }
+    if s.detail.commit_id != c.commit_id { s.request_detail(true) }
 }
 
 /// An argument as the command log shows it: a full change id is cut to the 8 characters jj

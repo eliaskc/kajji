@@ -429,7 +429,13 @@ pub fn perform(mut s: State, act: Act) {
     match act {
         .Quit => s.quit = true,
         .FocusNext => {
-            if s.focus_mode || s.files_open {
+            if s.files_open {
+                s.focus = match s.focus {
+                    .Log => Focus.Bookmarks,
+                    .Bookmarks => Focus.Detail,
+                    _ => Focus.Log,
+                }
+            } else if s.focus_mode {
                 s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
             } else {
                 s.focus = match s.focus {
@@ -441,7 +447,13 @@ pub fn perform(mut s: State, act: Act) {
             }
         }
         .FocusPrev => {
-            if s.focus_mode || s.files_open {
+            if s.files_open {
+                s.focus = match s.focus {
+                    .Log => Focus.Detail,
+                    .Bookmarks => Focus.Log,
+                    _ => Focus.Bookmarks,
+                }
+            } else if s.focus_mode {
                 s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
             } else {
                 s.focus = match s.focus {
@@ -455,33 +467,43 @@ pub fn perform(mut s: State, act: Act) {
         .FocusLog => s.focus = Focus.Log,
         .FocusBookmarks => {
             if s.focus_mode { s.focus_mode = false }
-            if s.files_open { s.files_open = false }
             s.focus = Focus.Bookmarks
         }
         .FocusDetail => s.focus = Focus.Detail,
         .FocusCommandLog => {
+            if s.files_open { return }
             if s.focus_mode { s.focus_mode = false }
-            if s.files_open { s.files_open = false }
             s.focus = Focus.CommandLog
         }
         .Refresh => s.request_refresh(),
         .ToggleFocusMode => {
-            s.focus_mode = !s.focus_mode
-            if s.focus_mode && (s.focus == Focus.Bookmarks || s.focus == Focus.CommandLog) {
-                s.focus = Focus.Detail
+            if s.files_open {
+                log_exit_files(mut s)
+            } else {
+                let rev = s.selected_rev()
+                if rev.is_empty() { return }
+                s.focus_mode = false
+                s.files_open = true
+                s.focus = Focus.Log
+                s.files_rev = rev.clone()
+                s.files.clear()
+                s.file_sel = 0
+                s.file_top = 0
+                s.collapsed.clear()
+                s.outbox.push(Req.Files { rev })
+                s.request_detail(true)
             }
         }
         .Palette => act_open_palette(mut s),
         .Search => match s.ctx() {
-            .Revisions => {
-                let prefill = s.revset.clone()
-                open_input(mut s, Purpose.Revset, "Filter revisions", "A jj revset, such as mine() or main..@", prefill, false, [])
-            }
-            .Bookmarks => {
-                let prefill = s.bookmark_filter.clone()
-                open_input(mut s, Purpose.BookmarkFilter, "Filter bookmarks", "", prefill, false, [])
-            }
+            .Revisions => filter_bar_open(mut s, Focus.Log),
+            .Bookmarks => filter_bar_open(mut s, Focus.Bookmarks),
             _ => {}
+        },
+        .OpenEditor => if s.files_open { files_open_editor(mut s, false) },
+        .OpenEditorAll => if s.files_open { files_open_editor(mut s, true) },
+        .Escape => if s.files_open {
+            if s.filter_panel is .None { log_exit_files(mut s) }
         },
         .JjUndo => open_confirm(mut s, Purpose.Undo, "Undo last operation?", "", []),
         .JjRedo => open_confirm(mut s, Purpose.Redo, "Redo last operation?", "", []),
@@ -884,4 +906,5 @@ pub fn op_done(mut s: State, move entry: CmdEntry) {
     s.marked.clear()
     s.visual = false
     s.request_refresh()
+    github_prs_refresh(mut s)
 }

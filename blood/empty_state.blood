@@ -1,0 +1,180 @@
+/// The animated "+" / "−" field behind the empty-revision copy in the detail panel.
+namespace kajji
+
+/// One frame of the particle field: `chars` is row-major, 0 for empty, 1 for "+", 2 for "−";
+/// `alphas` is the foreground blend amount (0..=255) of the particle over the background.
+@derive(std.Eq, std.Show)
+pub struct EmptyDots {
+    width: u64 = 1
+    height: u64 = 1
+    chars: Vec<u8> = []
+    alphas: Vec<u8> = []
+}
+
+/// Deterministic hash-like noise in [0, 1), matching the TypeScript `noise` helper exactly.
+priv fn empty_state_noise(seed: f64) -> f64 {
+    let value = std.f64.sin(seed * 12.9898) * 43758.5453
+    value - std.f64.floor(value)
+}
+
+/// How strongly the copy in the middle hides particles when the field is drawn without the
+/// normal-mode clearing (kept for parity with the TypeScript component).
+priv fn empty_state_attenuation(x: u64, y: u64, width: u64, height: u64) -> f64 {
+    let w = if width > 0 { width.to_f64() } else { 1.0 }
+    let h = if height > 0 { height.to_f64() } else { 1.0 }
+    let dx = std.f64.abs(x.to_f64() - (w - 1.0) / 2.0) / 17.0
+    let dy = std.f64.abs(y.to_f64() - (h - 1.0) / 2.0) / 2.2
+    let distance = std.f64.pow(
+        std.f64.pow(dx, 4.0) + std.f64.pow(dy, 4.0),
+        0.25,
+    )
+    let v = (distance - 0.72) / 0.42
+    std.f64.clamp(v, 0.0, 1.0)
+}
+
+/// The particle field of an empty revision at `time_ms` milliseconds since the animation began.
+/// Pure: the same size and time always produce the same frame. `normal` matches the detail panel
+/// mode of the TypeScript app (one row of top padding, no centre attenuation, fewer particles).
+pub fn empty_state_frame(width: u64, height: u64, time_ms: u64, normal: bool) -> EmptyDots {
+    let w = if width > 0 { width } else { 1 }
+    let h = if height > 0 { height } else { 1 }
+    let chars: Vec<u8> = []
+    let alphas: Vec<u8> = []
+    for _ in 0..(w * h) {
+        chars.push(0)
+        alphas.push(0)
+    }
+    let top_padding: u64 = if normal && h > 1 { 1 } else { 0 }
+    let particle_height = if h > top_padding { h - top_padding } else { 0 }
+    if particle_height == 0 {
+        return EmptyDots { width: w, height: h, chars, alphas }
+    }
+    let area = w * particle_height
+    let base_count = if normal { area / 24 } else { area / 15 }
+    let min_count: u64 = if normal { 36 } else { 90 }
+    let particle_count = if base_count > min_count { base_count } else { min_count }
+    let w_f = w.to_f64()
+    let ph_f = particle_height.to_f64()
+    // The TypeScript animation ticked every 140 ms, and each particle advances by `speed` per tick.
+    let tick = time_ms.to_f64() / 140.0
+    for index in 0..particle_count {
+        let i_f = index.to_f64()
+        let addition = empty_state_noise(i_f * 5.0 + 1.0) > 0.46
+        let speed = 0.065 + empty_state_noise(i_f * 5.0 + 2.0) * 0.21
+        let base = std.f64.floor(empty_state_noise(i_f * 5.0 + 3.0) * w_f)
+        let travel = tick * speed
+        let x_f = if addition {
+            std.f64.rem_euclid(base + travel, w_f)
+        } else {
+            std.f64.rem_euclid(base - travel + w_f * 20.0, w_f)
+        }
+        let x = std.num.min<u64>(std.f64.floor(x_f).to_u64(), w - 1)
+        let y_off = std.num.min<u64>(
+            std.f64.floor(empty_state_noise(i_f * 5.0 + 4.0) * ph_f).to_u64(),
+            particle_height - 1,
+        )
+        let y = top_padding + y_off
+        let attenuation = if normal {
+            1.0
+        } else {
+            empty_state_attenuation(x, y, w, h)
+        }
+        if attenuation < 0.06 { continue }
+        let shimmer = (std.f64.sin(tick * 0.08 + index.to_f64() * 0.7) + 1.0) * 0.08
+        let opacity = (0.12 + empty_state_noise(i_f * 5.0 + 5.0) * 0.16 + shimmer) * attenuation
+        let alpha = std.f64.to_u8(
+            std.f64.round(std.f64.clamp(opacity, 0.0, 1.0) * 255.0),
+        )
+        let cell = y * w + x
+        chars[cell] = if addition { 1 } else { 2 }
+        alphas[cell] = alpha
+    }
+    EmptyDots { width: w, height: h, chars, alphas }
+}
+
+priv fn empty_state_row(
+    mut v: tui.View<Msg>,
+    s: State,
+    frame: EmptyDots,
+    y: u64,
+    text: str,
+    text_color: tui.Color,
+) {
+    let pal = s.pal.clone()
+    let width = frame.width
+    let text_w = if text.is_empty() { 0 } else { text.str_width() }
+    let text_start = if text_w == 0 {
+        width
+    } else if width > text_w {
+        (width - text_w) / 2
+    } else {
+        0
+    }
+    let text_end = text_start + text_w
+    v.rich(tui.TextOptions {
+        width: .Fill,
+        height: .fixed(1),
+        foreground: pal.text,
+        background: pal.background,
+    }) { mut v =>
+        let x: u64 = 0
+        while x < width {
+            if text_w > 0 && x == text_start {
+                v.span(text, tui.Style { foreground: text_color })
+                x = std.num.min<u64>(width, text_end)
+            } else {
+                let kind = frame.chars[y * width + x]
+                if kind == 0 {
+                    let start = x
+                    while x < width
+                        && frame.chars[y * width + x] == 0
+                        && !(text_w > 0 && x == text_start) {
+                        x += 1
+                    }
+                    let run = x - start
+                    if run > 0 { v.span(std.text.repeat(" ", run), tui.Style {}) }
+                } else {
+                    let ch = if kind == 1 { "+" } else { "−" }
+                    let base = if kind == 1 { pal.diff_add_text } else { pal.diff_del_text }
+                    let color = tui.Color.tint(pal.background, base, frame.alphas[y * width + x])
+                    v.span(ch, tui.Style { foreground: color })
+                    x += 1
+                }
+            }
+        }
+    }
+}
+
+/// Whether the detail panel is currently showing the animated empty-revision state. Kept in step
+/// with `detail_draw` so the app only runs the animation ticker while it is on screen.
+pub fn empty_state_visible(s: State) -> bool {
+    if s.start_screen { return false }
+    if !s.detail_error.is_empty() || s.detail.rev.is_empty() || s.detail_loading { return false }
+    if s.detail.files.len() != 0 { return false }
+    s.layout.detail.h > 1
+}
+
+/// Draws the animated empty-revision field and its centred copy into `width` columns and
+/// `height` rows, at `time_ms` milliseconds into the animation.
+pub fn empty_state_draw(mut v: tui.View<Msg>, s: State, width: u64, height: u64, time_ms: u64) {
+    if width == 0 || height == 0 { return }
+    let pal = s.pal.clone()
+    let frame = empty_state_frame(width, height, time_ms, true)
+    let top_gap = if height > 2 { (height - 2) / 2 } else { 0 }
+    let show_subtitle = top_gap + 2 <= height
+    v.col(tui.Box {
+        width: .Fill,
+        height: .fixed(height.to_u16()),
+        background: pal.background,
+    }) { mut v =>
+        for y in 0..height {
+            if y == top_gap {
+                empty_state_row(mut v, s, frame, y, "NO CHANGES", pal.brand)
+            } else if show_subtitle && y == top_gap + 1 {
+                empty_state_row(mut v, s, frame, y, "this revision is empty", pal.text_muted)
+            } else {
+                empty_state_row(mut v, s, frame, y, "", pal.text_muted)
+            }
+        }
+    }
+}
