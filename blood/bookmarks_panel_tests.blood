@@ -128,11 +128,15 @@ test "bookmarks panel shows empty states" {
     s.bookmarks = []
     let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Loading…")
+    s.bookmarks_loading = false
+    app.draw { mut v => app_draw(mut s, mut v) }
     assert app.contains("No bookmarks")
 
     let s2 = test_state()
     s2.bookmarks = [Bookmark { name: "main", change_id: "bbbb" }]
     s2.bookmark_filter = "nope"
+    s2.bookmarks_loading = false
     let app2 = tui.TestApp.new<Msg>(100, 30)
     app2.draw { mut v => app_draw(mut s2, mut v) }
     assert app2.contains("No bookmarks match")

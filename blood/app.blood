@@ -90,14 +90,22 @@ priv fn action_of(s: State) -> tui.Action {
 /// Applies a message from the worker or from a click.
 pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
     match move msg {
-        .LogLoaded { gen, commits, error } => {
+        .LogLoaded { gen, commits, more, error } => {
             if gen != s.log_gen { return tui.Action.None }
             s.log_loading = false
             s.log_error = error
-            if s.log_error.is_empty() { s.commits = commits }
+            if s.log_error.is_empty() {
+                s.commits = commits
+                s.log_more = more
+            }
             log_loaded(mut s)
+            s.request_detail(false)
         }
-        .BookmarksLoaded { bookmarks } => {
+        .BookmarksLoaded { all, bookmarks } => {
+            // A local-only answer is stale once a view shows the remote ones.
+            if !all && s.bookmark_view != BookmarkView.Local { return tui.Action.None }
+            s.bookmarks_loading = false
+            s.bookmarks_all = all
             s.bookmarks = bookmarks
             bookmarks_loaded(mut s)
         }
@@ -172,17 +180,21 @@ pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
 /// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
 priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } {
     match move req {
-        .Log { gen, revset } => {
-            let out = jj_run(repo, jj_log_args(revset), true)
+        .Log { gen, revset, limit } => {
+            // One revision past the limit tells whether there are more.
+            let out = jj_run(repo, jj_log_args(revset, limit + 1), true)
             if out.ok {
-                Msg.LogLoaded { gen, commits: jj_parse_log(out.stdout), error: "" }
+                let commits = jj_parse_log(out.stdout)
+                let more = commits.len() > limit
+                if more { commits.truncate(limit) }
+                Msg.LogLoaded { gen, commits, more, error: "" }
             } else {
-                Msg.LogLoaded { gen, commits: [], error: ansi_strip(out.stderr).trim() }
+                Msg.LogLoaded { gen, commits: [], more: false, error: ansi_strip(out.stderr).trim() }
             }
         }
-        .Bookmarks => {
-            let out = jj_run(repo, jj_bookmark_args(), true)
-            Msg.BookmarksLoaded { bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
+        .Bookmarks { all } => {
+            let out = jj_run(repo, jj_bookmark_args(all), true)
+            Msg.BookmarksLoaded { all, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
         }
         .Oplog => {
             let out = jj_run(repo, jj_oplog_args(), true)
@@ -214,6 +226,7 @@ priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<M
 }
 
 priv fn send_outbox(mut s: State, reqs: std.sync.Channel<Req>) {
+    s.request_more_log()
     let out = std.mem.take(mut s.outbox)
     for r in move out {
         let _ = reqs.send(move r)
@@ -251,11 +264,14 @@ pub fn main() -> u8 {
 
         let state = State.new(repo.clone(), base_name(repo))
         state.request_log()
-        state.outbox.push(Req.Bookmarks)
+        state.request_bookmarks()
         state.outbox.push(Req.Oplog)
         let status: i32 = 0
         scope {
+            // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
             let task = fork { worker(repo, reqs, inbox, waker) }
+            let task2 = fork { worker(repo, reqs, inbox, waker) }
+            let task3 = fork { worker(repo, reqs, inbox, waker) }
             send_outbox(mut state, reqs)
             status = tui.run(
                 mut rt, mut state, config, wake, inbox,
@@ -274,6 +290,8 @@ pub fn main() -> u8 {
             std.sync.Channel.close(inbox)
             std.sync.Channel.close(reqs)
             let _ = std.tasks.Task.join(move task)
+            let _ = std.tasks.Task.join(move task2)
+            let _ = std.tasks.Task.join(move task3)
         }
         if status == 0 { 0 } else { 1 }
     }

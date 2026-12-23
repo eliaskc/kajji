@@ -57,8 +57,8 @@ priv fn jj_detail_template() -> str {
 }
 
 /// The arguments for the log. `revset` is "" for jj's default.
-pub fn jj_log_args(revset: str) -> Vec<str> {
-    let args: Vec<str> = ["log", "--limit", "300", "--template", jj_log_template()]
+pub fn jj_log_args(revset: str, limit: u64) -> Vec<str> {
+    let args: Vec<str> = ["log", "--limit", "${limit}", "--template", jj_log_template()]
     if !revset.is_empty() {
         args.push("-r")
         args.push(revset.clone())
@@ -112,8 +112,11 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
     commits
 }
 
-pub fn jj_bookmark_args() -> Vec<str> {
-    ["bookmark", "list", "--all-remotes", "--sort", "committer-date-", "-T", jj_bookmark_template()]
+/// The arguments for the bookmark list, newest first. `all` adds the bookmarks on remotes.
+pub fn jj_bookmark_args(all: bool) -> Vec<str> {
+    let args: Vec<str> = ["bookmark", "list", "--sort", "committer-date-", "-T", jj_bookmark_template()]
+    if all { args.push("--all-remotes") }
+    args
 }
 
 /// The bookmarks in the output of `jj` run with `jj_bookmark_args`. Skips the `@git` remote.

@@ -184,6 +184,9 @@ pub struct Layout {
     command_log: Rect = Rect {}
 }
 
+/// How many revisions the log loads first, and the least it grows by.
+pub const log_page: u64 = 50
+
 pub struct State {
     /// The repository root.
     repo: str
@@ -206,6 +209,15 @@ pub struct State {
     log_loading: bool = true
     log_error: str = ""
     log_gen: u64 = 0
+    /// How many revisions the log asks jj for. Grows as the selection nears the end.
+    log_limit: u64 = log_page
+    /// The revset `log_limit` belongs to: a new revset starts from the first page again.
+    log_limit_revset: str = ""
+    /// True when jj has more revisions than `log_limit`.
+    log_more: bool = false
+    /// True once the remote bookmarks are in `bookmarks`, not just the local ones.
+    bookmarks_all: bool = false
+    bookmarks_loading: bool = true
     /// Change ids picked with space or visual mode.
     marked: Vec<str> = []
     visual: bool = false
@@ -289,8 +301,8 @@ pub fn State.target_revs(s: State) -> Vec<str> {
 
 /// What the worker sends back, and what clicks send.
 pub enum Msg {
-    LogLoaded { gen: u64, commits: Vec<Commit>, error: str }
-    BookmarksLoaded { bookmarks: Vec<Bookmark> }
+    LogLoaded { gen: u64, commits: Vec<Commit>, more: bool, error: str }
+    BookmarksLoaded { all: bool, bookmarks: Vec<Bookmark> }
     OplogLoaded { ops: Vec<OpEntry> }
     FilesLoaded { rev: str, files: Vec<FileChange> }
     DetailLoaded { gen: u64, detail: Detail, error: str }
@@ -308,8 +320,10 @@ pub enum Msg {
 
 /// Work for the worker thread. Everything that runs `jj` goes through here.
 pub enum Req {
-    Log { gen: u64, revset: str }
-    Bookmarks
+    /// The first `limit` revisions of `revset`.
+    Log { gen: u64, revset: str, limit: u64 }
+    /// `all` adds the bookmarks on remotes, which is slow in repositories with many.
+    Bookmarks { all: bool }
     Oplog
     Files { rev: str }
     /// `path` is "" for the whole revision.
@@ -320,15 +334,33 @@ pub enum Req {
 
 /// Asks the worker for the log again, dropping any answer still on its way.
 pub fn State.request_log(mut s: State) {
+    if s.revset != s.log_limit_revset {
+        s.log_limit = log_page
+        s.log_limit_revset = s.revset.clone()
+    }
     s.log_gen += 1
     s.log_loading = true
-    s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone() })
+    s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone(), limit: s.log_limit })
+}
+
+/// Asks for a longer log when the selection is close to the last loaded revision.
+pub fn State.request_more_log(mut s: State) {
+    if !s.log_more || s.log_loading { return }
+    if s.log_sel + log_page / 2 < s.commits.len() { return }
+    s.log_limit += std.num.max<u64>(log_page, s.log_limit)
+    s.request_log()
+}
+
+/// Asks the worker for the bookmarks, with the remote ones only when a view shows them.
+pub fn State.request_bookmarks(mut s: State) {
+    s.bookmarks_loading = true
+    s.outbox.push(Req.Bookmarks { all: s.bookmark_view != BookmarkView.Local })
 }
 
 /// Reloads everything jj can change: call it after a command ran or when the user refreshes.
 pub fn State.request_refresh(mut s: State) {
     s.request_log()
-    s.outbox.push(Req.Bookmarks)
+    s.request_bookmarks()
     s.outbox.push(Req.Oplog)
     if s.files_open { s.outbox.push(Req.Files { rev: s.files_rev.clone() }) }
     s.request_detail(true)
