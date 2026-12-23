@@ -146,6 +146,22 @@ priv fn act_open_describe(mut s: State) {
     open_input(mut s, Purpose.Describe, title, "", prefill, true, [rev])
 }
 
+/// Runs `jj split` or `jj resolve` on the selected revision, with the terminal to itself.
+priv fn act_interactive(mut s: State, verb: str) {
+    if s.log_sel >= s.commits.len() { return }
+    let rev = s.commits[s.log_sel].rev()
+    if verb == "resolve" && !s.commits[s.log_sel].conflict {
+        s.set_notice("No conflicts to resolve", false)
+        return
+    }
+    if s.commits[s.log_sel].immutable {
+        s.set_notice("${act_short(rev)} is immutable", true)
+        return
+    }
+    let args: Vec<str> = [verb.clone(), "-r", rev]
+    s.run_interactive(move args)
+}
+
 priv fn act_open_squash(mut s: State) {
     let revs = s.target_revs()
     if revs.len() == 0 { return }
@@ -159,6 +175,7 @@ priv fn act_open_squash(mut s: State) {
     let items: Vec<MenuItem> = [
         act_item("u", "use destination message", "--use-destination-message", 1),
         act_item("K", "keep emptied", "--keep-emptied", 2),
+        act_item("i", "interactive", "--interactive", 4),
     ]
     open_picker(mut s, Purpose.Squash, title, sel, move items, move revs)
 }
@@ -404,6 +421,8 @@ pub fn perform(mut s: State, act: Act) {
         },
         .JjDescribe => if s.ctx() == Ctx.Revisions { act_open_describe(mut s) },
         .JjSquash => if s.ctx() == Ctx.Revisions { act_open_squash(mut s) },
+        .JjSplit => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "split") },
+        .JjResolve => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "resolve") },
         .JjRebase => if s.ctx() == Ctx.Revisions { act_open_rebase(mut s) },
         .JjAbandon => if s.ctx() == Ctx.Revisions { act_open_abandon(mut s) },
         .JjDuplicate => if s.ctx() == Ctx.Revisions {
@@ -562,6 +581,11 @@ pub fn modal_submit(mut s: State) {
             args.push(target.clone())
             if (flags & 1) != 0 { args.push("--use-destination-message") }
             if (flags & 2) != 0 { args.push("--keep-emptied") }
+            if (flags & 4) != 0 {
+                args.push("--interactive")
+                s.run_interactive(move args)
+                return
+            }
             s.run_op(move args)
         }
         .Rebase => {

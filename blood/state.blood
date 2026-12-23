@@ -74,6 +74,8 @@ pub enum Act {
     JjUndo
     JjRedo
     JjRestore
+    JjSplit
+    JjResolve
     GitFetch
     GitFetchMenu
     GitPush
@@ -198,6 +200,9 @@ pub struct State {
     /// Diff focus mode: the detail panel gets most of the width.
     focus_mode: bool = false
     quit: bool = false
+    /// A `jj` command that needs the terminal for itself (`jj split`, `jj resolve`). When set
+    /// together with `quit`, the screen is handed to it and kajji comes back when it ends.
+    interactive: Vec<str> = []
 
     // Log panel, revisions tab.
     log_tab: LogTab = LogTab.Revisions
@@ -330,6 +335,12 @@ pub enum Req {
     Detail { gen: u64, rev: str, path: str }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
     Op { command: str, args: Vec<str> }
+}
+
+/// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.
+pub fn State.run_interactive(mut s: State, move args: Vec<str>) {
+    s.interactive = args
+    s.quit = true
 }
 
 /// Asks the worker for the log again, dropping any answer still on its way.

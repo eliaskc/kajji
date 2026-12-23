@@ -40,6 +40,8 @@ pub fn commands() -> Vec<Command> {
         cmd_hint(.JjDescribe, "d", "describe", .Revisions),
         cmd(.JjAbandon, "a", "abandon", .Revisions),
         cmd(.JjDuplicate, "D", "duplicate", .Revisions),
+        cmd(.JjSplit, "S", "split", .Revisions),
+        cmd(.JjResolve, "R", "resolve", .Revisions),
         cmd(.BookmarkSet, "b", "set bookmark", .Revisions),
         cmd_hint(.SelectToggle, "space", "select", .Revisions),
         cmd_hint(.Visual, "v", "visual", .Revisions),
