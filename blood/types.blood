@@ -1,0 +1,155 @@
+/// Data shared by the jj layer, the parsers and the panels.
+namespace kajji
+
+/// One styled run of a `Text`: bytes `off..off + len` of `Text.s`. An unset color is `tui.Color {}`.
+/// `attrs` holds `ui.tokens.ATTR_*` bits.
+@derive(Copy)
+pub struct Span {
+    off: u32
+    len: u32
+    fg: tui.Color = tui.Color {}
+    bg: tui.Color = tui.Color {}
+    attrs: u16 = 0
+}
+
+/// One line of styled text. `spans` are in order, don't overlap and cover all of `s`.
+pub struct Text {
+    s: str = ""
+    spans: Vec<Span> = []
+}
+
+/// A screen rectangle in cells.
+@derive(Copy, Eq)
+pub struct Rect {
+    x: u16 = 0
+    y: u16 = 0
+    w: u16 = 0
+    h: u16 = 0
+}
+
+/// One revision from `jj log`.
+pub struct Commit {
+    change_id: str = ""
+    commit_id: str = ""
+    parents: Vec<str> = []
+    /// First line of the description, or "" when there is none.
+    description: str = ""
+    author: str = ""
+    email: str = ""
+    timestamp: str = ""
+    bookmarks: Vec<str> = []
+    working_copies: Vec<str> = []
+    immutable: bool = false
+    in_trunk: bool = false
+    empty: bool = false
+    divergent: bool = false
+    conflict: bool = false
+    is_working_copy: bool = false
+    /// The lines jj drew for this revision, graph included, with jj's own colors.
+    lines: Vec<Text> = []
+}
+
+/// The id to pass to jj for this revision: the change id, or the commit id when divergent.
+pub fn Commit.rev(c: Commit) -> str {
+    if c.divergent { c.commit_id.clone() } else { c.change_id.clone() }
+}
+
+/// One bookmark from `jj bookmark list`. `remote` is "" for a local bookmark.
+pub struct Bookmark {
+    name: str = ""
+    remote: str = ""
+    change_id: str = ""
+    commit_id: str = ""
+    /// The short change id jj would print.
+    change_short: str = ""
+    description: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileStatus {
+    Added
+    Modified
+    Deleted
+    Renamed
+    Copied
+}
+
+/// One changed file of a revision. `old_path` is set for renames and copies, else "".
+pub struct FileChange {
+    path: str = ""
+    status: FileStatus = FileStatus.Modified
+    old_path: str = ""
+}
+
+/// One operation from `jj op log`.
+pub struct OpEntry {
+    id: str = ""
+    current: bool = false
+    lines: Vec<Text> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Context
+    Add
+    Del
+}
+
+/// One line of a hunk. `old_no` and `new_no` are 1-based line numbers, 0 on the side the line
+/// isn't on. `emph_len > 0` marks bytes `emph_off..emph_off + emph_len` of `text` as the part
+/// that changed within the line.
+pub struct DiffLine {
+    kind: LineKind = LineKind.Context
+    old_no: u32 = 0
+    new_no: u32 = 0
+    text: str = ""
+    emph_off: u32 = 0
+    emph_len: u32 = 0
+}
+
+pub struct Hunk {
+    old_start: u32 = 0
+    old_count: u32 = 0
+    new_start: u32 = 0
+    new_count: u32 = 0
+    /// The text after the second `@@`, often the enclosing function.
+    header: str = ""
+    lines: Vec<DiffLine> = []
+}
+
+/// One file of a diff.
+pub struct DiffFile {
+    path: str = ""
+    old_path: str = ""
+    status: FileStatus = FileStatus.Modified
+    binary: bool = false
+    adds: u32 = 0
+    dels: u32 = 0
+    hunks: Vec<Hunk> = []
+}
+
+/// Everything the detail panel shows for one revision.
+pub struct Detail {
+    /// The revision this was loaded for.
+    rev: str = ""
+    change_id: str = ""
+    commit_id: str = ""
+    author: str = ""
+    email: str = ""
+    timestamp: str = ""
+    bookmarks: Vec<str> = []
+    /// The full description, all lines.
+    description: str = ""
+    /// `jj diff --stat`, with jj's colors.
+    stat: Vec<Text> = []
+    files: Vec<DiffFile> = []
+}
+
+/// One command kajji ran, for the command log panel.
+pub struct CmdEntry {
+    /// The command line, such as `jj new abc`.
+    command: str = ""
+    ok: bool = true
+    /// stdout then stderr, with jj's colors.
+    output: Vec<Text> = []
+}

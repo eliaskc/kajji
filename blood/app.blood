@@ -1,0 +1,280 @@
+/// The app shell: screen layout, event routing, the worker that runs `jj`, and `main`.
+namespace kajji
+
+/// Where the panels go on a `cols` by `rows` screen. The last two rows are a blank line and the
+/// status bar. A vertical divider takes one column and each horizontal divider one row.
+pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
+    let body_h: u16 = if rows > 2 { rows - 2 } else { 0 }
+    let inner_w: u16 = if cols > 1 { cols - 1 } else { 0 }
+    // Viewing files or diff focus mode: the detail panel takes most of the width and the two
+    // lower panels are hidden.
+    let wide = s.focus_mode || s.files_open
+    let left_w: u16 = if !wide { inner_w / 2 } else {
+        let third = inner_w * 3 / 10
+        let min_w: u16 = 32
+        if third < min_w && inner_w > min_w * 2 { min_w } else { third }
+    }
+    let right_w = inner_w - left_w
+    let right_x = left_w + 1
+    if wide || body_h < 12 {
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: body_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    let avail = body_h - 1
+    let log_h = avail * 3 / 4
+    let command_focused = s.focus == Focus.CommandLog
+    let detail_h = if command_focused { avail * 4 / 7 } else { avail * 4 / 5 }
+    Layout {
+        cols, rows,
+        log: Rect { x: 0, y: 0, w: left_w, h: log_h },
+        bookmarks: Rect { x: 0, y: log_h + 1, w: left_w, h: avail - log_h },
+        detail: Rect { x: right_x, y: 0, w: right_w, h: detail_h },
+        command_log: Rect { x: right_x, y: detail_h + 1, w: right_w, h: avail - detail_h },
+    }
+}
+
+priv fn rect_contains(r: Rect, col: u32, row: u32) -> bool {
+    r.w > 0 && r.h > 0 && col >= r.x.to_u32() && col < (r.x + r.w).to_u32() && row >= r.y.to_u32() && row < (r.y + r.h).to_u32()
+}
+
+/// The panel at a screen cell, if any.
+pub fn layout_panel_at(l: Layout, col: u32, row: u32) -> Option<Focus> {
+    if rect_contains(l.log, col, row) { return .Some(Focus.Log) }
+    if rect_contains(l.bookmarks, col, row) { return .Some(Focus.Bookmarks) }
+    if rect_contains(l.detail, col, row) { return .Some(Focus.Detail) }
+    if rect_contains(l.command_log, col, row) { return .Some(Focus.CommandLog) }
+    .None
+}
+
+priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
+    v.divider(tui.DividerOptions { foreground: pal.background_element })
+}
+
+/// Draws the whole screen from the state.
+pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
+    let l = layout_compute(v.width(), v.height(), s)
+    s.layout = l
+    let pal = s.pal.clone()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.background }) { mut v =>
+        let body_h: u16 = if l.rows > 2 { l.rows - 2 } else { 0 }
+        v.row(tui.Box { width: .Fill, height: .fixed(body_h) }) { mut v =>
+            v.col(tui.Box { width: .fixed(l.log.w), height: .Fill }) { mut v =>
+                log_draw(s, mut v, l.log)
+                if l.bookmarks.h > 0 {
+                    divider_h(mut v, pal)
+                    bookmarks_draw(s, mut v, l.bookmarks)
+                }
+            }
+            v.divider(tui.DividerOptions { axis: .Vertical, foreground: pal.background_element })
+            v.col(tui.Box { width: .fixed(l.detail.w), height: .Fill }) { mut v =>
+                detail_draw(s, mut v, l.detail)
+                if l.command_log.h > 0 {
+                    divider_h(mut v, pal)
+                    command_log_draw(s, mut v, l.command_log)
+                }
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        status_draw(s, mut v)
+    }
+    modal_draw(mut s, mut v)
+}
+
+priv fn action_of(s: State) -> tui.Action {
+    if s.quit { tui.Action.Quit } else { tui.Action.Redraw }
+}
+
+/// Applies a message from the worker or from a click.
+pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .LogLoaded { gen, commits, error } => {
+            if gen != s.log_gen { return tui.Action.None }
+            s.log_loading = false
+            s.log_error = error
+            if s.log_error.is_empty() { s.commits = commits }
+            log_loaded(mut s)
+        }
+        .BookmarksLoaded { bookmarks } => {
+            s.bookmarks = bookmarks
+            bookmarks_loaded(mut s)
+        }
+        .OplogLoaded { ops } => {
+            s.ops = ops
+            log_loaded(mut s)
+        }
+        .FilesLoaded { rev, files } => {
+            if rev != s.files_rev { return tui.Action.None }
+            s.files = files
+            log_loaded(mut s)
+        }
+        .DetailLoaded { gen, detail, error } => {
+            if gen != s.detail_gen { return tui.Action.None }
+            s.detail_loading = false
+            s.detail_error = error
+            s.detail = detail
+            detail_loaded(mut s)
+        }
+        .OpDone { entry } => op_done(mut s, move entry),
+        .Do { act } => perform(mut s, act),
+        .FocusPanel { focus } => s.focus = focus,
+        .PickTab { tab } => {
+            s.focus = Focus.Log
+            s.log_tab = tab
+        }
+        .PickCommit { index } => {
+            s.focus = Focus.Log
+            if index < s.commits.len() { s.log_sel = index }
+            s.request_detail(false)
+        }
+        .PickFile { index } => {
+            s.focus = Focus.Log
+            if index < s.files.len() { s.file_sel = index }
+            s.request_detail(false)
+        }
+        .PickOp { index } => {
+            s.focus = Focus.Log
+            if index < s.ops.len() { s.op_sel = index }
+        }
+        .PickBookmark { index } => {
+            s.focus = Focus.Bookmarks
+            if index < s.bookmarks.len() { s.bookmark_sel = index }
+        }
+        .PickModalItem { index } => modal_pick(mut s, index),
+    }
+    action_of(s)
+}
+
+/// Handles a key, a mouse wheel turn or a paste that no widget took.
+pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if s.modal.kind != ModalKind.None {
+        return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
+    }
+    if ev is terminal.Event.Mouse { kind, col, row, .. } {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if !down && kind != terminal.MOUSE_SCROLL_UP { return tui.Action.None }
+        let .Some(panel) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+        match panel {
+            .Log => log_wheel(mut s, down),
+            .Bookmarks => bookmarks_wheel(mut s, down),
+            .Detail => detail_wheel(mut s, down),
+            .CommandLog => command_log_wheel(mut s, down),
+        }
+        return tui.Action.Redraw
+    }
+    let .Some(act) = command_for(s.ctx(), ev) else { return tui.Action.None }
+    perform(mut s, act)
+    action_of(s)
+}
+
+/// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
+priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } {
+    match move req {
+        .Log { gen, revset } => {
+            let out = jj_run(repo, jj_log_args(revset), true)
+            if out.ok {
+                Msg.LogLoaded { gen, commits: jj_parse_log(out.stdout), error: "" }
+            } else {
+                Msg.LogLoaded { gen, commits: [], error: ansi_strip(out.stderr).trim() }
+            }
+        }
+        .Bookmarks => {
+            let out = jj_run(repo, jj_bookmark_args(), true)
+            Msg.BookmarksLoaded { bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
+        }
+        .Oplog => {
+            let out = jj_run(repo, jj_oplog_args(), true)
+            Msg.OplogLoaded { ops: if out.ok { jj_parse_oplog(out.stdout) } else { [] } }
+        }
+        .Files { rev } => {
+            let out = jj_run(repo, jj_files_args(rev), false)
+            Msg.FilesLoaded { rev: rev.clone(), files: if out.ok { jj_parse_files(out.stdout) } else { [] } }
+        }
+        .Detail { gen, rev, path } => {
+            let (detail, error) = jj_load_detail(repo, rev, path)
+            Msg.DetailLoaded { gen, detail, error }
+        }
+        .Op { command, args } => {
+            let out = jj_run(repo, args, true)
+            let output = ansi_parse_lines(out.stdout)
+            for l in ansi_parse_lines(out.stderr) { output.push(l.clone()) }
+            Msg.OpDone { entry: CmdEntry { command, ok: out.ok, output } }
+        }
+    }
+}
+
+priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, terminal.TermWakeSys } {
+    while (try reqs.recv()).ok() is .Some(req) {
+        let msg = worker_serve(repo, move req)
+        if inbox.send(move msg).is_err() { return }
+        let _ = waker.wake()
+    }
+}
+
+priv fn send_outbox(mut s: State, reqs: std.sync.Channel<Req>) {
+    let out = std.mem.take(mut s.outbox)
+    for r in move out {
+        let _ = reqs.send(move r)
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i].clone()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let dir = if args.len() > 0 { args[0].clone() } else { "" }
+        let root = jj_root(dir)
+        if !root.ok {
+            std.sys.Stdio.eprintln(if root.stderr.trim().is_empty() { "kajji: not a jj repository" } else { ansi_strip(root.stderr).trim() })
+            return 1
+        }
+        let repo = root.stdout.clone()
+        let config = tui.RunConfig { title: "kajji" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(256)
+        defer std.sync.Channel.release(inbox)
+        let reqs = std.sync.Channel.new<Req>(0)
+        defer std.sync.Channel.release(reqs)
+        let waker = wake.waker()
+
+        let state = State.new(repo.clone(), base_name(repo))
+        state.request_log()
+        state.outbox.push(Req.Bookmarks)
+        state.outbox.push(Req.Oplog)
+        let status: i32 = 0
+        scope {
+            let task = fork { worker(repo, reqs, inbox, waker) }
+            send_outbox(mut state, reqs)
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => app_draw(mut s, mut v) },
+                { mut s, move msg =>
+                    let action = app_update(mut s, move msg)
+                    send_outbox(mut s, reqs)
+                    action
+                },
+                { mut s, ev, bytes =>
+                    let action = app_event(mut s, ev, bytes)
+                    send_outbox(mut s, reqs)
+                    action
+                },
+            )
+            std.sync.Channel.close(inbox)
+            std.sync.Channel.close(reqs)
+            let _ = std.tasks.Task.join(move task)
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}

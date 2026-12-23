@@ -1,0 +1,305 @@
+namespace kajji
+
+priv fn modal_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "confirm draws its title and body and escape closes it" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Confirm
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Abandon revision?"
+    s.modal.body = "This cannot be undone."
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("Abandon revision?")
+    assert app.contains("This cannot be undone.")
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "confirm takes y and enter and cancels with n" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Confirm
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Undo?"
+    assert modal_event(mut s, modal_test_key('n', 0), b"")
+    assert s.modal.kind == ModalKind.None
+
+    let s2 = test_state()
+    s2.modal.kind = ModalKind.Confirm
+    s2.modal.purpose = Purpose.None
+    s2.modal.title = "Undo?"
+    assert modal_event(mut s2, modal_test_key('y', 0), b"")
+    assert s2.modal.kind == ModalKind.None
+}
+
+test "input types, deletes and closes on escape" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Describe"
+    s.modal.body = "Type a message"
+    s.modal.input = tui.TextInputState.single_line().with_text("hi")
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("Describe")
+    assert app.contains("Type a message")
+
+    assert modal_event(mut s, modal_test_key('x', 0), b"")
+    assert s.modal.input.text() == "hix"
+    assert modal_event(mut s, modal_test_key(terminal.KEY_BACKSPACE, 0), b"")
+    assert s.modal.input.text() == "hi"
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "input opens the submit purpose on enter" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Revset"
+    s.modal.input = tui.TextInputState.single_line().with_text("all()")
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "input paste inserts the spanned bytes" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Describe"
+    s.modal.input = tui.TextInputState.single_line().with_text("")
+    let bytes: [u8] = b"xxpastedxx"
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 2, len: 6 } }
+    assert modal_event(mut s, ev, bytes)
+    assert s.modal.input.text() == "pasted"
+}
+
+test "input multiline inserts a newline on ctrl+j and alt+enter" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = Purpose.Describe
+    s.modal.title = "Describe"
+    s.modal.input = tui.TextInputState.multiline().with_text("one")
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert modal_event(mut s, modal_test_key('j', terminal.MOD_CTRL), b"")
+    assert s.modal.input.text() == "one\n"
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, terminal.MOD_ALT), b"")
+    assert s.modal.input.text() == "one\n\n"
+    assert modal_event(mut s, modal_test_key('x', 0), b"")
+    assert s.modal.input.text() == "one\n\nx"
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "menu moves with j and k and an item key submits it" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Menu
+    s.modal.purpose = Purpose.None
+    s.modal.title = "New revision"
+    s.modal.items = [
+        MenuItem { key: "a", label: "after", detail: "" },
+        MenuItem { key: "b", label: "before", detail: "" },
+        MenuItem { key: "i", label: "insert", detail: "" },
+    ]
+    s.modal.sel = 0
+    assert modal_event(mut s, modal_test_key('j', 0), b"")
+    assert s.modal.sel == 1
+    assert modal_event(mut s, modal_test_key(terminal.KEY_DOWN, 0), b"")
+    assert s.modal.sel == 2
+    assert modal_event(mut s, modal_test_key('k', 0), b"")
+    assert s.modal.sel == 1
+    assert modal_event(mut s, modal_test_key(terminal.KEY_UP, 0), b"")
+    assert s.modal.sel == 0
+
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("New revision")
+    assert app.contains("after")
+    assert app.contains("insert")
+
+    assert modal_event(mut s, modal_test_key('i', 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "menu enter closes the modal" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Menu
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Pick"
+    s.modal.items = [MenuItem { key: "a", label: "one" }]
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "choose refilters and keeps best scores first" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Choose
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Commands"
+    s.modal.items = [
+        MenuItem { key: "z", label: "zzabzz", detail: "z" },
+        MenuItem { key: "e", label: "ab", detail: "e" },
+        MenuItem { key: "x", label: "xyz", detail: "x" },
+    ]
+    s.modal.sel = 2
+    s.modal.matches = []
+    s.modal.input = tui.TextInputState.single_line().with_text("")
+    modal_refilter(mut s)
+    assert s.modal.matches.len() == 3
+    assert s.modal.matches[0] == 0
+    assert s.modal.matches[1] == 1
+    assert s.modal.matches[2] == 2
+    assert s.modal.sel == 0 && s.modal.top == 0
+
+    s.modal.input.set_text("ab")
+    modal_refilter(mut s)
+    assert s.modal.matches.len() == 2
+    assert s.modal.matches[0] == 1
+    assert s.modal.matches[1] == 0
+
+    s.modal.input.set_text("")
+    modal_refilter(mut s)
+    assert s.modal.matches.len() == 3
+    assert s.modal.matches[2] == 2
+}
+
+test "choose typing filters, arrows move and drawing shows labels" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Choose
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Commands"
+    s.modal.items = [
+        MenuItem { key: "d", label: "describe", detail: "d" },
+        MenuItem { key: "s", label: "squash", detail: "s" },
+        MenuItem { key: "r", label: "rebase", detail: "r" },
+    ]
+    s.modal.input = tui.TextInputState.single_line().with_text("")
+    modal_refilter(mut s)
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("describe")
+    assert app.contains("squash")
+    assert app.contains("rebase")
+
+    assert modal_event(mut s, modal_test_key('q', 0), b"")
+    assert s.modal.input.text() == "q"
+    assert s.modal.matches.len() == 1
+    assert s.modal.matches[0] == 1
+    assert modal_event(mut s, modal_test_key(terminal.KEY_BACKSPACE, 0), b"")
+    assert s.modal.input.text() == ""
+    assert s.modal.matches.len() == 3
+
+    assert modal_event(mut s, modal_test_key(terminal.KEY_DOWN, 0), b"")
+    assert s.modal.sel == 1
+    assert modal_event(mut s, modal_test_key('n', terminal.MOD_CTRL), b"")
+    assert s.modal.sel == 2
+    assert modal_event(mut s, modal_test_key(terminal.KEY_UP, 0), b"")
+    assert s.modal.sel == 1
+    assert modal_event(mut s, modal_test_key('p', terminal.MOD_CTRL), b"")
+    assert s.modal.sel == 0
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "choose shows no matches and enter closes" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Choose
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Commands"
+    s.modal.items = [MenuItem { key: "d", label: "describe", detail: "d" }]
+    s.modal.input = tui.TextInputState.single_line().with_text("zzzz-no")
+    modal_refilter(mut s)
+    assert s.modal.matches.len() == 0
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("No matches")
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "picker moves over commits and toggles flag bits" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Picker
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Rebase aaaa onto"
+    s.modal.sel = 0
+    s.modal.top = 0
+    s.modal.flags = 0
+    s.modal.items = [
+        MenuItem { key: "d", label: "descendants", code: 1u32 },
+        MenuItem { key: "b", label: "branch", code: 2u32 },
+    ]
+    assert modal_event(mut s, modal_test_key('j', 0), b"")
+    assert s.modal.sel == 1
+    assert modal_event(mut s, modal_test_key('k', 0), b"")
+    assert s.modal.sel == 0
+    assert modal_event(mut s, modal_test_key('d', 0), b"")
+    assert s.modal.flags == 1
+    assert modal_event(mut s, modal_test_key('b', 0), b"")
+    assert s.modal.flags == 3
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => modal_draw(mut s, mut v) }
+    assert app.contains("[x]")
+    assert app.contains("descendants")
+    assert app.contains("aaaa first")
+
+    assert modal_event(mut s, modal_test_key('d', 0), b"")
+    assert s.modal.flags == 2
+    assert modal_event(mut s, modal_test_key('b', 0), b"")
+    assert s.modal.flags == 0
+
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "picker escape closes and unbound keys are ignored" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Picker
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Squash onto"
+    s.modal.items = [MenuItem { key: "i", label: "interactive", code: 4u32 }]
+    s.modal.flags = 0
+    assert !modal_event(mut s, modal_test_key('z', 0), b"")
+    assert s.modal.flags == 0
+    assert modal_event(mut s, modal_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert s.modal.kind == ModalKind.None
+}
+
+test "clicking menu and choose rows submits, clicking a picker row selects" {
+    let s = test_state()
+    s.modal.kind = ModalKind.Menu
+    s.modal.purpose = Purpose.None
+    s.modal.title = "Pick"
+    s.modal.items = [
+        MenuItem { key: "a", label: "one" },
+        MenuItem { key: "b", label: "two" },
+    ]
+    s.modal.sel = 0
+    modal_pick(mut s, 1)
+    assert s.modal.kind == ModalKind.None
+
+    let c = test_state()
+    c.modal.kind = ModalKind.Choose
+    c.modal.purpose = Purpose.None
+    c.modal.title = "Commands"
+    c.modal.items = [
+        MenuItem { key: "a", label: "one" },
+        MenuItem { key: "b", label: "two" },
+    ]
+    c.modal.matches = [1u64, 0u64]
+    c.modal.sel = 0
+    modal_pick(mut c, 1)
+    assert c.modal.kind == ModalKind.None
+
+    let p = test_state()
+    p.modal.kind = ModalKind.Picker
+    p.modal.purpose = Purpose.None
+    p.modal.title = "Rebase onto"
+    p.modal.sel = 0
+    modal_pick(mut p, 1)
+    assert p.modal.kind == ModalKind.Picker
+    assert p.modal.sel == 1
+}

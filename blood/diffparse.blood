@@ -1,0 +1,358 @@
+/// Reads `jj diff --git` output into `DiffFile`s.
+namespace kajji
+
+/// Remove a pair of surrounding double quotes, if present.
+priv fn diff_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+/// A path from a diff header token, with its side prefix (`a/` or `b/`) stripped.
+priv fn diff_strip_side(tok: str, prefix: str) -> str {
+    let t = diff_unquote(tok)
+    if t.starts_with(prefix) { return t[prefix.len()..].clone() }
+    t
+}
+
+/// Find the closing quote of a quoted path starting at byte 0, skipping backslash escapes.
+priv fn diff_quoted_end(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// The old and new paths on a `diff --git a/OLD b/NEW` header line.
+priv fn diff_header_paths(line: str) -> (str, str) {
+    let rest = line["diff --git ".len()..].trim()
+    let old_tok: str = ""
+    let new_tok: str = ""
+    if rest.starts_with("\"") {
+        let end = diff_quoted_end(rest)
+        old_tok = rest[0..end].clone()
+        let tail = rest[end..].trim()
+        new_tok = tail.clone()
+    } else if rest.ends_with("\"") {
+        let at = rest.rfind(" \"") ?? 0
+        old_tok = rest[0..at].clone()
+        new_tok = rest[at + 1..].clone()
+    } else {
+        let sep = rest.find(" b/") ?? 0
+        if sep == 0 {
+            return ("", "")
+        }
+        old_tok = rest[0..sep].clone()
+        new_tok = rest[sep + 1..].clone()
+    }
+    (diff_strip_side(old_tok, "a/"), diff_strip_side(new_tok, "b/"))
+}
+
+/// Parse `START[,COUNT]` from a hunk header range. Missing count is 1.
+priv fn diff_parse_range(s: str) -> (u32, u32) {
+    let t = s.trim()
+    let comma = t.find(",") ?? t.len()
+    if comma < t.len() {
+        let a = std.num.parse_u64(t[0..comma]) ?? 0
+        let b = std.num.parse_u64(t[comma + 1..]) ?? 0
+        return (a.to_u32(), b.to_u32())
+    }
+    let a = std.num.parse_u64(t) ?? 0
+    (a.to_u32(), 1u32)
+}
+
+/// Emphasis for one paired Del/Add line, in byte offsets.
+priv fn diff_emph_pair(mut h: Hunk, a: u64, b: u64) {
+    let ta = h.lines[a].text.clone()
+    let tb = h.lines[b].text.clone()
+    let n_a = ta.len()
+    let n_b = tb.len()
+    if n_a == 0 || n_b == 0 { return }
+    let min_len = if n_a < n_b { n_a } else { n_b }
+
+    let prefix: u64 = 0
+    while prefix < min_len && ta.byte(prefix) == tb.byte(prefix) { prefix += 1 }
+    // Do not end the prefix in the middle of a UTF-8 character.
+    while prefix > 0 && prefix < n_a && prefix < n_b && (ta.byte(prefix) & 0xC0) == 0x80 {
+        prefix -= 1
+    }
+
+    let max_suf = min_len - prefix
+    let suf: u64 = 0
+    while suf < max_suf && ta.byte(n_a - 1 - suf) == tb.byte(n_b - 1 - suf) { suf += 1 }
+    // Do not start the suffix in the middle of a UTF-8 character.
+    while suf > 0 && n_a - suf < n_a && (ta.byte(n_a - suf) & 0xC0) == 0x80 { suf -= 1 }
+    while suf > 0 && n_b - suf < n_b && (tb.byte(n_b - suf) & 0xC0) == 0x80 { suf -= 1 }
+
+    let diff_a = n_a - prefix - suf
+    let diff_b = n_b - prefix - suf
+    if diff_a == 0 && diff_b == 0 { return }
+    let longer = if n_a > n_b { n_a } else { n_b }
+    let diff_max = if diff_a > diff_b { diff_a } else { diff_b }
+    if diff_max * 100 > longer * 60 { return }
+    h.lines[a].emph_off = prefix.to_u32()
+    h.lines[a].emph_len = diff_a.to_u32()
+    h.lines[b].emph_off = prefix.to_u32()
+    h.lines[b].emph_len = diff_b.to_u32()
+}
+
+/// Marks the changed part of each paired equal-length Del followed by Add run in `h`.
+pub fn diff_mark_emphasis(mut h: Hunk) {
+    let n = h.lines.len()
+    let i: u64 = 0
+    while i < n {
+        if h.lines[i].kind == LineKind.Del {
+            let del_start = i
+            while i < n && h.lines[i].kind == LineKind.Del { i += 1 }
+            let del_end = i
+            let add_start = i
+            while i < n && h.lines[i].kind == LineKind.Add { i += 1 }
+            let add_end = i
+            let del_len = del_end - del_start
+            let add_len = add_end - add_start
+            if del_len > 0 && del_len == add_len {
+                for k in 0..del_len {
+                    diff_emph_pair(mut h, del_start + k, add_start + k)
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Parse one hunk starting at `start` (its `@@` header line). Returns the hunk and the next line.
+priv fn diff_parse_hunk_at(lines: Vec<str>, start: u64) -> (Hunk, u64) {
+    let line = lines[start].clone()
+    let plus_at = std.text.find_from(line, " +", 4) ?? 0
+    if plus_at == 0 {
+        let h = Hunk {}
+        return (h, start + 1)
+    }
+    let (old_start, old_count) = diff_parse_range(line[4..plus_at])
+    let new_from = plus_at + 2
+    let at = std.text.find_from(line, "@@", new_from) ?? line.len()
+    let (new_start, new_count) = diff_parse_range(line[new_from..at])
+    let header = if at + 2 <= line.len() { line[at + 2..].trim() } else { "" }
+    let h = Hunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        header: header.clone(),
+        lines: [],
+    }
+    let i = start + 1
+    let old_no: u32 = old_start
+    let new_no: u32 = new_start
+    let old_left: u64 = old_count.to_u64()
+    let new_left: u64 = new_count.to_u64()
+    while i < lines.len() && (old_left > 0 || new_left > 0) {
+        let l = lines[i].clone()
+        if l.starts_with("\\") {
+            i += 1
+            continue
+        }
+        if l.is_empty() {
+            if old_left == 0 || new_left == 0 { break }
+            h.lines.push(DiffLine { kind: LineKind.Context, old_no, new_no, text: "" })
+            old_no += 1
+            new_no += 1
+            old_left -= 1
+            new_left -= 1
+            i += 1
+            continue
+        }
+        let b = l.byte(0)
+        if b == ' ' && old_left > 0 && new_left > 0 {
+            h.lines.push(DiffLine { kind: LineKind.Context, old_no, new_no, text: l[1..].clone() })
+            old_no += 1
+            new_no += 1
+            old_left -= 1
+            new_left -= 1
+            i += 1
+        } else if b == '+' && new_left > 0 {
+            h.lines.push(DiffLine { kind: LineKind.Add, old_no: 0, new_no, text: l[1..].clone() })
+            new_no += 1
+            new_left -= 1
+            i += 1
+        } else if b == '-' && old_left > 0 {
+            h.lines.push(DiffLine { kind: LineKind.Del, old_no, new_no: 0, text: l[1..].clone() })
+            old_no += 1
+            old_left -= 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    let h2 = h
+    diff_mark_emphasis(mut h2)
+    (h2, i)
+}
+
+/// The files of a git-format diff.
+pub fn diff_parse(git_diff: str) -> Vec<DiffFile> {
+    let files: Vec<DiffFile> = []
+    if git_diff.trim().is_empty() { return files }
+    let lines = git_diff.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        if !lines[i].starts_with("diff --git ") {
+            i += 1
+            continue
+        }
+        let (header_old, header_new) = diff_header_paths(lines[i].clone())
+        let f = DiffFile { path: header_new.clone(), old_path: "", status: FileStatus.Modified, binary: false, adds: 0, dels: 0, hunks: [] }
+        let minus_null = false
+        let plus_null = false
+        let minus_path = ""
+        let plus_path = ""
+        let rename_from = ""
+        let rename_to = ""
+        let copy_from = ""
+        let copy_to = ""
+        i += 1
+        while i < n && !lines[i].starts_with("diff --git ") {
+            let l = lines[i].clone()
+            if l.starts_with("new file mode") {
+                f.status = FileStatus.Added
+                i += 1
+            } else if l.starts_with("deleted file mode") {
+                f.status = FileStatus.Deleted
+                i += 1
+            } else if l.starts_with("rename from ") {
+                f.status = FileStatus.Renamed
+                rename_from = diff_unquote(l["rename from ".len()..])
+                i += 1
+            } else if l.starts_with("rename to ") {
+                f.status = FileStatus.Renamed
+                rename_to = diff_unquote(l["rename to ".len()..])
+                i += 1
+            } else if l.starts_with("copy from ") {
+                f.status = FileStatus.Copied
+                copy_from = diff_unquote(l["copy from ".len()..])
+                i += 1
+            } else if l.starts_with("copy to ") {
+                f.status = FileStatus.Copied
+                copy_to = diff_unquote(l["copy to ".len()..])
+                i += 1
+            } else if l.starts_with("Binary files ") || l.starts_with("GIT binary patch") {
+                f.binary = true
+                i += 1
+            } else if l.starts_with("--- ") {
+                let rest = l[4..].trim()
+                if rest == "/dev/null" {
+                    minus_null = true
+                    if f.status == FileStatus.Modified { f.status = FileStatus.Added }
+                } else {
+                    minus_path = diff_strip_side(rest, "a/")
+                }
+                i += 1
+            } else if l.starts_with("+++ ") {
+                let rest = l[4..].trim()
+                if rest == "/dev/null" {
+                    plus_null = true
+                    f.status = FileStatus.Deleted
+                } else {
+                    plus_path = diff_strip_side(rest, "b/")
+                }
+                i += 1
+            } else if l.starts_with("@@") {
+                let (hunk, next) = diff_parse_hunk_at(lines, i)
+                let hunk_adds: u32 = 0
+                let hunk_dels: u32 = 0
+                for hl in hunk.lines {
+                    if hl.kind == LineKind.Add { hunk_adds += 1 } else if hl.kind == LineKind.Del { hunk_dels += 1 }
+                }
+                f.adds += hunk_adds
+                f.dels += hunk_dels
+                f.hunks.push(hunk)
+                i = next
+            } else {
+                i += 1
+            }
+        }
+        // Resolve paths: ---/+++ first, then rename/copy, then the header line.
+        let old_cand: str = if minus_null {
+            ""
+        } else if !minus_path.is_empty() {
+            minus_path.clone()
+        } else if !rename_from.is_empty() {
+            rename_from.clone()
+        } else if !copy_from.is_empty() {
+            copy_from.clone()
+        } else {
+            header_old.clone()
+        }
+        let new_cand: str = if plus_null {
+            ""
+        } else if !plus_path.is_empty() {
+            plus_path.clone()
+        } else if !rename_to.is_empty() {
+            rename_to.clone()
+        } else if !copy_to.is_empty() {
+            copy_to.clone()
+        } else {
+            header_new.clone()
+        }
+        if !new_cand.is_empty() {
+            f.path = new_cand.clone()
+            if !old_cand.is_empty() && old_cand != new_cand {
+                f.old_path = old_cand.clone()
+            } else {
+                f.old_path = ""
+            }
+        } else if !old_cand.is_empty() {
+            f.path = old_cand.clone()
+            f.old_path = ""
+        } else {
+            f.path = header_new.clone()
+            f.old_path = ""
+        }
+        files.push(f)
+    }
+    files
+}
+
+/// The language name the `syntax` package uses for a path, by file extension:
+/// "rust", "typescript", "python", "shell", "json", "c", "sql", "blood", or "" when unknown.
+pub fn diff_lang_for_path(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    let name = parts[parts.len() - 1].clone()
+    let dot = name.rfind(".") ?? name.len()
+    if dot >= name.len() { return "" }
+    let ext = name[dot + 1..].clone()
+    if ext == "rs" { return "rust" }
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return "typescript" }
+    if ext == "py" { return "python" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "fish" { return "shell" }
+    if ext == "json" || ext == "jsonc" { return "json" }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" { return "c" }
+    if ext == "sql" { return "sql" }
+    if ext == "blood" { return "blood" }
+    ""
+}
+
+/// Total added and deleted lines over all files.
+pub fn diff_totals(files: Vec<DiffFile>) -> (u64, u64) {
+    let adds: u64 = 0
+    let dels: u64 = 0
+    for f in files {
+        adds += f.adds.to_u64()
+        dels += f.dels.to_u64()
+    }
+    (adds, dels)
+}

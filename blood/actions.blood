@@ -1,0 +1,651 @@
+/// What each `Act` does, what a submitted modal runs, and what happens when a command finishes.
+namespace kajji
+
+/// Opens a yes/no question. `subject` is what the action applies to.
+pub fn open_confirm(mut s: State, purpose: Purpose, title: str, body: str, move subject: Vec<str>) {
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Confirm
+    s.modal.purpose = purpose
+    s.modal.title = title.clone()
+    s.modal.body = body.clone()
+    s.modal.subject = subject
+}
+
+priv fn act_item(key: str, label: str, detail: str, code: u32) -> MenuItem {
+    MenuItem { key: key.clone(), label: label.clone(), detail: detail.clone(), code }
+}
+
+priv fn act_short(rev: str) -> str {
+    if rev.len() > 8 { rev[0..8].clone() } else { rev.clone() }
+}
+
+priv fn open_input(mut s: State, purpose: Purpose, title: str, body: str, prefill: str, multiline: bool, move subject: Vec<str>) {
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = purpose
+    s.modal.title = title.clone()
+    s.modal.body = body.clone()
+    s.modal.subject = subject
+    let input = if multiline { tui.TextInputState.multiline() } else { tui.TextInputState.single_line() }
+    s.modal.input = input.with_text(prefill.clone())
+}
+
+priv fn open_menu(mut s: State, purpose: Purpose, title: str, move items: Vec<MenuItem>, move subject: Vec<str>) {
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Menu
+    s.modal.purpose = purpose
+    s.modal.title = title.clone()
+    s.modal.items = items
+    s.modal.subject = subject
+}
+
+priv fn open_choose(mut s: State, purpose: Purpose, title: str, body: str, move items: Vec<MenuItem>, move subject: Vec<str>) {
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Choose
+    s.modal.purpose = purpose
+    s.modal.title = title.clone()
+    s.modal.body = body.clone()
+    s.modal.items = items
+    s.modal.subject = subject
+    modal_refilter(mut s)
+}
+
+priv fn open_picker(mut s: State, purpose: Purpose, title: str, sel: u64, move flags_items: Vec<MenuItem>, move subject: Vec<str>) {
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Picker
+    s.modal.purpose = purpose
+    s.modal.title = title.clone()
+    s.modal.items = flags_items
+    s.modal.sel = sel
+    s.modal.subject = subject
+}
+
+priv fn act_is_nav(a: Act) -> bool {
+    match a {
+        .NavDown => true,
+        .NavUp => true,
+        .PageDown => true,
+        .PageUp => true,
+        .NavTop => true,
+        .NavBottom => true,
+        .ScrollLeft => true,
+        .ScrollRight => true,
+        .Enter => true,
+        .Escape => true,
+        _ => false,
+    }
+}
+
+priv fn act_menu_item(items: Vec<MenuItem>, sel: u64) -> Option<MenuItem> {
+    if sel < items.len() { .Some(items[sel].clone()) } else { .None }
+}
+
+priv fn act_choose_item(items: Vec<MenuItem>, matches: Vec<u64>, sel: u64) -> Option<MenuItem> {
+    if sel < matches.len() {
+        let idx = matches[sel]
+        if idx < items.len() { return .Some(items[idx].clone()) }
+    }
+    .None
+}
+
+priv fn act_bookmark_name(b: Bookmark) -> str {
+    if b.remote.is_empty() { b.name.clone() } else { "${b.name}@${b.remote}" }
+}
+
+priv fn act_any_immutable(s: State, revs: Vec<str>) -> bool {
+    for c in s.commits {
+        if c.immutable {
+            let r = c.rev()
+            for t in revs {
+                if t == r { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn act_open_palette(mut s: State) {
+    let all = commands()
+    let ctx = s.ctx()
+    let items: Vec<MenuItem> = []
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        if (c.ctx == Ctx.Global || c.ctx == ctx) && !act_is_nav(c.act) {
+            items.push(act_item(command_first_key(c), c.title.clone(), c.keys.clone(), i.to_u32()))
+        }
+    }
+    open_choose(mut s, Purpose.Palette, "Commands", "", move items, [])
+}
+
+priv fn act_open_new_menu(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let items: Vec<MenuItem> = [
+        act_item("n", "on top of this", "jj new", 0),
+        act_item("a", "insert after", "jj new -A", 1),
+        act_item("b", "insert before", "jj new -B", 2),
+        act_item("m", "on trunk", "jj new trunk()", 3),
+    ]
+    open_menu(mut s, Purpose.NewMenu, "New revision", move items, move revs)
+}
+
+priv fn act_open_describe(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let rev = revs[0].clone()
+    let title = "Describe ${act_short(rev)}"
+    let prefill = if s.detail.rev == rev {
+        s.detail.description.clone()
+    } else {
+        let first = ""
+        for c in s.commits {
+            if c.rev() == rev { first = c.description.clone() }
+        }
+        first
+    }
+    open_input(mut s, Purpose.Describe, title, "", prefill, true, [rev])
+}
+
+priv fn act_open_squash(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let rev = revs[0].clone()
+    let title = "Squash ${act_short(rev)} into"
+    let sel: u64 = 0
+    if s.commits.len() > 0 {
+        let max = s.commits.len() - 1
+        if s.log_sel < max { sel = s.log_sel + 1 } else { sel = max }
+    }
+    let items: Vec<MenuItem> = [
+        act_item("u", "use destination message", "--use-destination-message", 1),
+        act_item("K", "keep emptied", "--keep-emptied", 2),
+    ]
+    open_picker(mut s, Purpose.Squash, title, sel, move items, move revs)
+}
+
+priv fn act_open_rebase(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let rev = revs[0].clone()
+    let title = "Rebase ${act_short(rev)} onto"
+    let sel: u64 = 0
+    if s.commits.len() > 0 {
+        let max = s.commits.len() - 1
+        sel = if s.log_sel > max { max } else { s.log_sel }
+    }
+    let items: Vec<MenuItem> = [
+        act_item("s", "with descendants", "-s", 1),
+        act_item("b", "whole branch", "-b", 2),
+        act_item("e", "skip emptied", "--skip-emptied", 4),
+        act_item("A", "insert after target", "-A", 8),
+        act_item("B", "insert before target", "-B", 16),
+    ]
+    open_picker(mut s, Purpose.Rebase, title, sel, move items, move revs)
+}
+
+priv fn act_open_abandon(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let title = if revs.len() == 1 { "Abandon ${act_short(revs[0])}?" } else { "Abandon ${revs.len()} revisions?" }
+    let immutable = act_any_immutable(s, revs)
+    let body = if immutable {
+        if revs.len() == 1 {
+            "This revision is immutable; --ignore-immutable will be passed."
+        } else {
+            "Some revisions are immutable; --ignore-immutable will be passed."
+        }
+    } else {
+        ""
+    }
+    open_confirm(mut s, Purpose.Abandon, title, body, move revs)
+}
+
+priv fn act_open_bookmark_set(mut s: State) {
+    let revs = s.target_revs()
+    if revs.len() == 0 { return }
+    let rev = revs[0].clone()
+    let title = "Set bookmark on ${act_short(rev)}"
+    let items: Vec<MenuItem> = []
+    for b in s.bookmarks {
+        if b.remote.is_empty() {
+            let short = if !b.change_short.is_empty() { b.change_short.clone() } else { act_short(b.change_id) }
+            items.push(act_item("", b.name.clone(), short, 0))
+        }
+    }
+    open_choose(mut s, Purpose.BookmarkSet, title, "", move items, [rev])
+}
+
+priv fn act_open_discard_file(mut s: State) {
+    if s.file_sel >= s.files.len() { return }
+    let path = s.files[s.file_sel].path.clone()
+    let rev = s.files_rev.clone()
+    if rev.is_empty() { return }
+    open_confirm(mut s, Purpose.DiscardFile, "Discard changes to ${path}?", "", [rev, path])
+}
+
+priv fn act_open_op_restore(mut s: State) {
+    if s.op_sel >= s.ops.len() { return }
+    let id = s.ops[s.op_sel].id.clone()
+    if id.is_empty() { return }
+    let body = if s.ops[s.op_sel].lines.len() > 0 { s.ops[s.op_sel].lines[0].s.clone() } else { "" }
+    open_confirm(mut s, Purpose.OpRestore, "Restore to this operation?", body, [id])
+}
+
+priv fn act_open_bookmark_create(mut s: State) {
+    open_input(mut s, Purpose.BookmarkCreate, "Create bookmark", "On the working copy revision", "", false, [])
+}
+
+priv fn act_open_bookmark_rename(mut s: State) {
+    if s.bookmark_sel >= s.bookmarks.len() { return }
+    let b = s.bookmarks[s.bookmark_sel].clone()
+    if !b.remote.is_empty() {
+        s.set_notice("Only local bookmarks can be renamed", true)
+        return
+    }
+    let old = b.name.clone()
+    open_input(mut s, Purpose.BookmarkRename, "Rename bookmark", "", old.clone(), false, [old])
+}
+
+priv fn act_open_bookmark_delete(mut s: State) {
+    if s.bookmark_sel >= s.bookmarks.len() { return }
+    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+    open_confirm(mut s, Purpose.BookmarkDelete, "Delete bookmark ${name}?", "", [name])
+}
+
+priv fn act_open_bookmark_forget(mut s: State) {
+    if s.bookmark_sel >= s.bookmarks.len() { return }
+    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+    let body = "Forgetting also drops the remote tracking, so the bookmark is not deleted on the next push."
+    open_confirm(mut s, Purpose.BookmarkForget, "Forget bookmark ${name}?", body, [name])
+}
+
+priv fn act_open_bookmark_move(mut s: State) {
+    if s.bookmark_sel >= s.bookmarks.len() { return }
+    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+    let title = "Move ${name} to"
+    let sel: u64 = 0
+    if s.commits.len() > 0 {
+        let max = s.commits.len() - 1
+        sel = if s.log_sel > max { max } else { s.log_sel }
+    }
+    let items: Vec<MenuItem> = []
+    open_picker(mut s, Purpose.BookmarkMove, title, sel, move items, [name])
+}
+
+priv fn act_open_fetch_menu(mut s: State) {
+    let items: Vec<MenuItem> = [
+        act_item("a", "all remotes", "--all-remotes", 0),
+        act_item("t", "tracked bookmarks only", "--tracked", 1),
+        act_item("d", "default", "", 2),
+    ]
+    open_menu(mut s, Purpose.FetchMenu, "Fetch options", move items, [])
+}
+
+priv fn act_open_push_menu(mut s: State) {
+    let rev = s.selected_rev()
+    let detail = if rev.is_empty() { "-c" } else { "-c ${act_short(rev)}" }
+    let items: Vec<MenuItem> = [
+        act_item("a", "all bookmarks", "--all", 0),
+        act_item("t", "tracked", "--tracked", 1),
+        act_item("d", "deleted", "--deleted", 2),
+        act_item("c", "this change", detail, 3),
+        act_item("n", "dry run", "--dry-run", 4),
+    ]
+    open_menu(mut s, Purpose.PushMenu, "Push options", move items, [rev])
+}
+
+/// Runs `act`: the focused panel gets it first, then the global handlers.
+pub fn perform(mut s: State, act: Act) {
+    let handled = match s.focus {
+        .Log => log_act(mut s, act),
+        .Bookmarks => bookmarks_act(mut s, act),
+        .Detail => detail_act(mut s, act),
+        .CommandLog => command_log_act(mut s, act),
+    }
+    if handled { return }
+    match act {
+        .Quit => s.quit = true,
+        .FocusNext => {
+            if s.focus_mode || s.files_open {
+                s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
+            } else {
+                s.focus = match s.focus {
+                    .Log => Focus.Bookmarks,
+                    .Bookmarks => Focus.Detail,
+                    .Detail => Focus.CommandLog,
+                    .CommandLog => Focus.Log,
+                }
+            }
+        }
+        .FocusPrev => {
+            if s.focus_mode || s.files_open {
+                s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
+            } else {
+                s.focus = match s.focus {
+                    .Log => Focus.CommandLog,
+                    .Bookmarks => Focus.Log,
+                    .Detail => Focus.Bookmarks,
+                    .CommandLog => Focus.Detail,
+                }
+            }
+        }
+        .FocusLog => s.focus = Focus.Log,
+        .FocusBookmarks => {
+            if s.focus_mode { s.focus_mode = false }
+            if s.files_open { s.files_open = false }
+            s.focus = Focus.Bookmarks
+        }
+        .FocusDetail => s.focus = Focus.Detail,
+        .FocusCommandLog => {
+            if s.focus_mode { s.focus_mode = false }
+            if s.files_open { s.files_open = false }
+            s.focus = Focus.CommandLog
+        }
+        .Refresh => s.request_refresh(),
+        .ToggleFocusMode => {
+            s.focus_mode = !s.focus_mode
+            if s.focus_mode && (s.focus == Focus.Bookmarks || s.focus == Focus.CommandLog) {
+                s.focus = Focus.Detail
+            }
+        }
+        .Palette => act_open_palette(mut s),
+        .Search => match s.ctx() {
+            .Revisions => {
+                let prefill = s.revset.clone()
+                open_input(mut s, Purpose.Revset, "Filter revisions", "A jj revset, such as mine() or main..@", prefill, false, [])
+            }
+            .Bookmarks => {
+                let prefill = s.bookmark_filter.clone()
+                open_input(mut s, Purpose.BookmarkFilter, "Filter bookmarks", "", prefill, false, [])
+            }
+            _ => {}
+        },
+        .JjUndo => open_confirm(mut s, Purpose.Undo, "Undo last operation?", "", []),
+        .JjRedo => open_confirm(mut s, Purpose.Redo, "Redo last operation?", "", []),
+        .GitFetch => s.run_op(["git", "fetch"]),
+        .GitFetchMenu => act_open_fetch_menu(mut s),
+        .GitPush => s.run_op(["git", "push"]),
+        .GitPushMenu => act_open_push_menu(mut s),
+        .JjNew => match s.ctx() {
+            .Revisions => {
+                let revs = s.target_revs()
+                if revs.len() > 0 {
+                    let args: Vec<str> = ["new"]
+                    for r in revs { args.push(r.clone()) }
+                    s.run_op(move args)
+                }
+            }
+            .Bookmarks => {
+                if s.bookmark_sel < s.bookmarks.len() {
+                    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+                    let args: Vec<str> = ["new", name]
+                    s.run_op(move args)
+                }
+            }
+            _ => {}
+        },
+        .JjNewMenu => if s.ctx() == Ctx.Revisions { act_open_new_menu(mut s) },
+        .JjEdit => match s.ctx() {
+            .Revisions => {
+                let revs = s.target_revs()
+                if revs.len() == 1 {
+                    let args: Vec<str> = ["edit", revs[0].clone()]
+                    s.run_op(move args)
+                }
+            }
+            .Bookmarks => {
+                if s.bookmark_sel < s.bookmarks.len() {
+                    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+                    let args: Vec<str> = ["edit", name]
+                    s.run_op(move args)
+                }
+            }
+            _ => {}
+        },
+        .JjDescribe => if s.ctx() == Ctx.Revisions { act_open_describe(mut s) },
+        .JjSquash => if s.ctx() == Ctx.Revisions { act_open_squash(mut s) },
+        .JjRebase => if s.ctx() == Ctx.Revisions { act_open_rebase(mut s) },
+        .JjAbandon => if s.ctx() == Ctx.Revisions { act_open_abandon(mut s) },
+        .JjDuplicate => if s.ctx() == Ctx.Revisions {
+            let revs = s.target_revs()
+            if revs.len() > 0 {
+                let args: Vec<str> = ["duplicate"]
+                for r in revs { args.push(r.clone()) }
+                s.run_op(move args)
+            }
+        },
+        .BookmarkSet => if s.ctx() == Ctx.Revisions { act_open_bookmark_set(mut s) },
+        .JjRestore => match s.ctx() {
+            .Files => act_open_discard_file(mut s),
+            .Oplog => act_open_op_restore(mut s),
+            _ => {}
+        },
+        .ToggleDiffStyle => detail_toggle_style(mut s),
+        .ToggleDiffWrap => detail_toggle_wrap(mut s),
+        .BookmarkCreate => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_create(mut s) },
+        .BookmarkRename => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_rename(mut s) },
+        .BookmarkDelete => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_delete(mut s) },
+        .BookmarkForget => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_forget(mut s) },
+        .BookmarkMove => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_move(mut s) },
+        _ => {}
+    }
+}
+
+/// The open modal was confirmed: run what it stands for and close it.
+pub fn modal_submit(mut s: State) {
+    let purpose = s.modal.purpose
+    let text = s.modal.input.text()
+    let sel = s.modal.sel
+    let flags = s.modal.flags
+    let items = s.modal.items.clone()
+    let matches = s.modal.matches.clone()
+    let subject = s.modal.subject.clone()
+    s.close_modal()
+    match purpose {
+        .None => {}
+        .Undo => s.run_op(["undo"]),
+        .Redo => s.run_op(["redo"]),
+        .Describe => {
+            if subject.len() == 0 { return }
+            let rev = subject[0].clone()
+            let msg = text.trim_end()
+            let args: Vec<str> = ["describe", rev, "-m", msg.clone()]
+            s.run_op(move args)
+        }
+        .Revset => {
+            let query = text.trim()
+            s.revset = query.clone()
+            s.request_log()
+        }
+        .BookmarkCreate => {
+            let name = text.trim()
+            if name.is_empty() { return }
+            let args: Vec<str> = ["bookmark", "create", name.clone(), "-r", "@"]
+            s.run_op(move args)
+        }
+        .BookmarkRename => {
+            if subject.len() == 0 { return }
+            let old = subject[0].clone()
+            let new_name = text.trim()
+            if new_name.is_empty() || new_name == old { return }
+            let args: Vec<str> = ["bookmark", "rename", old.clone(), new_name.clone()]
+            s.run_op(move args)
+        }
+        .BookmarkFilter => {
+            let query = text.trim()
+            s.bookmark_filter = query.clone()
+            bookmarks_loaded(mut s)
+        }
+        .Abandon => {
+            if subject.len() == 0 { return }
+            let ignore = act_any_immutable(s, subject)
+            let args: Vec<str> = ["abandon"]
+            for i in 0..subject.len() { args.push(subject[i].clone()) }
+            if ignore { args.push("--ignore-immutable") }
+            s.run_op(move args)
+        }
+        .OpRestore => {
+            if subject.len() == 0 { return }
+            let id = subject[0].clone()
+            let args: Vec<str> = ["op", "restore", id]
+            s.run_op(move args)
+        }
+        .DiscardFile => {
+            if subject.len() < 2 { return }
+            let rev = subject[0].clone()
+            let path = subject[1].clone()
+            let args: Vec<str> = ["restore", "--changes-in", rev, path]
+            s.run_op(move args)
+        }
+        .BookmarkDelete => {
+            if subject.len() == 0 { return }
+            let name = subject[0].clone()
+            let args: Vec<str> = ["bookmark", "delete", name]
+            s.run_op(move args)
+        }
+        .BookmarkForget => {
+            if subject.len() == 0 { return }
+            let name = subject[0].clone()
+            let args: Vec<str> = ["bookmark", "forget", name]
+            s.run_op(move args)
+        }
+        .NewMenu => {
+            let .Some(item) = act_menu_item(items, sel) else { return }
+            let code = item.code
+            let args: Vec<str> = if code == 3 { ["new", "trunk()"] } else { ["new"] }
+            if code != 3 {
+                if code == 0 {
+                    for i in 0..subject.len() { args.push(subject[i].clone()) }
+                } else {
+                    let flag = if code == 1 { "-A" } else { "-B" }
+                    for i in 0..subject.len() {
+                        args.push(flag.clone())
+                        args.push(subject[i].clone())
+                    }
+                }
+            }
+            s.run_op(move args)
+        }
+        .FetchMenu => {
+            let .Some(item) = act_menu_item(items, sel) else { return }
+            let args: Vec<str> = match item.code {
+                0 => ["git", "fetch", "--all-remotes"],
+                1 => ["git", "fetch", "--tracked"],
+                _ => ["git", "fetch"],
+            }
+            s.run_op(move args)
+        }
+        .PushMenu => {
+            let .Some(item) = act_menu_item(items, sel) else { return }
+            let args: Vec<str> = match item.code {
+                0 => ["git", "push", "--all"],
+                1 => ["git", "push", "--tracked"],
+                2 => ["git", "push", "--deleted"],
+                3 => {
+                    if subject.len() == 0 || subject[0].is_empty() { return }
+                    ["git", "push", "-c", subject[0].clone()]
+                }
+                4 => ["git", "push", "--dry-run"],
+                _ => return,
+            }
+            s.run_op(move args)
+        }
+        .Squash => {
+            if sel >= s.commits.len() { return }
+            let target = s.commits[sel].rev()
+            let args: Vec<str> = ["squash"]
+            for i in 0..subject.len() {
+                args.push("--from")
+                args.push(subject[i].clone())
+            }
+            args.push("--into")
+            args.push(target.clone())
+            if (flags & 1) != 0 { args.push("--use-destination-message") }
+            if (flags & 2) != 0 { args.push("--keep-emptied") }
+            s.run_op(move args)
+        }
+        .Rebase => {
+            if sel >= s.commits.len() || subject.len() == 0 { return }
+            let target = s.commits[sel].rev()
+            let args: Vec<str> = ["rebase"]
+            let mode = if (flags & 2) != 0 { "-b" } else if (flags & 1) != 0 { "-s" } else { "-r" }
+            args.push(mode)
+            if subject.len() == 1 {
+                args.push(subject[0].clone())
+            } else {
+                let joined = ""
+                for i in 0..subject.len() {
+                    if i > 0 { joined.push(" | ") }
+                    joined.push(subject[i].clone())
+                }
+                args.push(joined)
+            }
+            let target_flag = if (flags & 16) != 0 { "-B" } else if (flags & 8) != 0 { "-A" } else { "-d" }
+            args.push(target_flag)
+            args.push(target.clone())
+            if (flags & 4) != 0 { args.push("--skip-emptied") }
+            s.run_op(move args)
+        }
+        .BookmarkMove => {
+            if subject.len() == 0 || sel >= s.commits.len() { return }
+            let name = subject[0].clone()
+            let target = s.commits[sel].rev()
+            let args: Vec<str> = ["bookmark", "set", name, "-r", target.clone(), "--allow-backwards"]
+            s.run_op(move args)
+        }
+        .BookmarkSet => {
+            if subject.len() == 0 { return }
+            let rev = subject[0].clone()
+            let name = ""
+            match act_choose_item(items, matches, sel) {
+                .Some(item) => { name = item.label.clone() }
+                .None => { name = text.trim() }
+            }
+            if name.is_empty() { return }
+            let args: Vec<str> = ["bookmark", "set", name.clone(), "-r", rev, "--allow-backwards"]
+            s.run_op(move args)
+        }
+        .Palette => {
+            let .Some(item) = act_choose_item(items, matches, sel) else { return }
+            let idx = item.code.to_u64()
+            let all = commands()
+            if idx < all.len() {
+                let act = all[idx].act
+                perform(mut s, act)
+            }
+        }
+    }
+}
+
+/// A command that changes the repository finished: log it and reload.
+pub fn op_done(mut s: State, move entry: CmdEntry) {
+    if s.busy > 0 { s.busy -= 1 }
+    let ok = entry.ok
+    let command = entry.command.clone()
+    if ok {
+        s.set_notice(command, false)
+    } else {
+        let msg = "command failed"
+        for t in entry.output {
+            let line = t.s.trim()
+            if !line.is_empty() {
+                msg = line.clone()
+                break
+            }
+        }
+        s.set_notice(msg, true)
+    }
+    s.command_log.push(move entry)
+    if s.command_log.len() > 200 {
+        let start = s.command_log.len() - 200
+        let kept: Vec<CmdEntry> = []
+        for i in start..s.command_log.len() {
+            kept.push(s.command_log[i].clone())
+        }
+        s.command_log = kept
+    }
+    command_log_follow(mut s)
+    s.marked.clear()
+    s.visual = false
+    s.request_refresh()
+}

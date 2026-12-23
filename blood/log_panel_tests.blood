@@ -1,0 +1,441 @@
+namespace kajji
+
+priv fn log_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+/// A state with `n` single-line revisions named c0..c(n-1).
+priv fn log_test_state(n: u64) -> State {
+    let s = test_state()
+    s.commits.clear()
+    for i in 0..n {
+        let id = "c${i}"
+        s.commits.push(Commit {
+            change_id: id.clone(),
+            commit_id: id.clone(),
+            description: "r${i}",
+            lines: [text_plain("rev ${i}")],
+        })
+    }
+    s
+}
+
+priv fn log_files_state() -> State {
+    let s = test_state()
+    s.files_open = true
+    s.files_rev = "aaaa"
+    s.files = [
+        FileChange { path: "src/a.blood", status: FileStatus.Modified },
+        FileChange { path: "src/b.blood", status: FileStatus.Added },
+        FileChange { path: "README.md", status: FileStatus.Deleted },
+    ]
+    s.layout = layout_compute(100, 30, s)
+    s
+}
+
+test "revision navigation selects and clamps at both ends" {
+    let s = log_test_state(4)
+    s.layout = layout_compute(100, 30, s)
+    assert log_act(mut s, Act.NavUp)
+    assert s.log_sel == 0
+    assert log_act(mut s, Act.NavDown)
+    assert s.log_sel == 1
+    assert s.detail_rev == "c1"
+    assert log_act(mut s, Act.NavBottom)
+    assert s.log_sel == 3
+    assert log_act(mut s, Act.NavDown)
+    assert s.log_sel == 3
+    assert log_act(mut s, Act.NavTop)
+    assert s.log_sel == 0
+    assert log_act(mut s, Act.NavUp)
+    assert s.log_sel == 0
+}
+
+test "page moves move by half the panel height" {
+    let s = log_test_state(20)
+    s.layout = layout_compute(80, 10, s)
+    let h = if s.layout.log.h > 1 { s.layout.log.h.to_u64() - 1 } else { 0 }
+    let step = if h / 2 > 0 { h / 2 } else { 1 }
+    assert log_act(mut s, Act.PageDown)
+    assert s.log_sel == step
+    assert log_act(mut s, Act.PageDown)
+    assert s.log_sel == step * 2
+    assert log_act(mut s, Act.PageUp)
+    assert s.log_sel == step
+    assert log_act(mut s, Act.PageUp)
+    assert s.log_sel == 0
+}
+
+test "log_top follows the selection in a short panel" {
+    let s = log_test_state(12)
+    s.layout = layout_compute(80, 10, s)
+    let h = if s.layout.log.h > 1 { s.layout.log.h.to_u64() - 1 } else { 0 }
+    assert h > 0 && h < 12
+    assert s.log_top == 0
+    assert log_act(mut s, Act.NavBottom)
+    assert s.log_sel == 11
+    assert s.log_top == 12 - h
+    assert log_act(mut s, Act.NavTop)
+    assert s.log_sel == 0
+    assert s.log_top == 0
+}
+
+test "a multi-line selected commit stays fully visible" {
+    let s = log_test_state(0)
+    let lines: Vec<Text> = [text_plain("first line"), text_plain("second line")]
+    for i in 0..8 {
+        let id = "m${i}"
+        s.commits.push(Commit {
+            change_id: id.clone(),
+            commit_id: id.clone(),
+            lines: lines.clone(),
+        })
+    }
+    s.layout = layout_compute(80, 10, s)
+    let h = if s.layout.log.h > 1 { s.layout.log.h.to_u64() - 1 } else { 0 }
+    assert h > 2
+    assert log_act(mut s, Act.NavBottom)
+    assert s.log_sel == 7
+    let first = 7 * 2
+    let last = first + 2
+    assert s.log_top <= first
+    assert last <= s.log_top + h
+}
+
+test "visual mode marks the selected range" {
+    let s = log_test_state(5)
+    s.layout = layout_compute(100, 30, s)
+    assert log_act(mut s, Act.Visual)
+    assert s.visual
+    assert s.visual_anchor == 0
+    assert s.marked.len() == 1
+    assert s.marked[0] == "c0"
+    assert log_act(mut s, Act.NavDown)
+    assert log_act(mut s, Act.NavDown)
+    assert s.log_sel == 2
+    assert s.marked.len() == 3
+    assert s.marked[0] == "c0"
+    assert s.marked[1] == "c1"
+    assert s.marked[2] == "c2"
+    assert log_act(mut s, Act.Visual)
+    assert !s.visual
+    assert s.marked.len() == 3
+    assert log_act(mut s, Act.NavUp)
+    assert s.log_sel == 1
+    assert s.marked.len() == 3
+    assert log_act(mut s, Act.Visual)
+    assert s.visual_anchor == 1
+    assert s.marked.len() == 1
+    assert s.marked[0] == "c1"
+    assert log_act(mut s, Act.NavUp)
+    assert s.log_sel == 0
+    assert s.marked.len() == 2
+    assert s.marked[0] == "c0"
+    assert s.marked[1] == "c1"
+}
+
+test "select toggle adds, removes, and moves down" {
+    let s = log_test_state(4)
+    s.layout = layout_compute(100, 30, s)
+    assert log_act(mut s, Act.SelectToggle)
+    assert s.log_sel == 1
+    assert s.marked.len() == 1
+    assert s.marked[0] == "c0"
+    assert log_act(mut s, Act.SelectToggle)
+    assert s.log_sel == 2
+    assert s.marked.len() == 2
+    assert s.marked[1] == "c1"
+    assert log_act(mut s, Act.NavUp)
+    assert s.log_sel == 1
+    assert log_act(mut s, Act.SelectToggle)
+    assert s.log_sel == 2
+    assert s.marked.len() == 1
+    assert s.marked[0] == "c0"
+}
+
+test "enter opens files and queues a files request" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    assert log_act(mut s, Act.Enter)
+    assert s.files_open
+    assert s.files_rev == "aaaa"
+    assert s.files.len() == 0
+    assert s.file_sel == 0
+    assert s.file_top == 0
+    let got = false
+    for r in s.outbox {
+        match r {
+            .Files { rev } => {
+                assert rev == "aaaa"
+                got = true
+            }
+            _ => {}
+        }
+    }
+    assert got
+    assert log_act(mut s, Act.Escape)
+    assert !s.files_open
+    assert s.files.len() == 0
+}
+
+test "escape clears marks then the revset" {
+    let s = log_test_state(3)
+    s.layout = layout_compute(100, 30, s)
+    assert !log_act(mut s, Act.Escape)
+    assert log_act(mut s, Act.Visual)
+    assert s.visual && s.marked.len() == 1
+    assert log_act(mut s, Act.Escape)
+    assert !s.visual
+    assert s.marked.len() == 0
+    s.revset = "::@"
+    assert log_act(mut s, Act.Escape)
+    assert s.revset.is_empty()
+    assert s.outbox.len() == 1
+    assert s.log_loading
+}
+
+test "tabs switch between revisions and oplog" {
+    let s = log_test_state(3)
+    s.layout = layout_compute(100, 30, s)
+    assert s.log_tab == LogTab.Revisions
+    assert log_act(mut s, Act.NextTab)
+    assert s.log_tab == LogTab.Oplog
+    assert log_act(mut s, Act.NextTab)
+    assert s.log_tab == LogTab.Revisions
+    assert log_act(mut s, Act.PrevTab)
+    assert s.log_tab == LogTab.Oplog
+    assert log_act(mut s, Act.PrevTab)
+    assert s.log_tab == LogTab.Revisions
+}
+
+test "oplog navigation selects and clamps" {
+    let s = log_test_state(2)
+    s.ops = [
+        OpEntry { id: "o0", lines: [text_plain("op 0")] },
+        OpEntry { id: "o1", lines: [text_plain("op 1")] },
+    ]
+    s.log_tab = LogTab.Oplog
+    s.layout = layout_compute(100, 30, s)
+    assert log_act(mut s, Act.NavDown)
+    assert s.op_sel == 1
+    assert log_act(mut s, Act.NavDown)
+    assert s.op_sel == 1
+    assert log_act(mut s, Act.NavUp)
+    assert s.op_sel == 0
+    assert log_act(mut s, Act.NavBottom)
+    assert s.op_sel == 1
+    assert log_act(mut s, Act.NavTop)
+    assert s.op_sel == 0
+    assert !log_act(mut s, Act.JjRestore)
+    assert log_act(mut s, Act.NextTab)
+    assert s.log_tab == LogTab.Revisions
+}
+
+test "files navigation skips folder rows and clamps" {
+    let s = log_files_state()
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 1
+    assert s.detail_path == "src/b.blood"
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 2
+    assert s.detail_path == "README.md"
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 2
+    assert log_act(mut s, Act.NavUp)
+    assert s.file_sel == 1
+    assert log_act(mut s, Act.NavUp)
+    assert s.file_sel == 0
+    assert log_act(mut s, Act.NavUp)
+    assert s.file_sel == 0
+    assert log_act(mut s, Act.NavBottom)
+    assert s.file_sel == 2
+    assert log_act(mut s, Act.NavTop)
+    assert s.file_sel == 0
+}
+
+test "enter on a file collapses its folder and expands it again" {
+    let s = log_files_state()
+    s.file_sel = 1
+    assert log_act(mut s, Act.Enter)
+    assert s.collapsed.len() == 1
+    assert s.collapsed[0] == "src"
+    assert s.file_sel == 0
+    assert log_act(mut s, Act.Enter)
+    assert s.collapsed.len() == 0
+    assert s.file_sel == 0
+}
+
+test "toggle file tree switches to flat mode" {
+    let s = log_files_state()
+    s.file_sel = 2
+    assert s.file_tree
+    assert log_act(mut s, Act.ToggleFileTree)
+    assert !s.file_tree
+    assert log_act(mut s, Act.NavTop)
+    assert s.file_sel == 2
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 0
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 1
+    assert log_act(mut s, Act.ToggleFileTree)
+    assert s.file_tree
+}
+
+test "escape closes the files view" {
+    let s = log_files_state()
+    assert log_act(mut s, Act.Escape)
+    assert !s.files_open
+    assert s.files.len() == 0
+}
+
+test "wheel scrolls three lines without moving the selection" {
+    let s = log_test_state(30)
+    s.layout = layout_compute(80, 10, s)
+    assert log_act(mut s, Act.NavDown)
+    assert s.log_sel == 1
+    assert s.log_top == 0
+    log_wheel(mut s, true)
+    assert s.log_sel == 1
+    assert s.log_top == 3
+    log_wheel(mut s, true)
+    assert s.log_sel == 1
+    assert s.log_top == 6
+    log_wheel(mut s, false)
+    assert s.log_sel == 1
+    assert s.log_top == 3
+}
+
+test "log_loaded clamps selections, offsets and marks" {
+    let s = log_test_state(3)
+    s.layout = layout_compute(80, 10, s)
+    s.log_sel = 99
+    s.ops = [OpEntry { id: "o0", lines: [text_plain("op 0")] }]
+    s.op_sel = 99
+    s.files = [FileChange { path: "x.txt", status: FileStatus.Modified }]
+    s.file_sel = 99
+    s.marked = ["c0", "gone"]
+    s.visual = true
+    s.visual_anchor = 99
+    log_loaded(mut s)
+    assert s.log_sel == 2
+    assert s.op_sel == 0
+    assert s.file_sel == 0
+    assert s.marked.len() == 1
+    assert s.marked[0] == "c0"
+    assert s.visual_anchor == 2
+    assert s.detail_rev == "c2"
+}
+
+test "keys route to log actions" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let _ = app_event(mut s, log_test_key('j', 0), b"")
+    assert s.log_sel == 1
+    let _ = app_event(mut s, log_test_key(terminal.KEY_DOWN, 0), b"")
+    assert s.log_sel == 1
+    let _ = app_event(mut s, log_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.files_open
+    let _ = app_event(mut s, log_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert !s.files_open
+    let _ = app_event(mut s, log_test_key(']', 0), b"")
+    assert s.log_tab == LogTab.Oplog
+}
+
+test "draws revisions, loading, empty, error and revset footer" {
+    let s = log_test_state(2)
+    let app = tui.TestApp.new<Msg>(70, 12)
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.row(0).contains("1 Revisions Oplog")
+    assert app.contains("rev 0")
+    assert app.contains("rev 1")
+    assert !app.contains("No revisions")
+    assert app.ansi_str().contains("48;2;50;50;100")
+    s.revset = "::@"
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("::@")
+    s.revset = ""
+    s.commits.clear()
+    s.log_loading = true
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("Loading…")
+    s.log_loading = false
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("No revisions")
+    s.log_error = "bad revset"
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("bad revset")
+}
+
+test "unfocused selection and marked revisions use the element background" {
+    let s = log_test_state(2)
+    s.focus = Focus.Detail
+    let app = tui.TestApp.new<Msg>(70, 12)
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.ansi_str().contains("48;2;30;30;30")
+    s.focus = Focus.Log
+    s.marked = ["c1"]
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.ansi_str().contains("48;2;30;30;30")
+}
+
+test "draws the title markers for visual mode and marks" {
+    let s = log_test_state(2)
+    s.visual = true
+    s.marked = ["c0"]
+    let app = tui.TestApp.new<Msg>(90, 12)
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 90, h: 12 }) }
+    assert app.row(0).contains("VISUAL")
+    assert app.row(0).contains("1 selected")
+}
+
+test "draws the oplog view" {
+    let s = log_test_state(1)
+    s.log_tab = LogTab.Oplog
+    s.ops = [
+        OpEntry { id: "op1", lines: [text_plain("operation one")] },
+        OpEntry { id: "op2", lines: [text_plain("operation two")] },
+    ]
+    let app = tui.TestApp.new<Msg>(70, 12)
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.row(0).contains("1 Revisions Oplog")
+    assert app.contains("operation one")
+    assert app.contains("operation two")
+    s.ops.clear()
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("No operations")
+}
+
+test "draws files in tree, collapsed and flat modes" {
+    let s = test_state()
+    s.files_open = true
+    s.files_rev = "aaaa"
+    s.files = [
+        FileChange { path: "src/main.blood", status: FileStatus.Added },
+        FileChange { path: "src/lib.blood", status: FileStatus.Modified },
+        FileChange { path: "README.md", status: FileStatus.Deleted },
+    ]
+    let app = tui.TestApp.new<Msg>(70, 12)
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.row(0).contains("1 Files")
+    assert app.row(0).contains("aaaa")
+    assert !app.row(0).contains("Revisions")
+    assert app.contains("▾ src/")
+    assert app.contains("M lib.blood")
+    assert app.contains("A main.blood")
+    assert app.contains("D README.md")
+    assert app.ansi_str().contains("48;2;50;50;100")
+    s.collapsed = ["src"]
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("▸ src/")
+    assert !app.contains("main.blood")
+    assert app.contains("README.md")
+    s.collapsed = []
+    s.file_tree = false
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("src/main.blood")
+    assert app.contains("src/lib.blood")
+    assert app.contains("README.md")
+    s.files.clear()
+    app.draw { mut v => log_draw(s, mut v, Rect { x: 0, y: 0, w: 70, h: 12 }) }
+    assert app.contains("No files")
+}

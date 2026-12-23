@@ -1,0 +1,739 @@
+/// Panel 3: the selected revision and its diff.
+namespace kajji
+
+// ---------------------------------------------------------------------------
+// Text building helpers
+// ---------------------------------------------------------------------------
+
+priv struct DetailText {
+    s: str = ""
+    spans: Vec<Span> = []
+}
+
+priv fn detail_text_new() -> DetailText {
+    DetailText { s: "", spans: [] }
+}
+
+priv fn detail_text_push(mut b: DetailText, text: str, fg: tui.Color, bg: tui.Color, attrs: u16) {
+    if text.is_empty() { return }
+    let off = b.s.len().to_u32()
+    let len = text.len().to_u32()
+    b.s.push(text)
+    let n = b.spans.len()
+    if n > 0 {
+        let last = b.spans[n - 1]
+        if last.off + last.len == off && last.fg == fg && last.bg == bg && last.attrs == attrs {
+            b.spans[n - 1] = Span { off: last.off, len: last.len + len, fg, bg, attrs }
+            return
+        }
+    }
+    b.spans.push(Span { off, len, fg, bg, attrs })
+}
+
+priv fn detail_text_append(mut b: DetailText, t: Text) {
+    for sp in t.spans {
+        let a = sp.off.to_u64()
+        let e = a + sp.len.to_u64()
+        if e <= t.s.len() && a < e {
+            let part: view str = t.s[a..e]
+            detail_text_push(mut b, part, sp.fg, sp.bg, sp.attrs)
+        }
+    }
+}
+
+priv fn detail_utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 }
+    else if (b & 0xE0) == 0xC0 { 2 }
+    else if (b & 0xF0) == 0xE0 { 3 }
+    else if (b & 0xF8) == 0xF0 { 4 }
+    else { 1 }
+}
+
+/// Drops the first `from_col` cells of `t`, keeping at most `max_cols` cells (0 = unlimited).
+priv fn detail_text_slice_cols(t: Text, from_col: u64, max_cols: u64) -> Text {
+    if max_cols == 0 { return ansi_text_slice(t, from_col) }
+    let out = detail_text_new()
+    if t.s.is_empty() || t.spans.len() == 0 {
+        return Text { s: out.s, spans: out.spans }
+    }
+    let n = t.s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    let si: u64 = 0
+    while i < n {
+        let blen = detail_utf8_len(t.s.byte(i))
+        let j = std.num.min<u64>(i + blen, n)
+        let piece: view str = t.s[i..j]
+        let w = piece.str_width()
+        let end_col = col + w
+        if max_cols > 0 && end_col > from_col + max_cols { break }
+        if col >= from_col {
+            while si + 1 < t.spans.len() && t.spans[si].off.to_u64() + t.spans[si].len.to_u64() <= i {
+                si += 1
+            }
+            let sp = t.spans[si]
+            detail_text_push(mut out, piece, sp.fg, sp.bg, sp.attrs)
+        }
+        col = end_col
+        i = j
+    }
+    Text { s: out.s, spans: out.spans }
+}
+
+pub fn detail_tone_color(pal: Palette, tone: syntax.Tone) -> tui.Color {
+    match tone {
+        .Keyword => pal.warning,
+        .StringLit => pal.success,
+        .Comment => pal.text_muted,
+        .Number => pal.highlight,
+        .Type => pal.accent,
+        .Function => pal.accent,
+        _ => pal.text,
+    }
+}
+
+/// Extension mapping from `diffparse.blood`.
+priv fn detail_path_lang(path: str) -> str {
+    diff_lang_for_path(path)
+}
+
+priv struct DetailLexLine {
+    spans: Vec<syntax.Span> = []
+}
+
+priv struct DetailLexCache {
+    active: bool = false
+    file: u32 = 0
+    hunk: u32 = 0
+    lang: str = ""
+    lexer: syntax.Lexer
+    next: u64 = 0
+    lines: Vec<DetailLexLine> = []
+}
+
+priv fn detail_lex_new() -> DetailLexCache {
+    DetailLexCache { lexer: syntax.start("") }
+}
+
+priv fn detail_line_tokens(mut c: DetailLexCache, d: Detail, file: u32, hunk: u32, line: u64) -> Vec<syntax.Span> {
+    let fi = file.to_u64()
+    let hi = hunk.to_u64()
+    if fi >= d.files.len() || hi >= d.files[fi].hunks.len() { return [] }
+    let lang = detail_path_lang(d.files[fi].path)
+    if !c.active || c.file != file || c.hunk != hunk || c.lang != lang {
+        c.active = true
+        c.file = file
+        c.hunk = hunk
+        c.lang = lang.clone()
+        c.lexer = syntax.start(lang)
+        c.next = 0
+        c.lines.clear()
+    }
+    let n = d.files[fi].hunks[hi].lines.len()
+    while c.next <= line && c.next < n {
+        let li = c.next
+        let out: Vec<syntax.Span> = []
+        syntax.lex_line(mut c.lexer, d.files[fi].hunks[hi].lines[li].text, mut out)
+        c.lines.push(DetailLexLine { spans: out })
+        c.next += 1
+    }
+    if line < c.lines.len() { c.lines[line].spans.clone() } else { [] }
+}
+
+/// Builds the visible slice of one line's text with syntax colors and emphasis background.
+priv fn detail_visible_text(
+    line: DiffLine,
+    tokens: Vec<syntax.Span>,
+    pal: Palette,
+    base_fg: tui.Color,
+    base_bg: tui.Color,
+    emph_bg: tui.Color,
+    from_col: u64,
+    max_cols: u64,
+) -> Text {
+    let out = detail_text_new()
+    let n = line.text.len()
+    if n == 0 { return Text { s: out.s, spans: out.spans } }
+    let emph_a = line.emph_off.to_u64()
+    let emph_b = emph_a + line.emph_len.to_u64()
+    let i: u64 = 0
+    let col: u64 = 0
+    let ti: u64 = 0
+    while i < n {
+        let blen = detail_utf8_len(line.text.byte(i))
+        let j = std.num.min<u64>(i + blen, n)
+        let piece: view str = line.text[i..j]
+        let w = piece.str_width()
+        let end_col = col + w
+        if max_cols > 0 && end_col > from_col + max_cols { break }
+        if col >= from_col {
+            while ti < tokens.len() && tokens[ti].end <= i { ti += 1 }
+            let fg = if ti < tokens.len() && tokens[ti].start <= i && i < tokens[ti].end {
+                detail_tone_color(pal, tokens[ti].tone)
+            } else {
+                base_fg
+            }
+            let bg = if line.emph_len > 0 && i >= emph_a && i < emph_b {
+                emph_bg
+            } else {
+                base_bg
+            }
+            detail_text_push(mut out, piece, fg, bg, 0)
+        }
+        col = end_col
+        i = j
+    }
+    Text { s: out.s, spans: out.spans }
+}
+
+// ---------------------------------------------------------------------------
+// Row geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn detail_panel_height(r: Rect) -> u64 {
+    if r.h > 1 { r.h.to_u64() - 1 } else { 0 }
+}
+
+priv fn detail_content_width(r: Rect) -> u64 {
+    if r.w > 1 { r.w.to_u64() - 1 } else { 0 }
+}
+
+priv fn detail_first_chars(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let cut = n
+    while cut > 0 && !std.text.is_char_boundary(s, cut) { cut -= 1 }
+    let part: view str = s[0..cut]
+    part.clone()
+}
+
+priv fn detail_padded_num(num: u32, width: u64) -> str {
+    let raw = "${num}"
+    let pad = if width > raw.len() { width - raw.len() } else { 0 }
+    let out = std.text.repeat(" ", pad)
+    out.push(raw)
+    out
+}
+
+priv fn detail_blank_num(width: u64) -> str {
+    std.text.repeat(" ", width)
+}
+
+priv fn detail_line_bg(pal: Palette, kind: LineKind) -> tui.Color {
+    match kind {
+        .Add => pal.diff_add_background,
+        .Del => pal.diff_del_background,
+        .Context => pal.background,
+    }
+}
+
+priv fn detail_line_emph_bg(pal: Palette, kind: LineKind) -> tui.Color {
+    match kind {
+        .Del => pal.diff_del_emphasis,
+        _ => pal.diff_add_emphasis,
+    }
+}
+
+priv fn detail_line_bar_char(kind: LineKind) -> str {
+    match kind {
+        .Add => "▌",
+        .Del => "▌",
+        .Context => " ",
+    }
+}
+
+priv fn detail_line_bar_color(pal: Palette, kind: LineKind) -> tui.Color {
+    match kind {
+        .Add => pal.diff_add_text,
+        .Del => pal.diff_del_text,
+        .Context => pal.text,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing rows
+// ---------------------------------------------------------------------------
+
+priv fn detail_draw_header_id(mut v: tui.View<Msg>, s: State) {
+    let b = detail_text_new()
+    let bg = s.pal.background
+    detail_text_push(mut b, detail_first_chars(s.detail.change_id, 8), s.pal.brand, bg, ui.tokens.ATTR_BOLD)
+    if !s.detail.timestamp.is_empty() {
+        detail_text_push(mut b, " ", s.pal.text, bg, 0)
+        detail_text_push(mut b, s.detail.timestamp, s.pal.text, bg, 0)
+    }
+    for i in 0..s.detail.bookmarks.len() {
+        detail_text_push(mut b, " ", s.pal.accent, bg, 0)
+        detail_text_push(mut b, s.detail.bookmarks[i], s.pal.accent, bg, 0)
+    }
+    if !s.detail.commit_id.is_empty() {
+        detail_text_push(mut b, " ", s.pal.text, bg, 0)
+        detail_text_push(mut b, detail_first_chars(s.detail.commit_id, 8), s.pal.text_muted, bg, 0)
+    }
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_header_author(mut v: tui.View<Msg>, s: State) {
+    let b = detail_text_new()
+    let bg = s.pal.background
+    detail_text_push(mut b, "Author: ", s.pal.text_muted, bg, 0)
+    detail_text_push(mut b, s.detail.author, s.pal.accent, bg, 0)
+    detail_text_push(mut b, " <", s.pal.accent, bg, 0)
+    detail_text_push(mut b, s.detail.email, s.pal.accent, bg, 0)
+    detail_text_push(mut b, ">", s.pal.accent, bg, 0)
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_description_line(d: Detail, idx: u64) -> str {
+    if d.description.is_empty() { return "(no description set)" }
+    let lines = d.description.lines()
+    if idx < lines.len() { lines[idx].clone() } else { "" }
+}
+
+priv fn detail_draw_description(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
+    let placeholder = s.detail.description.is_empty()
+    let text = detail_description_line(s.detail, row.index.to_u64())
+    let fg = if placeholder { s.pal.text_muted } else { s.pal.text }
+    let bg = s.pal.background
+    let room = if width > 4 { width - 4 } else { 1 }
+    let from = if s.diff_wrap { row.part.to_u64() * room } else { 0 }
+    let max = if s.diff_wrap { room } else { 0 }
+    let src = text_colored(text, fg)
+    let vis = detail_text_slice_cols(src, from, max)
+    let b = detail_text_new()
+    detail_text_push(mut b, "    ", fg, bg, 0)
+    detail_text_append(mut b, vis)
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: fg,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_rule(mut v: tui.View<Msg>, s: State, width: u64) {
+    let n = if width > 0 { width } else { 1 }
+    let rule = std.text.repeat("─", n)
+    v.text(rule, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text_muted,
+        background: s.pal.background,
+    })
+}
+
+priv fn detail_draw_gap(mut v: tui.View<Msg>, s: State, width: u64) {
+    let n = if width > 0 { width } else { 1 }
+    let gap = std.text.repeat("╱", n)
+    v.text(gap, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text_muted,
+        background: s.pal.background,
+    })
+}
+
+priv fn detail_status_color(pal: Palette, status: FileStatus) -> tui.Color {
+    match status {
+        .Added => pal.success,
+        .Deleted => pal.error,
+        .Modified => pal.warning,
+        .Renamed => pal.info,
+        .Copied => pal.info,
+    }
+}
+
+priv fn detail_draw_file_header(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
+    let fi = row.file.to_u64()
+    if fi >= s.detail.files.len() { return }
+    let bg = s.pal.background
+    let status_color = detail_status_color(s.pal, s.detail.files[fi].status)
+    let path_text: str = if !s.detail.files[fi].old_path.is_empty() {
+        "${s.detail.files[fi].old_path} → ${s.detail.files[fi].path}"
+    } else {
+        s.detail.files[fi].path.clone()
+    }
+    let adds = s.detail.files[fi].adds
+    let dels = s.detail.files[fi].dels
+    let adds_s: str = if adds > 0 { "+${adds}" } else { "" }
+    let dels_s: str = if dels > 0 { "-${dels}" } else { "" }
+    let sep_s: str = if adds > 0 && dels > 0 { " " } else { "" }
+    let used = 2 + path_text.str_width() + adds_s.str_width() + sep_s.str_width() + dels_s.str_width()
+    let fill_n = if width > used { width - used } else { 0 }
+
+    let b = detail_text_new()
+    detail_text_push(mut b, "▌ ", status_color, bg, 0)
+    detail_text_push(mut b, path_text, s.pal.text, bg, ui.tokens.ATTR_BOLD)
+    detail_text_push(mut b, std.text.repeat("─", fill_n), s.pal.text_muted, bg, 0)
+    if adds > 0 {
+        detail_text_push(mut b, adds_s, s.pal.diff_add_text, bg, 0)
+    }
+    if adds > 0 && dels > 0 {
+        detail_text_push(mut b, sep_s, s.pal.text, bg, 0)
+    }
+    if dels > 0 {
+        detail_text_push(mut b, dels_s, s.pal.diff_del_text, bg, 0)
+    }
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_note(mut v: tui.View<Msg>, s: State, row: DetailRow) {
+    let fi = row.file.to_u64()
+    if fi >= s.detail.files.len() { return }
+    let msg: str = if s.detail.files[fi].binary {
+        "  Binary file"
+    } else if !s.detail.files[fi].old_path.is_empty() {
+        "  Renamed from ${s.detail.files[fi].old_path}"
+    } else {
+        "  No changes"
+    }
+    v.text_untrusted(msg, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text_muted,
+        background: s.pal.background,
+    })
+}
+
+priv fn detail_draw_line_unified(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64, mut cache: DetailLexCache) {
+    let fi = row.file.to_u64()
+    let hi = row.hunk.to_u64()
+    let li = row.line.to_u64()
+    if fi >= s.detail.files.len()
+        || hi >= s.detail.files[fi].hunks.len()
+        || li >= s.detail.files[fi].hunks[hi].lines.len() {
+        return
+    }
+    let kind = s.detail.files[fi].hunks[hi].lines[li].kind
+    let num_w = detail_file_num_width(s.detail.files[fi])
+    let room = if width > num_w + 5 { width - num_w - 5 } else { 1 }
+    let row_bg = detail_line_bg(s.pal, kind)
+    let emph_bg = detail_line_emph_bg(s.pal, kind)
+
+    let b = detail_text_new()
+    detail_text_push(mut b, detail_line_bar_char(kind), detail_line_bar_color(s.pal, kind), row_bg, 0)
+    detail_text_push(mut b, " ", s.pal.diff_line_number, row_bg, 0)
+    let num_text: str = if row.part > 0 {
+        detail_blank_num(num_w)
+    } else {
+        let n = if kind == LineKind.Del {
+            s.detail.files[fi].hunks[hi].lines[li].old_no
+        } else {
+            s.detail.files[fi].hunks[hi].lines[li].new_no
+        }
+        detail_padded_num(n, num_w)
+    }
+    detail_text_push(mut b, num_text, s.pal.diff_line_number, row_bg, 0)
+    detail_text_push(mut b, " │ ", s.pal.text_muted, row_bg, 0)
+
+    let tokens = detail_line_tokens(mut cache, s.detail, row.file, row.hunk, li)
+    let from = if s.diff_wrap { row.part.to_u64() * room } else { s.detail_x }
+    let vt = detail_visible_text(
+        s.detail.files[fi].hunks[hi].lines[li],
+        tokens,
+        s.pal,
+        s.pal.text,
+        row_bg,
+        emph_bg,
+        from,
+        room,
+    )
+    detail_text_append(mut b, vt)
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: row_bg,
+    })
+}
+
+priv fn detail_side_text(
+    s: State,
+    file_i: u64,
+    hunk_i: u64,
+    line_i: u64,
+    has_line: bool,
+    is_left: bool,
+    num_w: u64,
+    side_w: u64,
+    room: u64,
+    part: u32,
+    mut cache: DetailLexCache,
+) -> Text {
+    let b = detail_text_new()
+    if !has_line {
+        detail_text_push(mut b, std.text.repeat(" ", side_w), s.pal.text_muted, s.pal.background, 0)
+        return Text { s: b.s, spans: b.spans }
+    }
+    let kind = s.detail.files[file_i].hunks[hunk_i].lines[line_i].kind
+    let row_bg = detail_line_bg(s.pal, kind)
+    let emph_bg = detail_line_emph_bg(s.pal, kind)
+    detail_text_push(mut b, detail_line_bar_char(kind), detail_line_bar_color(s.pal, kind), row_bg, 0)
+    detail_text_push(mut b, " ", s.pal.diff_line_number, row_bg, 0)
+    let num_text: str = if part > 0 {
+        detail_blank_num(num_w)
+    } else {
+        let n = if is_left {
+            s.detail.files[file_i].hunks[hunk_i].lines[line_i].old_no
+        } else {
+            s.detail.files[file_i].hunks[hunk_i].lines[line_i].new_no
+        }
+        detail_padded_num(n, num_w)
+    }
+    detail_text_push(mut b, num_text, s.pal.diff_line_number, row_bg, 0)
+    detail_text_push(mut b, " │ ", s.pal.text_muted, row_bg, 0)
+
+    let tokens = detail_line_tokens(mut cache, s.detail, file_i.to_u32(), hunk_i.to_u32(), line_i)
+    let from = if s.diff_wrap { part.to_u64() * room } else { s.detail_x }
+    let vt = detail_visible_text(
+        s.detail.files[file_i].hunks[hunk_i].lines[line_i],
+        tokens,
+        s.pal,
+        s.pal.text,
+        row_bg,
+        emph_bg,
+        from,
+        room,
+    )
+    let text_w = vt.s.str_width()
+    detail_text_append(mut b, vt)
+    let used = (num_w + 5) + text_w
+    let pad = if side_w > used { side_w - used } else { 0 }
+    if pad > 0 {
+        detail_text_push(mut b, std.text.repeat(" ", pad), s.pal.text, row_bg, 0)
+    }
+    Text { s: b.s, spans: b.spans }
+}
+
+priv fn detail_draw_line_split(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64, mut cache: DetailLexCache) {
+    let fi = row.file.to_u64()
+    let hi = row.hunk.to_u64()
+    if fi >= s.detail.files.len() || hi >= s.detail.files[fi].hunks.len() { return }
+    let n_lines = s.detail.files[fi].hunks[hi].lines.len()
+    let num_w = detail_file_num_width(s.detail.files[fi])
+    let side_w = detail_split_side_width(width)
+    let room = if side_w > num_w + 5 { side_w - num_w - 5 } else { 1 }
+    let left_has = row.has_left && row.line.to_u64() < n_lines
+    let right_has = row.has_right && row.line_right.to_u64() < n_lines
+
+    let left = detail_side_text(
+        s, fi, hi, row.line.to_u64(), left_has, true, num_w, side_w, room, row.part, mut cache,
+    )
+    let right = detail_side_text(
+        s, fi, hi, row.line_right.to_u64(), right_has, false, num_w, side_w, room, row.part, mut cache,
+    )
+    let total = detail_text_new()
+    detail_text_append(mut total, left)
+    detail_text_push(mut total, " ", s.pal.text, s.pal.background, 0)
+    detail_text_append(mut total, right)
+    let extra = if width > side_w * 2 + 1 { width - side_w * 2 - 1 } else { 0 }
+    if extra > 0 {
+        detail_text_push(mut total, std.text.repeat(" ", extra), s.pal.text, s.pal.background, 0)
+    }
+    kit_text_row(mut v, Text { s: total.s, spans: total.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: s.pal.background,
+    })
+}
+
+priv fn detail_draw_row(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64, mut cache: DetailLexCache) {
+    match row.kind {
+        .HeaderId => detail_draw_header_id(mut v, s),
+        .HeaderAuthor => detail_draw_header_author(mut v, s),
+        .Blank => kit_text_row(mut v, text_plain(" "), tui.TextOptions {
+            width: .Fill,
+            background: s.pal.background,
+        }),
+        .Description => detail_draw_description(mut v, s, row, width),
+        .Stat => {
+            let idx = row.index.to_u64()
+            if idx < s.detail.stat.len() {
+                kit_text_row(mut v, s.detail.stat[idx], tui.TextOptions {
+                    width: .Fill,
+                    foreground: s.pal.text,
+                    background: s.pal.background,
+                })
+            } else {
+                kit_text_row(mut v, text_plain(" "), tui.TextOptions {
+                    width: .Fill,
+                    background: s.pal.background,
+                })
+            }
+        }
+        .Rule => detail_draw_rule(mut v, s, width),
+        .FileHeader => detail_draw_file_header(mut v, s, row, width),
+        .HunkGap => detail_draw_gap(mut v, s, width),
+        .Line => {
+            if s.diff_split {
+                detail_draw_line_split(mut v, s, row, width, mut cache)
+            } else {
+                detail_draw_line_unified(mut v, s, row, width, mut cache)
+            }
+        }
+        .Note => detail_draw_note(mut v, s, row),
+    }
+}
+
+priv fn detail_draw_visible_rows(mut v: tui.View<Msg>, s: State, rows: Vec<DetailRow>, top: u64, height: u64, width: u64) {
+    let cache = detail_lex_new()
+    let end = std.num.min<u64>(rows.len(), top + height)
+    for i in top..end {
+        detail_draw_row(mut v, s, rows[i], width, mut cache)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panel entry points
+// ---------------------------------------------------------------------------
+
+pub fn detail_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
+    v.col_keyed("detail", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        kit_title(mut v, s.pal, "3", ["Detail"], 0, s.focus == Focus.Detail, s.repo_name)
+        let height = detail_panel_height(r)
+        if !s.detail_error.is_empty() {
+            v.text_untrusted(s.detail_error, tui.TextOptions {
+                width: .Fill,
+                foreground: s.pal.error,
+                background: s.pal.background,
+            })
+        } else if s.detail.rev.is_empty() {
+            if s.detail_loading {
+                kit_empty(mut v, s.pal, "Loading…")
+            }
+        } else if height > 0 {
+            let width = detail_content_width(r)
+            let rows = detail_build_rows(s.detail, s.diff_split, s.diff_wrap, width)
+            let total = rows.len()
+            let top = kit_scroll(s.detail_top, 0, total, height)
+            v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+                v.col(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+                    detail_draw_visible_rows(mut v, s, rows, top, height, width)
+                }
+                kit_scrollbar(mut v, s.pal, top, total, height)
+            }
+        }
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.Detail })
+}
+
+priv fn detail_rows_live(s: State) -> Vec<DetailRow> {
+    detail_build_rows(s.detail, s.diff_split, s.diff_wrap, detail_content_width(s.layout.detail))
+}
+
+priv fn detail_clamp_top(mut s: State) {
+    let height = detail_panel_height(s.layout.detail)
+    let rows = detail_rows_live(s)
+    s.detail_top = kit_scroll(s.detail_top, 0, rows.len(), height)
+}
+
+pub fn detail_toggle_style(mut s: State) {
+    s.diff_split = !s.diff_split
+    detail_clamp_top(mut s)
+}
+
+pub fn detail_toggle_wrap(mut s: State) {
+    s.diff_wrap = !s.diff_wrap
+    s.detail_x = 0
+    detail_clamp_top(mut s)
+}
+
+priv fn detail_page_step(height: u64) -> i64 {
+    let step = if height > 0 { std.num.max<u64>(1, height / 2) } else { 1 }
+    step.to_i64()
+}
+
+/// Handles `act` when the detail panel has the focus. False when the panel doesn't handle it.
+pub fn detail_act(mut s: State, act: Act) -> bool {
+    let height = detail_panel_height(s.layout.detail)
+    match act {
+        .NavDown => {
+            let rows = detail_rows_live(s)
+            s.detail_top = kit_scroll(s.detail_top, 1, rows.len(), height)
+            true
+        }
+        .NavUp => {
+            let rows = detail_rows_live(s)
+            s.detail_top = kit_scroll(s.detail_top, -1, rows.len(), height)
+            true
+        }
+        .PageDown => {
+            let rows = detail_rows_live(s)
+            s.detail_top = kit_scroll(s.detail_top, detail_page_step(height), rows.len(), height)
+            true
+        }
+        .PageUp => {
+            let rows = detail_rows_live(s)
+            s.detail_top = kit_scroll(s.detail_top, 0 - detail_page_step(height), rows.len(), height)
+            true
+        }
+        .NavTop => {
+            s.detail_top = 0
+            true
+        }
+        .NavBottom => {
+            let rows = detail_rows_live(s)
+            s.detail_top = if rows.len() > height { rows.len() - height } else { 0 }
+            true
+        }
+        .ScrollLeft => {
+            if !s.diff_wrap {
+                s.detail_x = if s.detail_x > 8 { s.detail_x - 8 } else { 0 }
+            }
+            true
+        }
+        .ScrollRight => {
+            if !s.diff_wrap {
+                s.detail_x += 8
+            }
+            true
+        }
+        .ToggleDiffStyle => {
+            detail_toggle_style(mut s)
+            true
+        }
+        .ToggleDiffWrap => {
+            detail_toggle_wrap(mut s)
+            true
+        }
+        .PrevHunk => {
+            let rows = detail_rows_live(s)
+            s.detail_top = detail_prev_hunk(rows, s.detail_top)
+            true
+        }
+        .NextHunk => {
+            let rows = detail_rows_live(s)
+            s.detail_top = detail_next_hunk(rows, s.detail_top)
+            true
+        }
+        .PrevFile => {
+            let rows = detail_rows_live(s)
+            s.detail_top = detail_prev_file(rows, s.detail_top)
+            true
+        }
+        .NextFile => {
+            let rows = detail_rows_live(s)
+            s.detail_top = detail_next_file(rows, s.detail_top)
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn detail_wheel(mut s: State, down: bool) {
+    let rows = detail_rows_live(s)
+    let height = detail_panel_height(s.layout.detail)
+    let delta: i64 = if down { 3 } else { -3 }
+    s.detail_top = kit_scroll(s.detail_top, delta, rows.len(), height)
+}
+
+/// A new `Detail` arrived.
+pub fn detail_loaded(mut s: State) {
+    detail_clamp_top(mut s)
+}

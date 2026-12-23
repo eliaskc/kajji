@@ -1,0 +1,112 @@
+/// Panel 4: the commands kajji ran and what they printed.
+namespace kajji
+
+pub fn command_log_row_count(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.command_log {
+        n += 1 + e.output.len()
+    }
+    n
+}
+
+priv fn command_log_height(s: State) -> u64 {
+    if s.layout.command_log.h > 1 { s.layout.command_log.h.to_u64() - 1 } else { 0 }
+}
+
+pub fn command_log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
+    let focused = s.focus == Focus.CommandLog
+    let right = if s.busy > 0 { "running…" } else { "" }
+    v.col_keyed("command_log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        kit_title(mut v, s.pal, "4", ["Command log"], 0, focused, right)
+        let height = if r.h > 1 { r.h.to_u64() - 1 } else { 0 }
+        if height == 0 { return }
+        if s.command_log.len() == 0 {
+            kit_empty(mut v, s.pal, "No commands executed yet")
+            return
+        }
+        let total = command_log_row_count(s)
+        let top = kit_scroll(s.command_top, 0, total, height)
+        let bottom = top + height
+        v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                let row: u64 = 0
+                for i in 0..s.command_log.len() {
+                    let entry_rows = 1 + s.command_log[i].output.len()
+                    if row + entry_rows > top && row < bottom {
+                        if row >= top && row < bottom {
+                            let color = if s.command_log[i].ok { s.pal.text } else { s.pal.error }
+                            v.text_untrusted("$$ ${s.command_log[i].command}", tui.TextOptions { width: .Fill, foreground: color })
+                        }
+                        for j in 0..s.command_log[i].output.len() {
+                            let line_row = row + 1 + j
+                            if line_row >= top && line_row < bottom {
+                                kit_text_row(mut v, s.command_log[i].output[j], tui.TextOptions { width: .Fill })
+                            }
+                        }
+                    }
+                    row += entry_rows
+                }
+            }
+            kit_scrollbar(mut v, s.pal, top, total, height)
+        }
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.CommandLog })
+}
+
+/// Handles `act` when the command log has the focus. False when the panel doesn't handle it.
+pub fn command_log_act(mut s: State, act: Act) -> bool {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    let max_top = if total > height { total - height } else { 0 }
+    match act {
+        .NavDown => {
+            if height > 0 { s.command_top = kit_scroll(s.command_top, 1, total, height) }
+            true
+        }
+        .NavUp => {
+            if height > 0 { s.command_top = kit_scroll(s.command_top, -1, total, height) }
+            true
+        }
+        .PageDown => {
+            if height > 0 {
+                let step = if height / 2 > 0 { (height / 2).to_i64() } else { 1 }
+                s.command_top = kit_scroll(s.command_top, step, total, height)
+            }
+            true
+        }
+        .PageUp => {
+            if height > 0 {
+                let step = if height / 2 > 0 { (height / 2).to_i64() } else { 1 }
+                s.command_top = kit_scroll(s.command_top, 0 - step, total, height)
+            }
+            true
+        }
+        .NavTop => {
+            s.command_top = if height > 0 { kit_scroll(0, 0, total, height) } else { 0 }
+            true
+        }
+        .NavBottom => {
+            s.command_top = if height > 0 { max_top } else { 0 }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn command_log_wheel(mut s: State, down: bool) {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    if height == 0 { return }
+    s.command_top = kit_scroll(s.command_top, if down { 3 } else { -3 }, total, height)
+}
+
+/// Scroll to the tail so the last row is visible.
+pub fn command_log_follow(mut s: State) {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    if height == 0 {
+        s.command_top = 0
+        return
+    }
+    s.command_top = if total > height { total - height } else { 0 }
+}

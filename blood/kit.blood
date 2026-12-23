@@ -1,0 +1,163 @@
+/// Shared widgets. Panels and modals draw through these so that titles, rows, scrollbars,
+/// hints and modal frames look the same everywhere.
+namespace kajji
+
+/// A `Text` with no styling.
+pub fn text_plain(s: str) -> Text {
+    Text { s: s.clone(), spans: [] }
+}
+
+/// A `Text` in one color.
+pub fn text_colored(s: str, fg: tui.Color) -> Text {
+    Text { s: s.clone(), spans: [Span { off: 0, len: s.len().to_u32(), fg }] }
+}
+
+/// The width of `t` in terminal cells.
+pub fn text_width(t: Text) -> u64 {
+    t.s.str_width()
+}
+
+/// The first row to show so that row `sel` is visible in a list of `total` rows, `height` rows
+/// tall, that showed `top` first before. Scrolls as little as it can.
+pub fn kit_window(sel: u64, top: u64, total: u64, height: u64) -> u64 {
+    if height == 0 || total <= height { return 0 }
+    let max_top = total - height
+    let t = if top > max_top { max_top } else { top }
+    if sel < t { return sel }
+    if sel >= t + height { return sel + 1 - height }
+    t
+}
+
+/// `top` moved by `delta` rows, kept inside a list of `total` rows, `height` rows tall.
+pub fn kit_scroll(top: u64, delta: i64, total: u64, height: u64) -> u64 {
+    if total <= height { return 0 }
+    let max_top = total - height
+    if delta < 0 {
+        let up = (0 - delta).to_u64()
+        return if up > top { 0 } else { top - up }
+    }
+    let next = top + delta.to_u64()
+    if next > max_top { max_top } else { next }
+}
+
+/// Draws `t` as one row. `options` set the width, background and base color: a span's own
+/// colors win, and a span without a background shows `options.background`.
+pub fn kit_text_row(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions = tui.TextOptions {}) {
+    if t.spans.len() == 0 {
+        v.text_untrusted(t.s, options)
+        return
+    }
+    v.rich(options) { mut v =>
+        for sp in t.spans {
+            let from = sp.off.to_u64()
+            let to = from + sp.len.to_u64()
+            if to <= t.s.len() && from < to {
+                let part: view str = t.s[from..to]
+                v.span(part, tui.Style { foreground: sp.fg, background: sp.bg, attributes: sp.attrs })
+            }
+        }
+    }
+}
+
+/// The options for one row of a list: full width, and the selection colors when `selected`.
+pub fn kit_row_options(pal: Palette, selected: bool) -> tui.TextOptions {
+    if selected {
+        tui.TextOptions { width: .Fill, foreground: pal.selection_text, background: pal.selection_background }
+    } else {
+        tui.TextOptions { width: .Fill, foreground: pal.text }
+    }
+}
+
+/// The title row of a panel: its hotkey, its tabs (one name for a panel without tabs) and an
+/// optional note at the right edge. A focused panel has the brand color behind its title.
+pub fn kit_title(mut v: tui.View<Msg>, pal: Palette, hotkey: str, tabs: Vec<str>, active: u64, focused: bool, right: str) {
+    let bg = if focused { pal.title_bar_focused } else { tui.Color {} }
+    let fg = if focused { pal.title_text_focused } else { pal.text_muted }
+    let dim = if focused { pal.title_text_muted } else { pal.text_muted }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: bg }) { mut v =>
+        v.rich(tui.TextOptions { foreground: fg, background: bg }) { mut v =>
+            v.span(hotkey)
+            for i in 0..tabs.len() {
+                v.span(" ")
+                if i == active {
+                    v.span(tabs[i], tui.Style { foreground: fg, bold: tabs.len() > 1 })
+                } else {
+                    v.span(tabs[i], tui.Style { foreground: dim })
+                }
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        if !right.is_empty() {
+            v.text_untrusted(right, tui.TextOptions { foreground: fg, background: bg })
+        }
+    }
+}
+
+/// A one-column scrollbar for a list of `total` rows showing `height` rows from `top`. Draws
+/// nothing but the track when everything fits.
+pub fn kit_scrollbar(mut v: tui.View<Msg>, pal: Palette, top: u64, total: u64, height: u64) {
+    if height == 0 { return }
+    let fits = total <= height
+    let thumb = if fits { 0 } else { std.num.max<u64>(1, height * height / total) }
+    let max_top = if fits { 1 } else { total - height }
+    let start = if fits { 0 } else { (height - thumb) * std.num.min<u64>(top, max_top) / max_top }
+    v.col(tui.Box { width: .fixed(1), height: .fixed(height.to_u16()) }) { mut v =>
+        for i in 0..height {
+            if !fits && i >= start && i < start + thumb {
+                v.text("█", tui.TextOptions { foreground: pal.scrollbar_thumb })
+            } else {
+                v.text(" ")
+            }
+        }
+    }
+}
+
+/// A dimmed note that fills a panel with nothing to list, such as "No bookmarks".
+pub fn kit_empty(mut v: tui.View<Msg>, pal: Palette, note: str) {
+    v.text(note, tui.TextOptions { width: .Fill, foreground: pal.text_muted })
+}
+
+/// One key hint. `label` says what `key` does.
+pub struct Hint {
+    key: str
+    label: str
+}
+
+pub fn hint(key: str, label: str) -> Hint {
+    Hint { key: key.clone(), label: label.clone() }
+}
+
+/// A row of key hints: "y confirm • n cancel". Modals and the status bar both use it.
+pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color) {
+    v.rich(tui.TextOptions { foreground: pal.text_muted, background }) { mut v =>
+        for i in 0..hints.len() {
+            if i > 0 { v.span(" • ") }
+            v.span(hints[i].key, tui.Style { foreground: pal.status_bar_key })
+            v.span(" ")
+            v.span(hints[i].label)
+        }
+    }
+}
+
+/// The frame every modal uses: centered, rounded border, a bold title, then `body`, then a row
+/// of hints. `width` is in cells and is cut down to fit the screen.
+@inline
+pub fn kit_modal(mut v: tui.View<Msg>, pal: Palette, key: str, title: str, width: u16, hints: Vec<Hint>, body: (mut tui.View<Msg>) -> ()) {
+    let room = if v.width() > 4 { v.width() - 4 } else { 1 }
+    let w = if width > room { room } else { width }
+    let g = v.open_overlay(key, tui.Overlay {
+        width: .fixed(w),
+        background: pal.background_secondary,
+        border: .Rounded,
+        border_color: pal.border,
+        padding: tui.Insets.x(1),
+        backdrop_alpha: 150,
+    })
+    defer v.end(move g)
+    v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_secondary, bold: true })
+    body(mut v)
+    if hints.len() > 0 {
+        v.text(" ", tui.TextOptions { background: pal.background_secondary })
+        kit_hints(mut v, pal, hints, pal.background_secondary)
+    }
+}

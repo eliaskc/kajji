@@ -1,0 +1,321 @@
+/// Runs `jj` and reads what it prints. Nothing else in kajji spawns a process.
+namespace kajji
+
+/// What one `jj` run printed.
+pub struct JjOutput {
+    ok: bool
+    stdout: str
+    stderr: str
+}
+
+/// Runs `jj` in `repo` with `args` and waits for it. `color` asks jj for ANSI colors.
+pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sys.Process } {
+    let cmd = std.sys.command("jj")
+    let full: Vec<str> = ["--no-pager", "--color", if color { "always" } else { "never" }]
+    if !repo.is_empty() {
+        full.push("-R")
+        full.push(repo.clone())
+    }
+    for a in args { full.push(a.clone()) }
+    cmd.args = full
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
+    }
+    if out.spawn is .Some(_) {
+        return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
+    }
+    let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    JjOutput { ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
+}
+
+/// The root of the repository that contains `dir` ("" for the current directory).
+pub fn jj_root(dir: str) -> JjOutput needs { std.sys.Process } {
+    let cmd = std.sys.command("jj")
+    cmd.args = ["--no-pager", "--color", "never", "root"]
+    cmd.cwd = dir.clone()
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
+    }
+    let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    JjOutput { ok, stdout: std.text.from_utf8_lossy(out.stdout).trim(), stderr: std.text.from_utf8_lossy(out.stderr) }
+}
+
+priv const jj_log_marker: str = "__LJ__"
+priv const jj_bookmark_marker: str = "__BJ__"
+priv const jj_detail_marker: str = "__JD__"
+
+priv fn jj_log_template() -> str {
+    r#""__LJ__" ++ change_id ++ "__LJ__" ++ commit_id ++ "__LJ__" ++ parents.map(|c| c.commit_id()).join(",") ++ "__LJ__" ++ immutable ++ "__LJ__" ++ self.contained_in("::trunk()") ++ "__LJ__" ++ empty ++ "__LJ__" ++ divergent ++ "__LJ__" ++ conflict ++ "__LJ__" ++ if(empty, label("empty", "(empty) "), "") ++ if(description.first_line(), description.first_line(), label("description placeholder", "(no description set)")) ++ "__LJ__" ++ author.name() ++ "__LJ__" ++ author.email() ++ "__LJ__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ committer.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__LJ__" ++ working_copies.map(|wc| wc.name()).join(",") ++ "__LJ__" ++ builtin_log_compact"#
+}
+
+priv fn jj_bookmark_template() -> str {
+    r#""__BJ__" ++ name ++ "__BJ__" ++ label("bookmark name", name) ++ "__BJ__" ++ if(remote, remote, "") ++ "__BJ__" ++ pad_end(8, truncate_end(8, coalesce(if(normal_target, format_short_change_id(normal_target.change_id()), ""), if(conflict, self.added_targets().map(|c| format_short_change_id(c.change_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_change_id(c.change_id())).join(","))))) ++ "__BJ__" ++ coalesce(if(normal_target, format_short_commit_id(normal_target.commit_id()), ""), if(conflict, self.added_targets().map(|c| format_short_commit_id(c.commit_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_commit_id(c.commit_id())).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.change_id(), ""), if(conflict, self.added_targets().map(|c| c.change_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.change_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.commit_id(), ""), if(conflict, self.added_targets().map(|c| c.commit_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.commit_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, if(normal_target.empty(), label("empty", "(empty) "), "") ++ if(normal_target.description().first_line(), normal_target.description().first_line(), label("description placeholder", "(no description set)")), ""), if(conflict, self.added_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", ")), if(conflict, self.removed_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", "))) ++ "\n""#
+}
+
+priv fn jj_detail_template() -> str {
+    r#""__JD__" ++ change_id ++ "__JD__" ++ commit_id ++ "__JD__" ++ author.name() ++ "__JD__" ++ author.email() ++ "__JD__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__JD__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__JD__" ++ description"#
+}
+
+/// The arguments for the log. `revset` is "" for jj's default.
+pub fn jj_log_args(revset: str) -> Vec<str> {
+    let args: Vec<str> = ["log", "--limit", "300", "--template", jj_log_template()]
+    if !revset.is_empty() {
+        args.push("-r")
+        args.push(revset.clone())
+    }
+    args
+}
+
+/// The revisions in the output of `jj` run with `jj_log_args`.
+pub fn jj_parse_log(out: str) -> Vec<Commit> {
+    let commits: Vec<Commit> = []
+    for l in out.lines() {
+        let mut_created = false
+        if l.contains(jj_log_marker) {
+            let parts = l.split(jj_log_marker)
+            if parts.len() >= 17 {
+                let gutter = parts[0].clone()
+                let parents_raw = ansi_strip(parts[3]).trim()
+                let parents: Vec<str> = if parents_raw.is_empty() { [] } else { parents_raw.split(",") }
+                let bookmarks_raw = ansi_strip(parts[14]).trim()
+                let bookmarks: Vec<str> = if bookmarks_raw.is_empty() { [] } else { bookmarks_raw.split(",") }
+                let working_raw = ansi_strip(parts[15]).trim()
+                let working_copies: Vec<str> = if working_raw.is_empty() { [] } else { working_raw.split(",") }
+                let ref_line = parts[16].clone()
+                let first_line = "${gutter}${ref_line}"
+                commits.push(Commit {
+                    change_id: ansi_strip(parts[1]).trim(),
+                    commit_id: ansi_strip(parts[2]).trim(),
+                    parents,
+                    description: ansi_strip(parts[9]),
+                    author: ansi_strip(parts[10]).trim(),
+                    email: ansi_strip(parts[11]).trim(),
+                    timestamp: ansi_strip(parts[12]).trim(),
+                    bookmarks,
+                    working_copies,
+                    immutable: ansi_strip(parts[4]).trim() == "true",
+                    in_trunk: ansi_strip(parts[5]).trim() == "true",
+                    empty: ansi_strip(parts[6]).trim() == "true",
+                    divergent: ansi_strip(parts[7]).trim() == "true",
+                    conflict: ansi_strip(parts[8]).trim() == "true",
+                    is_working_copy: gutter.contains("@"),
+                    lines: [ansi_parse(first_line)],
+                })
+                mut_created = true
+            }
+        }
+        if !mut_created && !l.trim().is_empty() && commits.len() > 0 {
+            let last = commits.len() - 1
+            commits[last].lines.push(ansi_parse(l))
+        }
+    }
+    commits
+}
+
+pub fn jj_bookmark_args() -> Vec<str> {
+    ["bookmark", "list", "--all-remotes", "-T", jj_bookmark_template()]
+}
+
+/// The bookmarks in the output of `jj` run with `jj_bookmark_args`. Skips the `@git` remote.
+pub fn jj_parse_bookmarks(out: str) -> Vec<Bookmark> {
+    let list: Vec<Bookmark> = []
+    for l in out.lines() {
+        if !l.contains(jj_bookmark_marker) { continue }
+        let parts = l.split(jj_bookmark_marker)
+        if parts.len() < 9 { continue }
+        let remote = ansi_strip(parts[3]).trim()
+        if remote == "@git" || remote == "git" { continue }
+        let description_display = parts[8].clone()
+        list.push(Bookmark {
+            name: ansi_strip(parts[1]).trim(),
+            remote,
+            change_id: ansi_strip(parts[6]).trim(),
+            commit_id: ansi_strip(parts[7]).trim(),
+            change_short: ansi_strip(parts[4]).trim(),
+            description: ansi_strip(description_display).trim(),
+        })
+    }
+    list
+}
+
+pub fn jj_oplog_args() -> Vec<str> {
+    ["op", "log", "--limit", "100"]
+}
+
+priv fn jj_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn jj_oplog_id(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && !jj_is_space(line.byte(i)) { i += 1 }
+    while i < n && jj_is_space(line.byte(i)) { i += 1 }
+    let start = i
+    while i < n && !jj_is_space(line.byte(i)) { i += 1 }
+    if i <= start { return "" }
+    let out = std.bytes.Bytes.new()
+    let k = start
+    while k < i {
+        out.push_byte(line.byte(k))
+        k += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The operations in `jj op log` output.
+pub fn jj_parse_oplog(out: str) -> Vec<OpEntry> {
+    let list: Vec<OpEntry> = []
+    for l in out.lines() {
+        let stripped = ansi_strip(l)
+        let is_header = stripped.starts_with("@") || stripped.starts_with("○")
+        if is_header {
+            let id = jj_oplog_id(stripped)
+            let current = stripped.starts_with("@")
+            list.push(OpEntry { id, current, lines: [ansi_parse(l)] })
+        } else if list.len() > 0 && !stripped.trim().is_empty() {
+            let last = list.len() - 1
+            list[last].lines.push(ansi_parse(l))
+        }
+    }
+    list
+}
+
+pub fn jj_files_args(rev: str) -> Vec<str> {
+    ["diff", "--summary", "-r", rev.clone()]
+}
+
+priv fn jj_slice_str(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let end = if to > s.len() { s.len() } else { to }
+    let i = from
+    while i < end {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn jj_join3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn jj_find_str(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || from >= n || m > n { return .None }
+    let i = from
+    while i + m <= n {
+        let j: u64 = 0
+        while j < m && s.byte(i + j) == needle.byte(j) { j += 1 }
+        if j == m { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn jj_parse_renamed_path(raw: str) -> (str, str) {
+    let n = raw.len()
+    let pos = n
+    while pos > 0 {
+        pos -= 1
+        if raw.byte(pos) == '{' {
+            let close_pos: u64 = 0
+            let have_close = false
+            let k = pos + 1
+            while k < n {
+                if raw.byte(k) == '}' {
+                    close_pos = k
+                    have_close = true
+                }
+                k += 1
+            }
+            if have_close && close_pos > pos + 1 {
+                let arrow: u64 = 0
+                let have_arrow = false
+                let a = pos + 1
+                while a + 4 <= close_pos {
+                    if raw.byte(a) == ' ' && raw.byte(a + 1) == '=' && raw.byte(a + 2) == '>' && raw.byte(a + 3) == ' ' {
+                        arrow = a
+                        have_arrow = true
+                    }
+                    a += 1
+                }
+                if have_arrow && arrow > pos + 1 && close_pos > arrow + 4 {
+                    let prefix = jj_slice_str(raw, 0, pos)
+                    let old_mid = jj_slice_str(raw, pos + 1, arrow)
+                    let new_mid = jj_slice_str(raw, arrow + 4, close_pos)
+                    let suffix = jj_slice_str(raw, close_pos + 1, n)
+                    return (jj_join3(prefix.clone(), old_mid, suffix.clone()), jj_join3(prefix, new_mid, suffix))
+                }
+            }
+        }
+    }
+    let arrow = jj_find_str(raw, " => ", 0)
+    if arrow is .Some(a) {
+        return (jj_slice_str(raw, 0, a), jj_slice_str(raw, a + 4, n))
+    }
+    (raw.clone(), raw.clone())
+}
+
+/// The changed files in `jj diff --summary` output.
+pub fn jj_parse_files(out: str) -> Vec<FileChange> {
+    let list: Vec<FileChange> = []
+    for line in out.lines() {
+        let trimmed = ansi_strip(line).trim()
+        if trimmed.len() < 2 { continue }
+        let raw = jj_slice_str(trimmed, 2, trimmed.len())
+        let status: Option<FileStatus> = match trimmed.byte(0) {
+            'A' => .Some(FileStatus.Added),
+            'M' => .Some(FileStatus.Modified),
+            'D' => .Some(FileStatus.Deleted),
+            'R' => .Some(FileStatus.Renamed),
+            'C' => .Some(FileStatus.Copied),
+            _ => .None,
+        }
+        if status is .Some(st) {
+            if st == FileStatus.Renamed || st == FileStatus.Copied {
+                let (old_path, new_path) = jj_parse_renamed_path(raw)
+                list.push(FileChange { path: new_path, status: st, old_path })
+            } else {
+                list.push(FileChange { path: raw, status: st, old_path: "" })
+            }
+        }
+    }
+    list
+}
+
+/// Loads what the detail panel shows for `rev`, limited to `path` unless it is "".
+/// The error is "" on success.
+pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
+    let detail = Detail { rev: rev.clone() }
+    let log_args: Vec<str> = ["log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
+    let log_out = jj_run(repo, log_args, false)
+    if !log_out.ok { return (detail, log_out.stderr.clone()) }
+    let parts = log_out.stdout.split(jj_detail_marker)
+    if parts.len() >= 8 {
+        detail.change_id = ansi_strip(parts[1]).trim()
+        detail.commit_id = ansi_strip(parts[2]).trim()
+        detail.author = ansi_strip(parts[3]).trim()
+        detail.email = ansi_strip(parts[4]).trim()
+        detail.timestamp = ansi_strip(parts[5]).trim()
+        let bookmarks_raw = ansi_strip(parts[6]).trim()
+        if !bookmarks_raw.is_empty() { detail.bookmarks = bookmarks_raw.split(",") }
+        detail.description = ansi_strip(parts[7])
+    }
+    let stat_args: Vec<str> = ["diff", "--stat", "-r", rev.clone()]
+    if !path.is_empty() { stat_args.push(path.clone()) }
+    let stat_out = jj_run(repo, stat_args, true)
+    if !stat_out.ok { return (detail, stat_out.stderr.clone()) }
+    detail.stat = ansi_parse_lines(stat_out.stdout)
+    let git_args: Vec<str> = ["diff", "--git", "-r", rev.clone()]
+    if !path.is_empty() { git_args.push(path.clone()) }
+    let git_out = jj_run(repo, git_args, false)
+    if !git_out.ok { return (detail, git_out.stderr.clone()) }
+    detail.files = diff_parse(git_out.stdout)
+    (detail, "")
+}

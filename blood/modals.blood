@@ -1,0 +1,435 @@
+/// Draws the open modal and handles its keys. What a modal does when submitted is in
+/// `actions.blood` (`modal_submit`).
+namespace kajji
+
+/// Draws the open modal over the panels. Does nothing when none is open.
+pub fn modal_draw(mut s: State, mut v: tui.View<Msg>) {
+    if s.modal.kind == ModalKind.None { return }
+    let pal = s.pal.clone()
+    match s.modal.kind {
+        .Confirm => modal_draw_confirm(mut s, mut v, pal),
+        .Input => modal_draw_input(mut s, mut v, pal),
+        .Menu => modal_draw_menu(mut s, mut v, pal),
+        .Choose => modal_draw_choose(mut s, mut v, pal),
+        .Picker => modal_draw_picker(mut s, mut v, pal),
+        .None => {}
+    }
+}
+
+/// The placeholder shown in a modal's text field, from what the modal is for.
+priv fn modal_placeholder(purpose: Purpose) -> str {
+    match purpose {
+        .Describe => "Subject",
+        .Revset => "Revset",
+        .BookmarkCreate => "Name",
+        .BookmarkRename => "New name",
+        .BookmarkFilter => "Filter",
+        .Palette => "Search",
+        _ => "",
+    }
+}
+
+/// Whether the modal's input is multi-line. `TextInputState` keeps its multi-line flag private,
+/// so use the purpose commit descriptions use, or text that already has a line break.
+priv fn modal_input_multiline(s: State) -> bool {
+    if s.modal.purpose == Purpose.Describe { return true }
+    let text = s.modal.input.text()
+    text.contains("\n") || text.contains("\r")
+}
+
+priv fn modal_newline_key(ev: terminal.Event) -> bool {
+    if key_matches("ctrl+j,alt+enter", ev) { return true }
+    let terminal.Event.Key { code, mods, .. } = ev else { return false }
+    code == 10 && (mods & terminal.MOD_CTRL) != 0
+}
+
+/// The options for a modal text field: full width, a visible background and a fixed height.
+priv fn modal_field_options(pal: Palette, height: u16) -> tui.TextInputOptions {
+    tui.TextInputOptions {
+        width: .Fill,
+        height: .fixed(height),
+        foreground: pal.text,
+        background: pal.background_element,
+        placeholder_color: pal.text_muted,
+        padding: tui.Insets.x(1),
+    }
+}
+
+/// A note above a modal's field or list.
+priv fn modal_draw_body(pal: Palette, body: str, mut v: tui.View<Msg>) {
+    if !body.is_empty() {
+        v.text_untrusted(body, tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text_muted,
+            background: pal.background_secondary,
+            wrap: true,
+        })
+    }
+}
+
+priv fn modal_draw_confirm(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let hints: Vec<Hint> = [hint("y", "confirm"), hint("n", "cancel")]
+    kit_modal(mut v, pal, "modal", title, 50, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+    }
+}
+
+priv fn modal_draw_input(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let multi = modal_input_multiline(s)
+    let placeholder = modal_placeholder(s.modal.purpose)
+    let field_height: u16 = if multi { 5 } else { 1 }
+    let hints: Vec<Hint> = [hint("enter", "save"), hint("esc", "cancel")]
+    if multi { hints.push(hint("ctrl+j", "newline")) }
+    let options = modal_field_options(pal, field_height)
+    kit_modal(mut v, pal, "modal", title, 70, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, options)
+    }
+}
+
+priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let hints: Vec<Hint> = [hint("enter", "select"), hint("esc", "cancel")]
+    let sel = s.modal.sel
+    let pal_key = pal.status_bar_key
+    let selection_bg = pal.selection_background
+    let selection_fg = pal.selection_text
+    let text_fg = pal.text
+    let muted = pal.text_muted
+    kit_modal(mut v, pal, "modal", title, 50, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        for i in 0..s.modal.items.len() {
+            let selected = i == sel
+            let bg = if selected { selection_bg } else { tui.Color {} }
+            let fg = if selected { selection_fg } else { text_fg }
+            let key = s.modal.items[i].key.clone()
+            let label = s.modal.items[i].label.clone()
+            let detail = s.modal.items[i].detail.clone()
+            v.indexed(i) { mut v =>
+                v.row_keyed("modal-item", tui.Box { width: .Fill, height: .fixed(1), gap: 1, background: bg }) { mut v =>
+                    if !key.is_empty() {
+                        v.text_untrusted(key, tui.TextOptions { foreground: pal_key, background: bg })
+                    }
+                    v.text_untrusted(label, tui.TextOptions { width: .Fill, foreground: fg, background: bg })
+                    if !detail.is_empty() {
+                        v.text_untrusted(detail, tui.TextOptions { foreground: muted, background: bg, dim: true })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: i })
+            }
+        }
+    }
+}
+
+priv fn modal_draw_choose(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let placeholder = modal_placeholder(s.modal.purpose)
+    let hints: Vec<Hint> = [hint("enter", "select"), hint("esc", "cancel")]
+    let options = modal_field_options(pal, 1)
+    let sel = s.modal.sel
+    let total = s.modal.matches.len()
+    let top = kit_window(sel, s.modal.top, total, 12)
+    let selection_bg = pal.selection_background
+    let selection_fg = pal.selection_text
+    let text_fg = pal.text
+    let muted = pal.text_muted
+    kit_modal(mut v, pal, "modal", title, 70, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, options)
+        if total == 0 {
+            v.text("No matches", tui.TextOptions {
+                width: .Fill,
+                foreground: muted,
+                background: pal.background_secondary,
+            })
+        } else {
+            let end = std.num.min<u64>(total, top + 12)
+            for k in top..end {
+                let item_index = s.modal.matches[k]
+                if item_index >= s.modal.items.len() { continue }
+                let selected = k == sel
+                let bg = if selected { selection_bg } else { tui.Color {} }
+                let fg = if selected { selection_fg } else { text_fg }
+                let label = s.modal.items[item_index].label.clone()
+                let detail = s.modal.items[item_index].detail.clone()
+                v.indexed(k) { mut v =>
+                    v.row_keyed("modal-item", tui.Box { width: .Fill, height: .fixed(1), gap: 1, background: bg }) { mut v =>
+                        v.text_untrusted(label, tui.TextOptions { width: .Fill, foreground: fg, background: bg })
+                        if !detail.is_empty() {
+                            v.text_untrusted(detail, tui.TextOptions { foreground: muted, background: bg, dim: true })
+                        }
+                    }
+                    v.on_click(Msg.PickModalItem { index: k })
+                }
+            }
+        }
+    }
+}
+
+priv fn modal_draw_picker(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let hints: Vec<Hint> = [hint("enter", "confirm"), hint("esc", "cancel")]
+    let sel = s.modal.sel
+    let total = s.commits.len()
+    let top = kit_window(sel, s.modal.top, total, 12)
+    let flags = s.modal.flags
+    let muted = pal.text_muted
+    let brand = pal.brand
+    let pal_key = pal.status_bar_key
+    let text_fg = pal.text
+    kit_modal(mut v, pal, "modal", title, 90, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        if total == 0 {
+            v.text("No revisions", tui.TextOptions {
+                width: .Fill,
+                foreground: muted,
+                background: pal.background_secondary,
+            })
+        } else {
+            let end = std.num.min<u64>(total, top + 12)
+            for i in top..end {
+                let selected = i == sel
+                let opts = kit_row_options(pal, selected)
+                let nlines = s.commits[i].lines.len()
+                v.indexed(i) { mut v =>
+                    v.col_keyed("modal-commit", tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                        if nlines > 0 {
+                            kit_text_row(mut v, s.commits[i].lines[0], opts)
+                        }
+                        if nlines > 1 {
+                            kit_text_row(mut v, s.commits[i].lines[1], opts)
+                        }
+                    }
+                    v.on_click(Msg.PickModalItem { index: i })
+                }
+            }
+        }
+        for j in 0..s.modal.items.len() {
+            let item_key = s.modal.items[j].key.clone()
+            let label = s.modal.items[j].label.clone()
+            let on = (flags & s.modal.items[j].code) != 0
+            v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1 }) { mut v =>
+                v.text(if on { "[x]" } else { "[ ]" }, tui.TextOptions {
+                    foreground: if on { brand } else { muted },
+                    background: pal.background_secondary,
+                })
+                if !item_key.is_empty() {
+                    v.text_untrusted(item_key, tui.TextOptions { foreground: pal_key, background: pal.background_secondary })
+                }
+                v.text_untrusted(label, tui.TextOptions { foreground: text_fg, background: pal.background_secondary })
+            }
+        }
+    }
+}
+
+/// Handles an event while a modal is open. True when the screen should be drawn again.
+/// `bytes` is the raw input the event came from, for pasted text.
+pub fn modal_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> bool {
+    if s.modal.kind == ModalKind.None { return false }
+    if key_matches("escape", ev) {
+        s.close_modal()
+        return true
+    }
+    if ev is terminal.Event.Paste { span } {
+        return modal_paste_event(mut s, span, bytes)
+    }
+    let .Key { kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    match s.modal.kind {
+        .Confirm => modal_event_confirm(mut s, ev),
+        .Input => modal_event_input(mut s, ev),
+        .Menu => modal_event_menu(mut s, ev),
+        .Choose => modal_event_choose(mut s, ev),
+        .Picker => modal_event_picker(mut s, ev),
+        .None => false,
+    }
+}
+
+priv fn modal_event_confirm(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("y,enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    if key_matches("n", ev) {
+        s.close_modal()
+        return true
+    }
+    false
+}
+
+priv fn modal_event_input(mut s: State, ev: terminal.Event) -> bool {
+    if modal_input_multiline(s) && modal_newline_key(ev) {
+        return s.modal.input.insert("\n")
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+    match action {
+        .Submit => {
+            modal_submit(mut s)
+            true
+        }
+        .Cancel => {
+            s.close_modal()
+            true
+        }
+        .Changed => true
+        .None => true
+    }
+}
+
+priv fn modal_event_menu(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("j,down", ev) {
+        if s.modal.sel + 1 < s.modal.items.len() { s.modal.sel += 1 }
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            s.modal.sel = i
+            modal_submit(mut s)
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        if s.modal.sel < s.modal.items.len() { modal_submit(mut s) }
+        return true
+    }
+    false
+}
+
+priv fn modal_event_choose(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("down,ctrl+n", ev) {
+        if s.modal.sel + 1 < s.modal.matches.len() { s.modal.sel += 1 }
+        s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), 12)
+        return true
+    }
+    if key_matches("up,ctrl+p", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), 12)
+        return true
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+    match action {
+        .Submit => {
+            modal_submit(mut s)
+            true
+        }
+        .Cancel => {
+            s.close_modal()
+            true
+        }
+        .Changed => {
+            modal_refilter(mut s)
+            true
+        }
+        .None => true
+    }
+}
+
+priv fn modal_event_picker(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("j,down", ev) {
+        let total = s.commits.len()
+        if s.modal.sel + 1 < total { s.modal.sel += 1 }
+        s.modal.top = kit_window(s.modal.sel, s.modal.top, total, 12)
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        s.modal.top = kit_window(s.modal.sel, s.modal.top, s.commits.len(), 12)
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            let code = s.modal.items[i].code
+            s.modal.flags = s.modal.flags ^ code
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    false
+}
+
+/// Pastes the bytes `span` points at into the active filter or input.
+priv fn modal_paste_event(mut s: State, span: std.bytes.Span, bytes: [u8]) -> bool {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > bytes.len() || len > bytes.len() - off { return false }
+    let text = std.text.from_utf8_lossy(bytes[off..off + len])
+    match s.modal.kind {
+        .Input => s.modal.input.paste(text),
+        .Choose => {
+            let changed = s.modal.input.paste(text)
+            if changed { modal_refilter(mut s) }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Recomputes a `Choose` modal's matching item indices from its filter text, best score first,
+/// and puts the selection back at the top.
+pub fn modal_refilter(mut s: State) {
+    let query = s.modal.input.text()
+    s.modal.matches.clear()
+    s.modal.sel = 0
+    s.modal.top = 0
+    if query.is_empty() {
+        for i in 0..s.modal.items.len() {
+            s.modal.matches.push(i)
+        }
+        return
+    }
+    let ranked = Vec.with_capacity(s.modal.items.len())
+    for i in 0..s.modal.items.len() {
+        let score = tui.fuzzy_score(query, s.modal.items[i].label)
+        if score is .Some(v) {
+            ranked.push((v, i))
+        }
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    for p in ranked {
+        s.modal.matches.push(p.1)
+    }
+}
+
+/// A click on row `index` of the open modal's list.
+pub fn modal_pick(mut s: State, index: u64) {
+    match s.modal.kind {
+        .Menu => {
+            if index < s.modal.items.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Choose => {
+            if index < s.modal.matches.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Picker => {
+            if index < s.commits.len() { s.modal.sel = index }
+        }
+        _ => {}
+    }
+}

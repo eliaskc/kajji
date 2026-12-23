@@ -1,0 +1,133 @@
+namespace kajji
+
+test "tree orders folders before files and sorts names" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "b.txt", status: FileStatus.Modified },
+        FileChange { path: "src/z.blood", status: FileStatus.Added },
+        FileChange { path: "a.txt", status: FileStatus.Added },
+        FileChange { path: "docs/readme.md", status: FileStatus.Deleted },
+        FileChange { path: "src/a.blood", status: FileStatus.Renamed },
+    ]
+    let rows = tree_rows(files, [], true)
+    assert rows.len() == 7
+    assert rows[0].name == "docs"
+    assert rows[0].is_dir
+    assert rows[0].depth == 0
+    assert rows[1].name == "readme.md"
+    assert !rows[1].is_dir
+    assert rows[1].depth == 1
+    assert rows[1].file == 3
+    assert rows[2].name == "src"
+    assert rows[2].is_dir
+    assert rows[3].name == "a.blood"
+    assert rows[3].file == 4
+    assert rows[3].depth == 1
+    assert rows[4].name == "z.blood"
+    assert rows[4].file == 1
+    assert rows[5].name == "a.txt"
+    assert rows[5].depth == 0
+    assert rows[5].file == 2
+    assert rows[6].name == "b.txt"
+    assert rows[6].file == 0
+}
+
+test "single-child folder chains collapse into one row" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "a/b/c/file.txt", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, [], true)
+    assert rows.len() == 2
+    assert rows[0].name == "a/b/c"
+    assert rows[0].path == "a/b/c"
+    assert rows[0].is_dir
+    assert !rows[0].collapsed
+    assert rows[0].depth == 0
+    assert rows[1].name == "file.txt"
+    assert rows[1].path == "a/b/c/file.txt"
+    assert !rows[1].is_dir
+    assert rows[1].file == 0
+    assert rows[1].depth == 1
+}
+
+test "a folder with one file child is not a folder chain" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "x/y/z.txt", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, [], true)
+    assert rows.len() == 2
+    assert rows[0].name == "x/y"
+    assert rows[0].path == "x/y"
+    assert rows[0].is_dir
+    assert rows[1].name == "z.txt"
+    assert rows[1].depth == 1
+}
+
+test "collapsed folders hide their children" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "src/a.blood", status: FileStatus.Modified },
+        FileChange { path: "src/nested/b.blood", status: FileStatus.Added },
+        FileChange { path: "README.md", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, ["src"], true)
+    assert rows.len() == 2
+    assert rows[0].name == "src"
+    assert rows[0].is_dir
+    assert rows[0].collapsed
+    assert rows[1].name == "README.md"
+    assert !rows[1].is_dir
+}
+
+test "collapsing a nested folder hides only its children" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "src/a.blood", status: FileStatus.Modified },
+        FileChange { path: "src/nested/b.blood", status: FileStatus.Added },
+        FileChange { path: "README.md", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, ["src/nested"], true)
+    assert rows.len() == 4
+    assert rows[0].name == "src"
+    assert !rows[0].collapsed
+    assert rows[1].name == "nested"
+    assert rows[1].is_dir
+    assert rows[1].collapsed
+    assert rows[1].depth == 1
+    assert rows[2].name == "a.blood"
+    assert rows[3].name == "README.md"
+}
+
+test "collapsed folder chains hide their files by full path" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "a/b/c/file.txt", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, ["a/b/c"], true)
+    assert rows.len() == 1
+    assert rows[0].name == "a/b/c"
+    assert rows[0].path == "a/b/c"
+    assert rows[0].collapsed
+}
+
+test "flat mode lists full paths sorted with original file indices" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "z.txt", status: FileStatus.Modified },
+        FileChange { path: "a/b.txt", status: FileStatus.Added },
+        FileChange { path: "m.txt", status: FileStatus.Deleted },
+    ]
+    let rows = tree_rows(files, ["ignored"], false)
+    assert rows.len() == 3
+    assert rows[0].name == "a/b.txt"
+    assert rows[0].path == "a/b.txt"
+    assert rows[0].depth == 0
+    assert !rows[0].is_dir
+    assert rows[0].file == 1
+    assert rows[1].name == "m.txt"
+    assert rows[1].file == 2
+    assert rows[2].name == "z.txt"
+    assert rows[2].file == 0
+}
+
+test "tree rows of no files are empty" {
+    let files: Vec<FileChange> = []
+    assert tree_rows(files, [], true).len() == 0
+    let none: Vec<FileChange> = []
+    assert tree_rows(none, [], false).len() == 0
+}
