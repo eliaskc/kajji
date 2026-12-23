@@ -1,0 +1,791 @@
+/// Panel 1: the revisions list, the files of a revision, and the operation log.
+namespace kajji
+
+pub fn log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
+    let focused = s.focus == Focus.Log
+    v.col_keyed("log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        if s.files_open {
+            log_draw_files(s, mut v, r, focused)
+        } else if s.log_tab == LogTab.Oplog {
+            log_draw_oplog(s, mut v, r, focused)
+        } else {
+            log_draw_revisions(s, mut v, r, focused)
+        }
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.Log })
+}
+
+/// Handles `act` when the log panel has the focus. False when the panel doesn't handle it.
+pub fn log_act(mut s: State, act: Act) -> bool {
+    if s.files_open { return log_files_act(mut s, act) }
+    if s.log_tab == LogTab.Oplog { return log_oplog_act(mut s, act) }
+    log_revisions_act(mut s, act)
+}
+
+/// The mouse wheel turned over the panel: scroll by three display lines, keeping the selection.
+pub fn log_wheel(mut s: State, down: bool) {
+    let height = log_height(s)
+    let delta: i64 = if down { 3i64 } else { -3i64 }
+    if s.files_open {
+        let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+        s.file_top = kit_scroll(s.file_top, delta, rows.len(), height)
+    } else if s.log_tab == LogTab.Oplog {
+        s.op_top = kit_scroll(s.op_top, delta, log_ops_total(s.ops), height)
+    } else {
+        s.log_top = kit_scroll(s.log_top, delta, log_commits_total(s.commits), height)
+    }
+}
+
+/// New commits, files or operations arrived: keep the selection inside the lists.
+pub fn log_loaded(mut s: State) {
+    let n = s.commits.len()
+    if n == 0 { s.log_sel = 0 } else if s.log_sel >= n { s.log_sel = n - 1 }
+    let m = s.ops.len()
+    if m == 0 { s.op_sel = 0 } else if s.op_sel >= m { s.op_sel = m - 1 }
+    let f = s.files.len()
+    if f == 0 { s.file_sel = 0 } else if s.file_sel >= f { s.file_sel = f - 1 }
+    if s.commits.len() == 0 {
+        s.visual_anchor = 0
+    } else if s.visual_anchor >= s.commits.len() {
+        s.visual_anchor = s.commits.len() - 1
+    }
+    let kept: Vec<str> = []
+    for i in 0..s.marked.len() {
+        let rev = s.marked[i].clone()
+        let found = false
+        for j in 0..s.commits.len() {
+            if s.commits[j].rev() == rev { found = true }
+        }
+        if found { kept.push(rev) }
+    }
+    s.marked = kept
+    let height = log_height(s)
+    if s.files_open {
+        log_file_sync_top(mut s, height)
+    } else if s.log_tab == LogTab.Oplog {
+        s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
+    } else {
+        s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
+    }
+    s.request_detail(false)
+}
+
+// ---- shared geometry and helpers ----
+
+priv fn log_list_height(r: Rect, footer: bool) -> u64 {
+    if r.h <= 1 { return 0 }
+    let h = r.h.to_u64() - 1
+    if footer && h > 0 { h - 1 } else { h }
+}
+
+priv fn log_list_width(r: Rect) -> u16 {
+    if r.w > 1 { r.w - 1 } else { r.w }
+}
+
+priv fn log_height(s: State) -> u64 {
+    let r = s.layout.log
+    if s.files_open || s.log_tab == LogTab.Oplog {
+        log_list_height(r, false)
+    } else {
+        log_list_height(r, !s.revset.is_empty())
+    }
+}
+
+priv fn log_page_step(height: u64) -> u64 {
+    let half = height / 2
+    if half > 0 { half } else { 1 }
+}
+
+priv fn log_short_rev(rev: str) -> str {
+    let n = if rev.len() > 8 { 8 } else { rev.len() }
+    let part: view str = rev[0..n]
+    part.clone()
+}
+
+priv fn log_indent(depth: u16) -> str {
+    let out = ""
+    for _i in 0..depth.to_u64() {
+        out.push("  ")
+    }
+    out
+}
+
+priv fn log_sel_options(pal: Palette, focused: bool, selected: bool) -> tui.TextOptions {
+    if !selected { return kit_row_options(pal, false) }
+    if focused { return kit_row_options(pal, true) }
+    tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_element }
+}
+
+priv fn log_rev_options(pal: Palette, focused: bool, selected: bool, marked: bool) -> tui.TextOptions {
+    if selected { return log_sel_options(pal, focused, true) }
+    if marked {
+        return tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_element }
+    }
+    kit_row_options(pal, false)
+}
+
+priv fn log_commits_total(commits: Vec<Commit>) -> u64 {
+    let total = 0u64
+    for c in commits { total += c.lines.len() }
+    total
+}
+
+priv fn log_commit_first(commits: Vec<Commit>, idx: u64) -> u64 {
+    let off = 0u64
+    for i in 0..idx {
+        if i < commits.len() { off += commits[i].lines.len() }
+    }
+    off
+}
+
+priv fn log_ops_total(ops: Vec<OpEntry>) -> u64 {
+    let total = 0u64
+    for o in ops { total += o.lines.len() }
+    total
+}
+
+priv fn log_op_first(ops: Vec<OpEntry>, idx: u64) -> u64 {
+    let off = 0u64
+    for i in 0..idx {
+        if i < ops.len() { off += ops[i].lines.len() }
+    }
+    off
+}
+
+/// The `top` that keeps the whole selected item visible in a list of `total` lines. Uses
+/// `kit_window` twice so both the first and last line of the item land on screen when it fits.
+priv fn log_span_window(first: u64, count: u64, top: u64, total: u64, height: u64) -> u64 {
+    if height == 0 || total <= height { return 0 }
+    let max_top = total - height
+    let t = if top > max_top { max_top } else { top }
+    if count == 0 { return t }
+    let last = first + count - 1
+    let w = kit_window(last, t, total, height)
+    if first < w {
+        if first > max_top { max_top } else { first }
+    } else {
+        w
+    }
+}
+
+priv fn log_rev_window(commits: Vec<Commit>, sel: u64, top: u64, height: u64) -> u64 {
+    let total = log_commits_total(commits)
+    if commits.len() == 0 { return 0 }
+    let idx = if sel >= commits.len() { commits.len() - 1 } else { sel }
+    let first = log_commit_first(commits, idx)
+    log_span_window(first, commits[idx].lines.len(), top, total, height)
+}
+
+priv fn log_op_window(ops: Vec<OpEntry>, sel: u64, top: u64, height: u64) -> u64 {
+    let total = log_ops_total(ops)
+    if ops.len() == 0 { return 0 }
+    let idx = if sel >= ops.len() { ops.len() - 1 } else { sel }
+    let first = log_op_first(ops, idx)
+    log_span_window(first, ops[idx].lines.len(), top, total, height)
+}
+
+// ---- revisions view ----
+
+priv fn log_revisions_right(s: State) -> str {
+    let out = ""
+    if s.visual { out.push("VISUAL") }
+    if s.marked.len() > 0 {
+        if out.len() > 0 { out.push(" ") }
+        let n = s.marked.len()
+        out.push("${n} selected")
+    }
+    out
+}
+
+priv fn log_draw_revisions(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    let footer = !s.revset.is_empty()
+    let right = log_revisions_right(s)
+    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 0, focused, right)
+    let h = log_list_height(r, footer)
+    let total = log_commits_total(s.commits)
+    if h > 0 && r.w > 0 {
+        let top = kit_scroll(s.log_top, 0, total, h)
+        let list_w = log_list_width(r)
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if !s.log_error.is_empty() {
+                    v.text_untrusted(s.log_error, tui.TextOptions { width: .Fill, foreground: s.pal.error, wrap: true })
+                } else if s.log_loading && s.commits.len() == 0 {
+                    kit_empty(mut v, s.pal, "Loading…")
+                } else if s.commits.len() == 0 {
+                    kit_empty(mut v, s.pal, "No revisions")
+                } else {
+                    log_draw_commit_rows(s, mut v, top, h, focused)
+                }
+            }
+            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+        }
+    }
+    if footer && r.h > 1 {
+        v.text_untrusted(" ${s.revset}", tui.TextOptions { width: .Fill, foreground: s.pal.text_muted })
+    }
+}
+
+priv fn log_draw_commit_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, focused: bool) {
+    let bottom = top + height
+    let offset = 0u64
+    for i in 0..s.commits.len() {
+        let n = s.commits[i].lines.len()
+        let start = offset
+        let end = offset + n
+        offset = end
+        if n > 0 && end > top && start < bottom {
+            let from = if top > start { top - start } else { 0 }
+            let to = if bottom < end { bottom - start } else { n }
+            let selected = i == s.log_sel
+            let rev = s.commits[i].rev()
+            let marked = s.marked.contains(rev)
+            let opts = log_rev_options(s.pal, focused, selected, marked)
+            let row_h = (to - from).to_u16()
+            v.indexed(i) { mut v =>
+                v.col_keyed("commit", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
+                    for li in from..to {
+                        kit_text_row(mut v, s.commits[i].lines[li], opts)
+                    }
+                }
+                v.on_click(Msg.PickCommit { index: i })
+            }
+        }
+    }
+}
+
+priv fn log_sync_visual(mut s: State) {
+    if !s.visual { return }
+    let n = s.commits.len()
+    if n == 0 {
+        s.marked.clear()
+        return
+    }
+    let a = if s.visual_anchor >= n { n - 1 } else { s.visual_anchor }
+    let b = if s.log_sel >= n { n - 1 } else { s.log_sel }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    s.marked.clear()
+    for i in lo..=hi {
+        s.marked.push(s.commits[i].rev())
+    }
+}
+
+priv fn log_revs_move(mut s: State, down: bool, count: u64, height: u64) {
+    let n = s.commits.len()
+    if n == 0 {
+        s.log_sel = 0
+        s.log_top = 0
+        log_sync_visual(mut s)
+        s.request_detail(false)
+        return
+    }
+    if s.log_sel >= n { s.log_sel = n - 1 }
+    if down {
+        if count > (n - 1) - s.log_sel { s.log_sel = n - 1 } else { s.log_sel += count }
+    } else {
+        if count >= s.log_sel { s.log_sel = 0 } else { s.log_sel -= count }
+    }
+    s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
+    log_sync_visual(mut s)
+    s.request_detail(false)
+}
+
+priv fn log_revisions_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, s.commits.len(), h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, s.commits.len(), h)
+            true
+        }
+        .Visual => {
+            if s.visual {
+                s.visual = false
+            } else {
+                s.visual = true
+                s.visual_anchor = s.log_sel
+                s.marked.clear()
+                if s.log_sel < s.commits.len() {
+                    s.marked.push(s.commits[s.log_sel].rev())
+                }
+            }
+            true
+        }
+        .SelectToggle => {
+            if s.log_sel < s.commits.len() {
+                let rev = s.commits[s.log_sel].rev()
+                let at = -1i64
+                for i in 0..s.marked.len() {
+                    if s.marked[i] == rev { at = i.to_i64() }
+                }
+                if at >= 0 {
+                    let kept: Vec<str> = []
+                    let drop = at.to_u64()
+                    for i in 0..s.marked.len() {
+                        if i != drop { kept.push(s.marked[i].clone()) }
+                    }
+                    s.marked = kept
+                } else {
+                    s.marked.push(rev)
+                }
+            }
+            let h = log_height(s)
+            log_revs_move(mut s, true, 1, h)
+            true
+        }
+        .Enter => {
+            if s.log_sel < s.commits.len() {
+                let rev = s.commits[s.log_sel].rev()
+                s.files_open = true
+                s.files_rev = rev.clone()
+                s.files.clear()
+                s.file_sel = 0
+                s.file_top = 0
+                s.outbox.push(Req.Files { rev })
+                s.request_detail(true)
+            }
+            true
+        }
+        .Escape => {
+            if s.visual || s.marked.len() > 0 {
+                s.visual = false
+                s.marked.clear()
+                true
+            } else if !s.revset.is_empty() {
+                s.revset = ""
+                s.request_log()
+                true
+            } else {
+                false
+            }
+        }
+        .NextTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            true
+        }
+        .PrevTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---- oplog view ----
+
+priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 1, focused, "")
+    let h = log_list_height(r, false)
+    let total = log_ops_total(s.ops)
+    if h > 0 && r.w > 0 {
+        let top = kit_scroll(s.op_top, 0, total, h)
+        let list_w = log_list_width(r)
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if s.ops.len() == 0 {
+                    kit_empty(mut v, s.pal, "No operations")
+                } else {
+                    log_draw_op_rows(s, mut v, top, h, focused)
+                }
+            }
+            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+        }
+    }
+}
+
+priv fn log_draw_op_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, focused: bool) {
+    let bottom = top + height
+    let offset = 0u64
+    for i in 0..s.ops.len() {
+        let n = s.ops[i].lines.len()
+        let start = offset
+        let end = offset + n
+        offset = end
+        if n > 0 && end > top && start < bottom {
+            let from = if top > start { top - start } else { 0 }
+            let to = if bottom < end { bottom - start } else { n }
+            let opts = log_sel_options(s.pal, focused, i == s.op_sel)
+            let row_h = (to - from).to_u16()
+            v.indexed(i) { mut v =>
+                v.col_keyed("op", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
+                    for li in from..to {
+                        kit_text_row(mut v, s.ops[i].lines[li], opts)
+                    }
+                }
+                v.on_click(Msg.PickOp { index: i })
+            }
+        }
+    }
+}
+
+priv fn log_ops_move(mut s: State, down: bool, count: u64, height: u64) {
+    let n = s.ops.len()
+    if n == 0 {
+        s.op_sel = 0
+        s.op_top = 0
+        return
+    }
+    if s.op_sel >= n { s.op_sel = n - 1 }
+    if down {
+        if count > (n - 1) - s.op_sel { s.op_sel = n - 1 } else { s.op_sel += count }
+    } else {
+        if count >= s.op_sel { s.op_sel = 0 } else { s.op_sel -= count }
+    }
+    s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
+}
+
+priv fn log_oplog_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, s.ops.len(), h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, s.ops.len(), h)
+            true
+        }
+        .NextTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            true
+        }
+        .PrevTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---- files view ----
+
+priv fn log_status_char(st: FileStatus) -> str {
+    match st {
+        .Added => "A",
+        .Modified => "M",
+        .Deleted => "D",
+        .Renamed => "R",
+        .Copied => "C",
+    }
+}
+
+priv fn log_status_color(st: FileStatus, pal: Palette) -> tui.Color {
+    match st {
+        .Added => pal.success,
+        .Modified => pal.warning,
+        .Deleted => pal.error,
+        .Renamed => pal.info,
+        .Copied => pal.info,
+    }
+}
+
+priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64) -> Option<u64> {
+    if rows.len() == 0 { return .None }
+    for i in 0..rows.len() {
+        if !rows[i].is_dir && rows[i].file == sel { return .Some(i) }
+    }
+    if sel < files.len() {
+        let file_path = files[sel].path.clone()
+        let best = -1i64
+        for i in 0..rows.len() {
+            if rows[i].is_dir && rows[i].collapsed && !file_path.is_empty() {
+                let prefix = "${rows[i].path}/"
+                if file_path.starts_with(prefix) { best = i.to_i64() }
+            }
+        }
+        if best >= 0 { return .Some(best.to_u64()) }
+    }
+    for i in 0..rows.len() {
+        if !rows[i].is_dir { return .Some(i) }
+    }
+    .None
+}
+
+priv fn log_parent_path(path: str) -> str {
+    let found = -1i64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = i.to_i64() }
+    }
+    if found <= 0 { return "" }
+    let end = found.to_u64()
+    let part: view str = path[0..end]
+    part.clone()
+}
+
+priv fn log_remove_collapsed(mut s: State, path: str) {
+    let kept: Vec<str> = []
+    for i in 0..s.collapsed.len() {
+        if s.collapsed[i] != path { kept.push(s.collapsed[i].clone()) }
+    }
+    s.collapsed = kept
+}
+
+priv fn log_file_sync_top(mut s: State, height: u64) {
+    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    if rows.len() == 0 {
+        s.file_top = 0
+        return
+    }
+    let .Some(pos) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+        s.file_top = 0
+        return
+    }
+    s.file_top = kit_window(pos, s.file_top, rows.len(), height)
+}
+
+priv fn log_files_move(mut s: State, down: bool, count: u64, height: u64) {
+    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    if rows.len() == 0 {
+        s.request_detail(false)
+        return
+    }
+    let .Some(start) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+        s.request_detail(false)
+        return
+    }
+    let pos = start
+    let moved = 0u64
+    if down {
+        let i = pos
+        while i + 1 < rows.len() && moved < count {
+            i += 1
+            if !rows[i].is_dir {
+                pos = i
+                moved += 1
+            }
+        }
+    } else {
+        let i = pos
+        while i > 0 && moved < count {
+            i -= 1
+            if !rows[i].is_dir {
+                pos = i
+                moved += 1
+            }
+        }
+    }
+    if moved > 0 { s.file_sel = rows[pos].file }
+    s.file_top = kit_window(pos, s.file_top, rows.len(), height)
+    s.request_detail(false)
+}
+
+priv fn log_files_jump(mut s: State, to_end: bool, height: u64) {
+    let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+    if rows.len() == 0 {
+        s.request_detail(false)
+        return
+    }
+    let target = 0u64
+    let found = false
+    if to_end {
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            if !rows[i].is_dir {
+                target = i
+                found = true
+                break
+            }
+        }
+    } else {
+        for i in 0..rows.len() {
+            if !rows[i].is_dir {
+                target = i
+                found = true
+                break
+            }
+        }
+    }
+    if found {
+        s.file_sel = rows[target].file
+        s.file_top = kit_window(target, s.file_top, rows.len(), height)
+    }
+    s.request_detail(false)
+}
+
+priv fn log_file_toggle(mut s: State) {
+    if s.files.len() == 0 || s.file_sel >= s.files.len() { return }
+    let path = s.files[s.file_sel].path.clone()
+    let parent = log_parent_path(path)
+    if parent.is_empty() { return }
+    let collapsed = s.collapsed.contains(parent)
+    if collapsed {
+        log_remove_collapsed(mut s, parent)
+    } else {
+        s.collapsed.push(parent.clone())
+        let full_rows = tree_rows(s.files, [], true)
+        let prefix = "${parent}/"
+        for i in 0..full_rows.len() {
+            if !full_rows[i].is_dir && full_rows[i].path.starts_with(prefix) {
+                s.file_sel = full_rows[i].file
+                break
+            }
+        }
+    }
+    let height = log_height(s)
+    log_file_sync_top(mut s, height)
+    s.request_detail(false)
+}
+
+priv fn log_draw_file_row(mut v: tui.View<Msg>, pal: Palette, row: TreeRow, status: FileStatus, selected: bool, focused: bool, as_tree: bool) {
+    let opts = log_sel_options(pal, focused, selected)
+    let fg = opts.foreground
+    let bg = opts.background
+    v.rich(tui.TextOptions { width: .Fill, foreground: fg, background: bg }) { mut v =>
+        if as_tree && row.depth > 0 {
+            v.span(log_indent(row.depth), tui.Style { foreground: pal.text_muted })
+        }
+        if row.is_dir {
+            let icon = if row.collapsed { "▸ " } else { "▾ " }
+            let label = "${icon}${row.name}/"
+            v.span(label, tui.Style { foreground: pal.text_muted })
+        } else {
+            let ch = log_status_char(status)
+            let sc = log_status_color(status, pal)
+            v.span("${ch} ", tui.Style { foreground: sc })
+            v.span(row.name.clone(), tui.Style { foreground: fg })
+        }
+    }
+}
+
+priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    let right = log_short_rev(s.files_rev)
+    kit_title(mut v, s.pal, "1", ["Files"], 0, focused, right)
+    let h = log_list_height(r, false)
+    if h > 0 && r.w > 0 {
+        let rows = tree_rows(s.files, s.collapsed, s.file_tree)
+        let total = rows.len()
+        let top = kit_scroll(s.file_top, 0, total, h)
+        let list_w = log_list_width(r)
+        let cursor = log_file_cursor_row(rows, s.files, s.file_sel)
+        let sel_row = 0u64
+        let has_sel = false
+        if cursor is .Some(c) {
+            sel_row = c
+            has_sel = true
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if s.files.len() == 0 {
+                    kit_empty(mut v, s.pal, "No files")
+                } else {
+                    let end = std.num.min<u64>(rows.len(), top + h)
+                    for row_i in top..end {
+                        let sr = rows[row_i].clone()
+                        let selected = has_sel && row_i == sel_row
+                        let file_index = sr.file
+                        let is_dir = sr.is_dir
+                        let status = if sr.file < s.files.len() { s.files[sr.file].status } else { FileStatus.Modified }
+                        v.indexed(row_i) { mut v =>
+                            v.row_keyed("filerow", tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                                log_draw_file_row(mut v, s.pal, sr, status, selected, focused, s.file_tree)
+                            }
+                            if !is_dir {
+                                v.on_click(Msg.PickFile { index: file_index })
+                            }
+                        }
+                    }
+                }
+            }
+            if r.w > 1 { kit_scrollbar(mut v, s.pal, top, total, h) }
+        }
+    }
+}
+
+priv fn log_files_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_files_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_files_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_files_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_files_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_files_jump(mut s, false, h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_files_jump(mut s, true, h)
+            true
+        }
+        .Enter => {
+            log_file_toggle(mut s)
+            true
+        }
+        .ToggleFileTree => {
+            let h = log_height(s)
+            s.file_tree = !s.file_tree
+            log_file_sync_top(mut s, h)
+            true
+        }
+        .Escape => {
+            s.files_open = false
+            s.files.clear()
+            s.request_detail(true)
+            true
+        }
+        _ => false,
+    }
+}

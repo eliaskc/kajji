@@ -1,0 +1,211 @@
+namespace kajji
+
+priv fn detail_panel_test_line(kind: LineKind, old_no: u32, new_no: u32, text: str) -> DiffLine {
+    DiffLine { kind, old_no, new_no, text: text.clone() }
+}
+
+priv fn detail_panel_test_detail() -> Detail {
+    Detail {
+        rev: "rev1",
+        change_id: "abcdef123456",
+        commit_id: "1234567890ab",
+        author: "Elias",
+        email: "e@x",
+        timestamp: "2026-01-01 10:00",
+        bookmarks: ["main"],
+        description: "first line",
+        stat: [text_plain("blood/file.txt | +2 -1")],
+        files: [
+            DiffFile {
+                path: "blood/file.txt",
+                status: FileStatus.Modified,
+                adds: 2,
+                dels: 1,
+                hunks: [
+                    Hunk {
+                        old_start: 1,
+                        old_count: 2,
+                        new_start: 1,
+                        new_count: 2,
+                        lines: [
+                            detail_panel_test_line(LineKind.Context, 1, 1, "context line"),
+                            detail_panel_test_line(LineKind.Del, 2, 0, "old line"),
+                            detail_panel_test_line(LineKind.Add, 0, 2, "new line"),
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn detail_panel_test_long_lines(n: u64) -> Detail {
+    let lines: Vec<DiffLine> = []
+    for i in 0..n {
+        let text = "line-${i + 1}-end"
+        lines.push(DiffLine {
+            kind: LineKind.Add,
+            new_no: (i + 1).to_u32(),
+            text,
+        })
+    }
+    Detail {
+        rev: "revlong",
+        change_id: "abcdef123456",
+        commit_id: "1234567890ab",
+        author: "Elias",
+        email: "e@x",
+        description: "scrolling",
+        files: [
+            DiffFile {
+                path: "many.txt",
+                status: FileStatus.Added,
+                adds: n.to_u32(),
+                hunks: [
+                    Hunk {
+                        new_start: 1,
+                        new_count: n.to_u32(),
+                        lines,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn detail_panel_test_split_detail() -> Detail {
+    Detail {
+        rev: "revsplit",
+        change_id: "abcdef123456",
+        commit_id: "1234567890ab",
+        author: "Elias",
+        email: "e@x",
+        files: [
+            DiffFile {
+                path: "split.txt",
+                status: FileStatus.Modified,
+                adds: 1,
+                dels: 1,
+                hunks: [
+                    Hunk {
+                        old_start: 1,
+                        old_count: 1,
+                        new_start: 1,
+                        new_count: 1,
+                        lines: [
+                            detail_panel_test_line(LineKind.Del, 1, 0, "old text here"),
+                            detail_panel_test_line(LineKind.Add, 0, 1, "new text here"),
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+test "detail panel draws the header, a file header, a line number and line text" {
+    let s = test_state()
+    s.detail = detail_panel_test_detail()
+    let app = tui.TestApp.new<Msg>(140, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("3 Detail")
+    assert app.contains("abcdef12")
+    assert app.contains("Author: Elias <e@x>")
+    assert app.contains("first line")
+    assert app.contains("blood/file.txt")
+    assert app.contains("1 │ context line")
+    assert app.contains("new line")
+    assert app.contains("old line")
+}
+
+test "scrolling the detail panel changes the visible rows" {
+    let s = test_state()
+    s.detail = detail_panel_test_long_lines(80)
+    let app = tui.TestApp.new<Msg>(140, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("line-1-end")
+    assert !app.contains("line-40-end")
+
+    let handled = detail_act(mut s, Act.NavDown)
+    assert handled
+    assert s.detail_top == 1
+
+    let width = if s.layout.detail.w > 1 { s.layout.detail.w.to_u64() - 1 } else { 0 }
+    let rows = detail_build_rows(s.detail, s.diff_split, s.diff_wrap, width)
+    let target: u64 = 0
+    let idx: u64 = 0
+    while idx < rows.len() {
+        if rows[idx].kind == DetailRowKind.Line && rows[idx].line == 40 {
+            target = idx
+            break
+        }
+        idx += 1
+    }
+    s.detail_top = target
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("line-41-end")
+    assert !app.contains("line-1-end")
+}
+
+test "split view shows old and new text on the same row" {
+    let s = test_state()
+    s.detail = detail_panel_test_split_detail()
+    s.diff_split = true
+    let app = tui.TestApp.new<Msg>(140, 40)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    let found: bool = false
+    for i in 0..40 {
+        let r = app.row(i)
+        if r.contains("old text here") && r.contains("new text here") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "syntax tones map to palette colors" {
+    let pal = Palette.dark()
+    assert detail_tone_color(pal, syntax.Tone.Keyword) == pal.warning
+    assert detail_tone_color(pal, syntax.Tone.StringLit) == pal.success
+    assert detail_tone_color(pal, syntax.Tone.Comment) == pal.text_muted
+    assert detail_tone_color(pal, syntax.Tone.Number) == pal.highlight
+    assert detail_tone_color(pal, syntax.Tone.Type) == pal.accent
+    assert detail_tone_color(pal, syntax.Tone.Function) == pal.accent
+    assert detail_tone_color(pal, syntax.Tone.Plain) == pal.text
+}
+
+test "wheel scrolls three rows and loaded clamps the top" {
+    let s = test_state()
+    s.detail = detail_panel_test_long_lines(80)
+    s.layout = layout_compute(140, 40, s)
+    detail_loaded(mut s)
+    assert s.detail_top == 0
+    detail_wheel(mut s, true)
+    assert s.detail_top == 3
+    detail_wheel(mut s, false)
+    assert s.detail_top == 0
+    s.detail_top = 100000
+    detail_loaded(mut s)
+    let h = if s.layout.detail.h > 1 { s.layout.detail.h.to_u64() - 1 } else { 0 }
+    let width = if s.layout.detail.w > 1 { s.layout.detail.w.to_u64() - 1 } else { 0 }
+    let rows = detail_build_rows(s.detail, s.diff_split, s.diff_wrap, width)
+    assert rows.len() > h
+    assert s.detail_top == rows.len() - h
+}
+
+test "detail acts scroll, toggle style and wrap, and reject unrelated acts" {
+    let s = test_state()
+    s.detail = detail_panel_test_detail()
+    s.layout = layout_compute(140, 40, s)
+    assert detail_act(mut s, Act.ScrollRight)
+    assert s.detail_x == 8
+    assert detail_act(mut s, Act.ScrollLeft)
+    assert s.detail_x == 0
+    assert detail_act(mut s, Act.ToggleDiffStyle)
+    assert s.diff_split
+    s.detail_x = 12
+    assert detail_act(mut s, Act.ToggleDiffWrap)
+    assert s.diff_wrap
+    assert s.detail_x == 0
+    assert !detail_act(mut s, Act.Quit)
+}

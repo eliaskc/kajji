@@ -1,0 +1,8 @@
+Package {
+    name: "kajji"
+    version: "0.1.0"
+    entry: "kajji.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "syntax", source: .Blood }]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

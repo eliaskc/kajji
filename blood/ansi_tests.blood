@@ -1,0 +1,84 @@
+namespace kajji
+
+test "ansi plain text is one unstyled span" {
+    let t = ansi_parse("hello world")
+    assert t.s == "hello world"
+    assert t.spans.len() == 1
+    assert t.spans[0].off == 0
+    assert t.spans[0].len == 11
+    assert t.spans[0].fg == tui.Color {}
+    assert t.spans[0].attrs == 0
+    assert ansi_strip("hello world") == "hello world"
+}
+
+test "ansi parses one foreground color" {
+    let t = ansi_parse("\u{1b}[31mred\u{1b}[39m")
+    assert t.s == "red"
+    assert t.spans.len() == 1
+    assert t.spans[0].fg == tui.Color.ansi(1)
+    assert t.spans[0].len == 3
+    assert ansi_strip("\u{1b}[31mred\u{1b}[39m") == "red"
+}
+
+test "ansi parses bold and color then reset" {
+    let t = ansi_parse("\u{1b}[1m\u{1b}[38;5;2m@\u{1b}[0m work")
+    assert t.s == "@ work"
+    assert t.spans.len() == 2
+    assert t.spans[0].off == 0
+    assert t.spans[0].len == 1
+    assert t.spans[0].attrs == ui.tokens.ATTR_BOLD
+    assert t.spans[0].fg == tui.Color.palette(2)
+    assert t.spans[1].off == 1
+    assert t.spans[1].len == 5
+    assert t.spans[1].fg == tui.Color {}
+    assert t.spans[1].attrs == 0
+}
+
+test "ansi parses 256 colors and truecolor backgrounds" {
+    let t = ansi_parse("\u{1b}[38;5;196mx\u{1b}[48;5;21my\u{1b}[38;2;1;2;3mz\u{1b}[48;2;4;5;6mw")
+    assert t.s == "xyzw"
+    assert t.spans.len() == 4
+    assert t.spans[0].fg == tui.Color.palette(196)
+    assert t.spans[1].bg == tui.Color.palette(21)
+    assert t.spans[2].fg == tui.Color.rgb(1, 2, 3)
+    assert t.spans[3].bg == tui.Color.rgb(4, 5, 6)
+    assert t.spans[3].fg == tui.Color.rgb(1, 2, 3)
+}
+
+test "ansi keeps text after reset and covers the whole string" {
+    let t = ansi_parse("\u{1b}[1;32mgreen\u{1b}[0m after")
+    assert t.s == "green after"
+    let total: u64 = 0
+    for sp in t.spans { total += sp.len.to_u64() }
+    assert total == t.s.len()
+    assert t.spans[t.spans.len() - 1].len == 6
+    assert t.spans[t.spans.len() - 1].attrs == 0
+}
+
+test "ansi skips non-SGR escapes" {
+    let t = ansi_parse("a\u{1b}[2Jb\u{1b}[?25hc")
+    assert t.s == "abc"
+    assert t.spans.len() == 1
+    assert t.spans[0].len == 3
+}
+
+test "ansi_text_slice drops leading cells and keeps styles" {
+    let t = ansi_parse("\u{1b}[31mabc\u{1b}[32mdef")
+    let s = ansi_text_slice(t, 2)
+    assert s.s == "cdef"
+    assert s.spans.len() == 2
+    assert s.spans[0].off == 0
+    assert s.spans[0].len == 1
+    assert s.spans[0].fg == tui.Color.ansi(1)
+    assert s.spans[1].off == 1
+    assert s.spans[1].len == 3
+    assert s.spans[1].fg == tui.Color.ansi(2)
+    assert ansi_text_slice(t, 0).s == "abcdef"
+    assert ansi_text_slice(t, 99).s == ""
+}
+
+test "ansi_text_slice does not cut inside a UTF-8 character" {
+    let t = ansi_parse("aébc")
+    let s = ansi_text_slice(t, 2)
+    assert s.s == "bc"
+}

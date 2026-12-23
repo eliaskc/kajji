@@ -1,0 +1,309 @@
+namespace kajji
+
+priv fn detail_test_line(kind: LineKind, old_no: u32, new_no: u32, text: str) -> DiffLine {
+    DiffLine { kind, old_no, new_no, text: text.clone() }
+}
+
+priv fn detail_test_detail() -> Detail {
+    let main_h0 = Hunk {
+        old_start: 1,
+        old_count: 3,
+        new_start: 1,
+        new_count: 3,
+        lines: [
+            detail_test_line(LineKind.Context, 1, 1, "fn main() {"),
+            detail_test_line(LineKind.Del, 2, 0, "    old();"),
+            detail_test_line(LineKind.Add, 0, 2, "    new();"),
+            detail_test_line(LineKind.Context, 3, 3, "}"),
+        ],
+    }
+    let main_h1 = Hunk {
+        old_start: 10,
+        old_count: 0,
+        new_start: 10,
+        new_count: 1,
+        lines: [
+            detail_test_line(LineKind.Add, 0, 10, "more"),
+        ],
+    }
+    let add_h = Hunk {
+        old_start: 0,
+        old_count: 0,
+        new_start: 1,
+        new_count: 1,
+        lines: [detail_test_line(LineKind.Add, 0, 1, "hello")],
+    }
+    let del_h = Hunk {
+        old_start: 1,
+        old_count: 1,
+        new_start: 0,
+        new_count: 0,
+        lines: [detail_test_line(LineKind.Del, 1, 0, "bye")],
+    }
+    let files: Vec<DiffFile> = [
+        DiffFile {
+            path: "src/main.rs",
+            status: FileStatus.Modified,
+            adds: 2,
+            dels: 1,
+            hunks: [main_h0, main_h1],
+        },
+        DiffFile {
+            path: "new.txt",
+            status: FileStatus.Added,
+            adds: 1,
+            hunks: [add_h],
+        },
+        DiffFile {
+            path: "old.txt",
+            status: FileStatus.Deleted,
+            dels: 1,
+            hunks: [del_h],
+        },
+        DiffFile {
+            path: "img.png",
+            status: FileStatus.Modified,
+            binary: true,
+        },
+        DiffFile {
+            path: "new_name",
+            old_path: "old_name",
+            status: FileStatus.Renamed,
+        },
+    ]
+    Detail {
+        rev: "rev1",
+        change_id: "abcdef123456",
+        commit_id: "1234567890ab",
+        author: "Elias",
+        email: "e@x",
+        timestamp: "2026-01-01 10:00",
+        bookmarks: ["main"],
+        description: "first line\nsecond line",
+        stat: [text_plain("a | +"), text_plain("1 file changed")],
+        files,
+    }
+}
+
+priv fn detail_test_split_detail() -> Detail {
+    let pair_h = Hunk {
+        old_start: 1,
+        old_count: 4,
+        new_start: 1,
+        new_count: 3,
+        lines: [
+            detail_test_line(LineKind.Context, 1, 1, "ctx"),
+            detail_test_line(LineKind.Del, 2, 0, "d1"),
+            detail_test_line(LineKind.Del, 3, 0, "d2"),
+            detail_test_line(LineKind.Add, 0, 2, "a1"),
+            detail_test_line(LineKind.Context, 4, 4, "ctx2"),
+        ],
+    }
+    let add_h = Hunk {
+        new_start: 1,
+        new_count: 2,
+        lines: [
+            detail_test_line(LineKind.Add, 0, 1, "x"),
+            detail_test_line(LineKind.Add, 0, 2, "y"),
+        ],
+    }
+    let del_h = Hunk {
+        old_start: 1,
+        old_count: 1,
+        lines: [detail_test_line(LineKind.Del, 1, 0, "z")],
+    }
+    Detail {
+        rev: "rev2",
+        files: [
+            DiffFile {
+                path: "pair.txt",
+                status: FileStatus.Modified,
+                hunks: [pair_h],
+            },
+            DiffFile {
+                path: "add.txt",
+                status: FileStatus.Added,
+                hunks: [add_h],
+            },
+            DiffFile {
+                path: "del.txt",
+                status: FileStatus.Deleted,
+                hunks: [del_h],
+            },
+        ],
+    }
+}
+
+priv fn detail_test_long_detail() -> Detail {
+    Detail {
+        rev: "rev3",
+        files: [
+            DiffFile {
+                path: "long.txt",
+                status: FileStatus.Added,
+                adds: 1,
+                hunks: [
+                    Hunk {
+                        new_start: 1,
+                        new_count: 1,
+                        lines: [detail_test_line(LineKind.Add, 0, 1, "abcdefghijklmnopqrstuvwxy")],
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+test "unified rows have the full order for headers, stats and files" {
+    let d = detail_test_detail()
+    let rows = detail_build_rows(d, false, false, 80)
+    assert rows.len() == 29
+    assert rows[0].kind == DetailRowKind.HeaderId
+    assert rows[1].kind == DetailRowKind.HeaderAuthor
+    assert rows[2].kind == DetailRowKind.Blank
+    assert rows[3].kind == DetailRowKind.Description
+    assert rows[3].index == 0
+    assert rows[4].kind == DetailRowKind.Description
+    assert rows[4].index == 1
+    assert rows[5].kind == DetailRowKind.Blank
+    assert rows[6].kind == DetailRowKind.Stat
+    assert rows[6].index == 0
+    assert rows[7].kind == DetailRowKind.Stat
+    assert rows[7].index == 1
+    assert rows[8].kind == DetailRowKind.Rule
+    assert rows[9].kind == DetailRowKind.Blank
+    assert rows[10].kind == DetailRowKind.FileHeader
+    assert rows[10].file == 0
+    assert rows[11].kind == DetailRowKind.Line
+    assert rows[11].hunk == 0
+    assert rows[11].line == 0
+    assert rows[11].line_right == 0
+    assert rows[12].kind == DetailRowKind.Line
+    assert rows[13].kind == DetailRowKind.Line
+    assert rows[14].kind == DetailRowKind.Line
+    assert rows[15].kind == DetailRowKind.HunkGap
+    assert rows[15].file == 0
+    assert rows[15].hunk == 1
+    assert rows[16].kind == DetailRowKind.Line
+    assert rows[16].hunk == 1
+    assert rows[17].kind == DetailRowKind.Blank
+    assert rows[18].kind == DetailRowKind.FileHeader
+    assert rows[18].file == 1
+    assert rows[19].kind == DetailRowKind.Line
+    assert rows[19].file == 1
+    assert rows[20].kind == DetailRowKind.Blank
+    assert rows[21].kind == DetailRowKind.FileHeader
+    assert rows[21].file == 2
+    assert rows[22].kind == DetailRowKind.Line
+    assert rows[23].kind == DetailRowKind.Blank
+    assert rows[24].kind == DetailRowKind.FileHeader
+    assert rows[24].file == 3
+    assert rows[25].kind == DetailRowKind.Note
+    assert rows[25].file == 3
+    assert rows[26].kind == DetailRowKind.Blank
+    assert rows[27].kind == DetailRowKind.FileHeader
+    assert rows[27].file == 4
+    assert rows[28].kind == DetailRowKind.Note
+    assert rows[28].file == 4
+}
+
+test "empty description becomes the placeholder row" {
+    let d = Detail { rev: "r" }
+    let rows = detail_build_rows(d, false, false, 80)
+    assert rows[3].kind == DetailRowKind.Description
+    assert rows[3].index == 0
+    assert rows[4].kind == DetailRowKind.Blank
+}
+
+test "split rows pair deletion and addition runs" {
+    let d = detail_test_split_detail()
+    let rows = detail_build_rows(d, true, false, 80)
+    let pair_lines: Vec<DetailRow> = []
+    let add_lines: Vec<DetailRow> = []
+    let del_lines: Vec<DetailRow> = []
+    for r in rows {
+        if r.kind == DetailRowKind.Line {
+            if r.file == 0 && r.hunk == 0 { pair_lines.push(r) }
+            if r.file == 1 { add_lines.push(r) }
+            if r.file == 2 { del_lines.push(r) }
+        }
+    }
+    assert pair_lines.len() == 4
+    assert pair_lines[0].line == 0
+    assert pair_lines[0].line_right == 0
+    assert pair_lines[0].has_left && pair_lines[0].has_right
+    assert pair_lines[1].line == 1
+    assert pair_lines[1].line_right == 3
+    assert pair_lines[1].has_left && pair_lines[1].has_right
+    assert pair_lines[2].line == 2
+    assert pair_lines[2].line_right == 0
+    assert pair_lines[2].has_left
+    assert !pair_lines[2].has_right
+    assert pair_lines[3].line == 4
+    assert pair_lines[3].line_right == 4
+    assert pair_lines[3].has_left && pair_lines[3].has_right
+
+    assert add_lines.len() == 2
+    assert !add_lines[0].has_left && add_lines[0].has_right
+    assert add_lines[0].line_right == 0
+    assert !add_lines[1].has_left && add_lines[1].has_right
+    assert add_lines[1].line_right == 1
+
+    assert del_lines.len() == 1
+    assert del_lines[0].has_left && !del_lines[0].has_right
+    assert del_lines[0].line == 0
+}
+
+test "wrapping produces continuation rows" {
+    let d = detail_test_long_detail()
+    let rows = detail_build_rows(d, false, true, 15)
+    let lines: Vec<DetailRow> = []
+    for r in rows {
+        if r.kind == DetailRowKind.Line { lines.push(r) }
+    }
+    assert lines.len() == 3
+    assert lines[0].part == 0
+    assert lines[0].line == 0
+    assert lines[1].part == 1
+    assert lines[1].line == 0
+    assert lines[2].part == 2
+    assert lines[2].line == 0
+    let unwrapped = detail_build_rows(d, false, false, 15)
+    let count: u64 = 0
+    for r in unwrapped {
+        if r.kind == DetailRowKind.Line { count += 1 }
+    }
+    assert count == 1
+}
+
+test "split wrapping produces continuation rows when needed" {
+    let d = detail_test_long_detail()
+    let rows = detail_build_rows(d, true, true, 60)
+    let lines: Vec<DetailRow> = []
+    for r in rows {
+        if r.kind == DetailRowKind.Line { lines.push(r) }
+    }
+    // side width 29, prefix 6, room 23 -> one 25 char line wraps into 2 parts
+    assert lines.len() == 2
+    assert lines[0].part == 0
+    assert lines[1].part == 1
+}
+
+test "hunk and file navigation" {
+    let d = detail_test_detail()
+    let rows = detail_build_rows(d, false, false, 80)
+    assert detail_next_hunk(rows, 0) == 11
+    assert detail_next_hunk(rows, 11) == 16
+    assert detail_next_hunk(rows, 16) == 19
+    assert detail_next_hunk(rows, 28) == 28
+    assert detail_prev_hunk(rows, 20) == 19
+    assert detail_prev_hunk(rows, 16) == 11
+    assert detail_prev_hunk(rows, 0) == 0
+    assert detail_next_file(rows, 0) == 10
+    assert detail_next_file(rows, 10) == 18
+    assert detail_next_file(rows, 18) == 21
+    assert detail_next_file(rows, 27) == 27
+    assert detail_prev_file(rows, 20) == 18
+    assert detail_prev_file(rows, 10) == 10
+    assert detail_prev_file(rows, 0) == 0
+}

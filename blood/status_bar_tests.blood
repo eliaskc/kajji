@@ -1,0 +1,69 @@
+namespace kajji
+
+test "status hints fit a given width" {
+    let hints: Vec<Hint> = [hint("a", "one"), hint("bb", "two")]
+    // "a one" is 5 cells; "bb two" is 6, plus 3 for " • " between them.
+    assert status_fit_hints(hints, 0) == 0
+    assert status_fit_hints(hints, 4) == 0
+    assert status_fit_hints(hints, 5) == 1
+    assert status_fit_hints(hints, 13) == 1
+    assert status_fit_hints(hints, 14) == 2
+    assert status_fit_hints(hints, 100) == 2
+}
+
+test "status bar shows revisions hints and global hints" {
+    let s = test_state()
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("NORMAL")
+    assert app.contains("n new")
+    assert app.contains("s squash")
+    assert app.contains("r rebase")
+    assert app.contains("d describe")
+    assert app.contains("space select")
+    assert app.contains("v visual")
+    assert app.contains("/ filter")
+    assert app.contains("ctrl+p commands")
+    assert app.contains("ctrl+x layout")
+    assert app.contains("v0.1.0")
+}
+
+test "status bar mode word changes with visual and files" {
+    let s = test_state()
+    s.visual = true
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("VISUAL")
+
+    let s2 = test_state()
+    s2.files_open = true
+    s2.focus = Focus.Log
+    let app2 = tui.TestApp.new<Msg>(140, 30)
+    app2.draw { mut v => status_draw(s2, mut v) }
+    assert app2.contains("FILES")
+}
+
+test "status bar drops hints to fit a narrow screen" {
+    let s = test_state()
+    let app = tui.TestApp.new<Msg>(60, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("NORMAL")
+    assert app.contains("n new")
+    assert !app.contains("s squash")
+    assert app.contains("ctrl+p commands")
+    assert app.contains("ctrl+x layout")
+    assert app.contains("v0.1.0")
+    assert !app.contains("…")
+}
+
+test "status bar shows notice and working notes" {
+    let s = test_state()
+    s.notice = "something failed"
+    s.notice_error = true
+    s.busy = 1
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("something failed")
+    assert app.contains("working…")
+    assert app.contains("v0.1.0")
+}

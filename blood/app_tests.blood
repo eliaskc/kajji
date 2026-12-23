@@ -1,0 +1,56 @@
+namespace kajji
+
+priv fn key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+/// A state with two revisions and one bookmark, for tests that draw.
+pub fn test_state() -> State {
+    let s = State.new("/tmp/repo", "repo")
+    s.log_loading = false
+    s.commits = [
+        Commit { change_id: "aaaa", commit_id: "1111", description: "first", lines: [text_plain("@  aaaa first")] },
+        Commit { change_id: "bbbb", commit_id: "2222", description: "second", lines: [text_plain("○  bbbb second")] },
+    ]
+    s.bookmarks = [Bookmark { name: "main", change_id: "bbbb" }]
+    s
+}
+
+test "keys match their tokens" {
+    assert key_matches("j,down", key('j', 0))
+    assert key_matches("j,down", key(terminal.KEY_DOWN, 0))
+    assert !key_matches("j,down", key('k', 0))
+    assert key_matches("ctrl+u", key('u', terminal.MOD_CTRL))
+    assert !key_matches("u", key('u', terminal.MOD_CTRL))
+    assert key_matches("N", key('N', terminal.MOD_SHIFT))
+    assert !key_matches("n", key('N', terminal.MOD_SHIFT))
+    assert key_matches("?", key('?', terminal.MOD_SHIFT))
+    assert key_matches("shift+tab", key(terminal.KEY_TAB, terminal.MOD_SHIFT))
+    assert key_matches("space", key(' ', 0))
+}
+
+test "a context binding wins over a global one" {
+    assert command_for(Ctx.Revisions, key('d', 0)) == .Some(Act.JjDescribe)
+    assert command_for(Ctx.Bookmarks, key('d', 0)) == .Some(Act.BookmarkDelete)
+    assert command_for(Ctx.Detail, key('q', 0)) == .Some(Act.Quit)
+}
+
+test "the screen shows the four panels" {
+    let s = test_state()
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("1 Revisions Oplog")
+    assert app.contains("2 Bookmarks")
+    assert app.contains("3 Detail")
+    assert app.contains("4 Command log")
+    assert app.contains("aaaa first")
+}
+
+test "j moves the selection and asks for the detail" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let _ = app_event(mut s, key('j', 0), b"")
+    assert s.log_sel == 1
+    assert s.detail_rev == "bbbb"
+    assert s.outbox.len() == 1
+}

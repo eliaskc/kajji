@@ -1,0 +1,216 @@
+/// The command table: one row per thing the user can do in a context. Key handling, the status
+/// bar hints and the command palette all read this table, so they can't disagree.
+namespace kajji
+
+pub struct Command {
+    act: Act
+    /// Keys that run it, separated by commas: "j,down", "ctrl+u", "shift+tab", "N", "space".
+    keys: str
+    title: str
+    ctx: Ctx
+    /// Whether the status bar shows it as a hint.
+    hint: bool = false
+}
+
+priv fn cmd(act: Act, keys: str, title: str, ctx: Ctx) -> Command {
+    Command { act, keys: keys.clone(), title: title.clone(), ctx }
+}
+
+priv fn cmd_hint(act: Act, keys: str, title: str, ctx: Ctx) -> Command {
+    Command { act, keys: keys.clone(), title: title.clone(), ctx, hint: true }
+}
+
+/// Every command, most specific contexts first.
+pub fn commands() -> Vec<Command> {
+    [
+        cmd(.NavDown, "j,down", "down", .Revisions),
+        cmd(.NavUp, "k,up", "up", .Revisions),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Revisions),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Revisions),
+        cmd(.NavTop, "g,home", "top", .Revisions),
+        cmd(.NavBottom, "G,end", "bottom", .Revisions),
+        cmd(.NextTab, "],l,right", "next tab", .Revisions),
+        cmd(.PrevTab, "[,h,left", "previous tab", .Revisions),
+        cmd(.Enter, "enter", "view files", .Revisions),
+        cmd_hint(.JjNew, "n", "new", .Revisions),
+        cmd(.JjNewMenu, "N", "new menu", .Revisions),
+        cmd(.JjEdit, "e", "edit", .Revisions),
+        cmd_hint(.JjSquash, "s", "squash", .Revisions),
+        cmd_hint(.JjRebase, "r", "rebase", .Revisions),
+        cmd_hint(.JjDescribe, "d", "describe", .Revisions),
+        cmd(.JjAbandon, "a", "abandon", .Revisions),
+        cmd(.JjDuplicate, "D", "duplicate", .Revisions),
+        cmd(.BookmarkSet, "b", "set bookmark", .Revisions),
+        cmd_hint(.SelectToggle, "space", "select", .Revisions),
+        cmd_hint(.Visual, "v", "visual", .Revisions),
+        cmd_hint(.Search, "/", "filter", .Revisions),
+        cmd(.Escape, "escape", "clear", .Revisions),
+
+        cmd(.NavDown, "j,down", "down", .Files),
+        cmd(.NavUp, "k,up", "up", .Files),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Files),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Files),
+        cmd(.NavTop, "g,home", "top", .Files),
+        cmd(.NavBottom, "G,end", "bottom", .Files),
+        cmd_hint(.Enter, "enter", "toggle folder", .Files),
+        cmd_hint(.Escape, "escape", "back", .Files),
+        cmd_hint(.JjRestore, "d", "discard", .Files),
+        cmd_hint(.ToggleFileTree, "-", "tree/list", .Files),
+        cmd_hint(.ToggleDiffStyle, "v", "diff view", .Files),
+        cmd_hint(.ToggleDiffWrap, "w", "wrap", .Files),
+
+        cmd(.NavDown, "j,down", "down", .Oplog),
+        cmd(.NavUp, "k,up", "up", .Oplog),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Oplog),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Oplog),
+        cmd(.NavTop, "g,home", "top", .Oplog),
+        cmd(.NavBottom, "G,end", "bottom", .Oplog),
+        cmd(.NextTab, "],l,right", "next tab", .Oplog),
+        cmd(.PrevTab, "[,h,left", "previous tab", .Oplog),
+        cmd_hint(.JjRestore, "d", "restore", .Oplog),
+
+        cmd(.NavDown, "j,down", "down", .Bookmarks),
+        cmd(.NavUp, "k,up", "up", .Bookmarks),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Bookmarks),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Bookmarks),
+        cmd(.NavTop, "g,home", "top", .Bookmarks),
+        cmd(.NavBottom, "G,end", "bottom", .Bookmarks),
+        cmd_hint(.Enter, "enter", "view revisions", .Bookmarks),
+        cmd_hint(.BookmarkCreate, "c", "create", .Bookmarks),
+        cmd_hint(.BookmarkMove, "m", "move", .Bookmarks),
+        cmd_hint(.BookmarkRename, "r", "rename", .Bookmarks),
+        cmd_hint(.BookmarkDelete, "d", "delete", .Bookmarks),
+        cmd(.BookmarkForget, "x", "forget", .Bookmarks),
+        cmd(.JjNew, "n", "new", .Bookmarks),
+        cmd(.JjEdit, "e", "edit", .Bookmarks),
+        cmd_hint(.Search, "/", "filter", .Bookmarks),
+        cmd_hint(.BookmarkCycleView, "-", "cycle view", .Bookmarks),
+        cmd(.Escape, "escape", "clear filter", .Bookmarks),
+
+        cmd(.NavDown, "j,down", "scroll down", .Detail),
+        cmd(.NavUp, "k,up", "scroll up", .Detail),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Detail),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Detail),
+        cmd(.NavTop, "g,home", "top", .Detail),
+        cmd(.NavBottom, "G,end", "bottom", .Detail),
+        cmd(.ScrollLeft, "h,left", "scroll left", .Detail),
+        cmd(.ScrollRight, "l,right", "scroll right", .Detail),
+        cmd_hint(.ToggleDiffStyle, "v", "diff view", .Detail),
+        cmd_hint(.ToggleDiffWrap, "w", "wrap", .Detail),
+        cmd_hint(.PrevHunk, "[", "previous hunk", .Detail),
+        cmd_hint(.NextHunk, "]", "next hunk", .Detail),
+        cmd_hint(.PrevFile, "{", "previous file", .Detail),
+        cmd_hint(.NextFile, "}", "next file", .Detail),
+
+        cmd_hint(.NavDown, "j,down", "scroll down", .CommandLog),
+        cmd_hint(.NavUp, "k,up", "scroll up", .CommandLog),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .CommandLog),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .CommandLog),
+        cmd(.NavTop, "g,home", "top", .CommandLog),
+        cmd(.NavBottom, "G,end", "bottom", .CommandLog),
+
+        cmd(.Quit, "q", "quit", .Global),
+        cmd(.FocusNext, "tab", "next panel", .Global),
+        cmd(.FocusPrev, "shift+tab", "previous panel", .Global),
+        cmd(.FocusLog, "1", "focus log panel", .Global),
+        cmd(.FocusBookmarks, "2", "focus bookmarks panel", .Global),
+        cmd(.FocusDetail, "3", "focus detail panel", .Global),
+        cmd(.FocusCommandLog, "4", "focus command log", .Global),
+        cmd(.Palette, "ctrl+p,?", "commands", .Global),
+        cmd(.Refresh, "ctrl+r", "refresh", .Global),
+        cmd(.ToggleFocusMode, "ctrl+x", "layout", .Global),
+        cmd(.GitFetch, "f", "git fetch", .Global),
+        cmd(.GitFetchMenu, "F", "fetch menu", .Global),
+        cmd(.GitPush, "p", "git push", .Global),
+        cmd(.GitPushMenu, "P", "push menu", .Global),
+        cmd(.JjUndo, "u", "undo", .Global),
+        cmd(.JjRedo, "U", "redo", .Global),
+    ]
+}
+
+priv const KEY_MODS: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER
+
+priv fn key_named(name: str) -> u32 {
+    if name == "tab" { terminal.KEY_TAB }
+    else if name == "enter" { terminal.KEY_ENTER }
+    else if name == "escape" { terminal.KEY_ESCAPE }
+    else if name == "backspace" { terminal.KEY_BACKSPACE }
+    else if name == "delete" { terminal.KEY_DELETE }
+    else if name == "up" { terminal.KEY_UP }
+    else if name == "down" { terminal.KEY_DOWN }
+    else if name == "left" { terminal.KEY_LEFT }
+    else if name == "right" { terminal.KEY_RIGHT }
+    else if name == "pageup" { terminal.KEY_PAGE_UP }
+    else if name == "pagedown" { terminal.KEY_PAGE_DOWN }
+    else if name == "home" { terminal.KEY_HOME }
+    else if name == "end" { terminal.KEY_END }
+    else { 0 }
+}
+
+priv fn key_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Whether `ev` is a press of the one key `token` names, such as "ctrl+u", "N" or "space".
+pub fn key_token_matches(token: str, ev: terminal.Event) -> bool {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    let have = mods & KEY_MODS
+    let want: u8 = 0
+    let base = ""
+    // A lone "+" is the plus key, so only split when something follows the last "+".
+    let parts: Vec<str> = if token.len() > 1 { token.split("+") } else { [] }
+    if parts.len() == 0 { parts.push(token.clone()) }
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if i + 1 < parts.len() {
+            if p == "ctrl" { want |= terminal.MOD_CTRL }
+            else if p == "shift" { want |= terminal.MOD_SHIFT }
+            else if p == "alt" { want |= terminal.MOD_ALT }
+            else if p == "super" { want |= terminal.MOD_SUPER }
+        } else {
+            base = p
+        }
+    }
+    if base == "space" { base = " " }
+    let named = key_named(base)
+    if named != 0 { return code == named && have == want }
+    if base.len() != 1 { return false }
+    let c = base.byte(0).to_u32()
+    if (want & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 {
+        return key_lower(code) == key_lower(c) && have == want
+    }
+    // A plain character: shift is part of what the key types, so it doesn't count as a modifier.
+    if (have & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return false }
+    let target = if (want & terminal.MOD_SHIFT) != 0 && c >= 'a' && c <= 'z' { c - 32 } else { c }
+    code == target
+}
+
+/// Whether `ev` matches any key in `keys` ("j,down").
+pub fn key_matches(keys: str, ev: terminal.Event) -> bool {
+    // "," alone is the comma key.
+    if keys == "," { return key_token_matches(keys, ev) }
+    for token in keys.split(",") {
+        if !token.is_empty() && key_token_matches(token, ev) { return true }
+    }
+    false
+}
+
+/// The command `ev` runs in `ctx`: one bound in `ctx` wins over a global one.
+pub fn command_for(ctx: Ctx, ev: terminal.Event) -> Option<Act> {
+    let all = commands()
+    for c in all {
+        if c.ctx == ctx && key_matches(c.keys, ev) { return .Some(c.act) }
+    }
+    for c in all {
+        if c.ctx == Ctx.Global && key_matches(c.keys, ev) { return .Some(c.act) }
+    }
+    .None
+}
+
+/// The first key of a command, as the status bar shows it.
+pub fn command_first_key(c: Command) -> str {
+    if c.keys == "," { return "," }
+    let parts = c.keys.split(",")
+    if parts.len() > 0 { parts[0].clone() } else { "" }
+}

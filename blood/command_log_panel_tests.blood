@@ -1,0 +1,96 @@
+namespace kajji
+
+priv fn command_log_test_lines(n: u64) -> Vec<Text> {
+    let lines: Vec<Text> = []
+    for i in 0..n {
+        lines.push(text_plain("output ${i}"))
+    }
+    lines
+}
+
+test "command log row count counts commands and output" {
+    let s = test_state()
+    assert command_log_row_count(s) == 0
+    s.command_log = [
+        CmdEntry { command: "jj log", ok: true, output: [text_plain("a"), text_plain("b")] },
+        CmdEntry { command: "jj new", ok: false, output: [] },
+    ]
+    assert command_log_row_count(s) == 4
+}
+
+test "command log follows the tail and clamps small lists" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let height = s.layout.command_log.h.to_u64() - 1
+    assert height > 0
+    s.command_log = [CmdEntry { command: "jj log", ok: true, output: command_log_test_lines(30) }]
+    let total = command_log_row_count(s)
+    assert total > height
+    s.command_top = 0
+    command_log_follow(mut s)
+    assert s.command_top == total - height
+
+    s.command_log = [CmdEntry { command: "jj new", ok: true, output: [] }]
+    s.command_top = 3
+    command_log_follow(mut s)
+    assert s.command_top == 0
+}
+
+test "command log scroll stays in range" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let height = s.layout.command_log.h.to_u64() - 1
+    assert height > 0
+    s.command_log = [CmdEntry { command: "jj log", ok: true, output: command_log_test_lines(30) }]
+    let total = command_log_row_count(s)
+    let max_top = total - height
+
+    s.command_top = 0
+    assert command_log_act(mut s, Act.NavUp)
+    assert s.command_top == 0
+    assert command_log_act(mut s, Act.NavDown)
+    assert s.command_top == 1
+    assert command_log_act(mut s, Act.NavBottom)
+    assert s.command_top == max_top
+    assert command_log_act(mut s, Act.NavDown)
+    assert s.command_top == max_top
+    assert command_log_act(mut s, Act.NavTop)
+    assert s.command_top == 0
+
+    assert command_log_act(mut s, Act.PageDown)
+    assert s.command_top == height / 2
+    assert command_log_act(mut s, Act.PageUp)
+    assert s.command_top == 0
+
+    command_log_wheel(mut s, true)
+    assert s.command_top == 3
+    command_log_wheel(mut s, false)
+    assert s.command_top == 0
+}
+
+test "command log draws commands and their output" {
+    let s = test_state()
+    s.command_log = [
+        CmdEntry { command: "jj new", ok: true, output: [text_plain("Working copy change"), text_plain("parent aaaa")] },
+        CmdEntry { command: "jj log", ok: false, output: [] },
+    ]
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => command_log_draw(s, mut v, Rect { x: 0, y: 0, w: 80, h: 10 }) }
+    assert app.contains("4 Command log")
+    assert app.contains("$$ jj new")
+    assert app.contains("Working copy change")
+    assert app.contains("parent aaaa")
+    assert app.contains("$$ jj log")
+}
+
+test "command log empty and running states" {
+    let s = test_state()
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("No commands executed yet")
+
+    s.busy = 1
+    let app2 = tui.TestApp.new<Msg>(100, 30)
+    app2.draw { mut v => app_draw(mut s, mut v) }
+    assert app2.contains("running…")
+}

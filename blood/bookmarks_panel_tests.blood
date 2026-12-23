@@ -1,0 +1,139 @@
+namespace kajji
+
+priv fn bookmarks_test_three() -> State {
+    let s = test_state()
+    s.bookmarks = [
+        Bookmark { name: "main", change_id: "aaaa", change_short: "aaaa", description: "first" },
+        Bookmark { name: "feat", remote: "origin", change_id: "bbbb", change_short: "bbbb", description: "remote work" },
+        Bookmark { name: "local2", change_id: "cccc", change_short: "cccc", description: "another" },
+    ]
+    s
+}
+
+test "bookmarks view filter shows local, remote or all" {
+    let s = bookmarks_test_three()
+    s.bookmark_view = BookmarkView.Local
+    let local = bookmarks_visible(s)
+    assert local.len() == 2
+    assert local[0] == 0
+    assert local[1] == 2
+
+    s.bookmark_view = BookmarkView.Remote
+    let remote = bookmarks_visible(s)
+    assert remote.len() == 1
+    assert remote[0] == 1
+
+    s.bookmark_view = BookmarkView.All
+    let all = bookmarks_visible(s)
+    assert all.len() == 3
+    assert all[0] == 0
+    assert all[1] == 1
+    assert all[2] == 2
+}
+
+test "bookmarks text filter keeps matching names" {
+    let s = bookmarks_test_three()
+    s.bookmark_view = BookmarkView.All
+    s.bookmark_filter = "LO"
+    let vis = bookmarks_visible(s)
+    assert vis.len() == 1
+    assert vis[0] == 2
+
+    s.bookmark_filter = "A"
+    let a = bookmarks_visible(s)
+    assert a.len() == 3
+
+    s.bookmark_filter = "zzz"
+    assert bookmarks_visible(s).len() == 0
+}
+
+test "bookmarks navigation stays inside visible rows" {
+    let s = bookmarks_test_three()
+    s.bookmark_view = BookmarkView.Local
+    s.bookmark_sel = 0
+    assert bookmarks_act(mut s, Act.NavDown)
+    assert s.bookmark_sel == 2
+    assert bookmarks_act(mut s, Act.NavDown)
+    assert s.bookmark_sel == 2
+    assert bookmarks_act(mut s, Act.NavUp)
+    assert s.bookmark_sel == 0
+    assert bookmarks_act(mut s, Act.NavUp)
+    assert s.bookmark_sel == 0
+    assert bookmarks_act(mut s, Act.NavBottom)
+    assert s.bookmark_sel == 2
+    assert bookmarks_act(mut s, Act.NavTop)
+    assert s.bookmark_sel == 0
+}
+
+test "bookmarks enter sets the revset and requests the log" {
+    let s = bookmarks_test_three()
+    s.bookmark_view = BookmarkView.All
+    s.focus = Focus.Bookmarks
+    s.bookmark_sel = 0
+    assert bookmarks_act(mut s, Act.Enter)
+    assert s.revset == "::main"
+    assert s.outbox.len() == 1
+    assert s.focus == Focus.Log
+
+    s.focus = Focus.Bookmarks
+    s.bookmark_sel = 1
+    s.outbox.clear()
+    assert bookmarks_act(mut s, Act.Enter)
+    assert s.revset == "::feat@origin"
+    assert s.outbox.len() == 1
+    assert s.focus == Focus.Log
+}
+
+test "bookmarks cycle view keeps the selection visible" {
+    let s = bookmarks_test_three()
+    s.bookmark_view = BookmarkView.Local
+    s.bookmark_sel = 0
+    assert bookmarks_act(mut s, Act.BookmarkCycleView)
+    assert s.bookmark_view == BookmarkView.Remote
+    assert s.bookmark_sel == 1
+    assert bookmarks_act(mut s, Act.BookmarkCycleView)
+    assert s.bookmark_view == BookmarkView.All
+    assert s.bookmark_sel == 1
+    assert bookmarks_act(mut s, Act.BookmarkCycleView)
+    assert s.bookmark_view == BookmarkView.Local
+    assert bookmarks_visible(s).contains(s.bookmark_sel)
+}
+
+test "bookmarks escape clears the filter first" {
+    let s = bookmarks_test_three()
+    s.bookmark_filter = "main"
+    assert bookmarks_act(mut s, Act.Escape)
+    assert s.bookmark_filter.is_empty()
+    assert !bookmarks_act(mut s, Act.Escape)
+}
+
+test "bookmarks panel draws names, change ids and descriptions" {
+    let s = test_state()
+    s.bookmarks = [
+        Bookmark { name: "main", change_id: "bbbb", change_short: "bbbb", description: "second revision" },
+        Bookmark { name: "feat", remote: "origin", change_id: "aaaa", change_short: "aaaa", description: "remote work" },
+    ]
+    s.bookmark_view = BookmarkView.All
+    s.bookmark_sel = 0
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("main")
+    assert app.contains("bbbb")
+    assert app.contains("second revision")
+    assert app.contains("feat@origin")
+}
+
+test "bookmarks panel shows empty states" {
+    let s = test_state()
+    s.bookmarks = []
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("No bookmarks")
+
+    let s2 = test_state()
+    s2.bookmarks = [Bookmark { name: "main", change_id: "bbbb" }]
+    s2.bookmark_filter = "nope"
+    let app2 = tui.TestApp.new<Msg>(100, 30)
+    app2.draw { mut v => app_draw(mut s2, mut v) }
+    assert app2.contains("No bookmarks match")
+}
