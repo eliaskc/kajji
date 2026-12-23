@@ -353,7 +353,7 @@ priv fn config_read_keybinds(mut cfg: Config, root: std.json.Value) {
 /// overrides, plus the parse notice when there was one.
 pub fn config_apply(mut s: State, c: Config) {
     s.theme_mode = c.theme_mode
-    s.pal = Palette.from_mode(c.theme_mode)
+    s.pal = Palette.resolve(c.theme_mode, s.term_light, s.term_bg)
     s.file_tree = c.show_file_tree
     s.diff_wrap = c.diff_wrap
     s.diff_layout = c.diff_layout

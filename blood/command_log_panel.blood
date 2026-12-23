@@ -9,15 +9,81 @@ pub fn command_log_row_count(s: State) -> u64 {
     n
 }
 
+/// How long a finished command's line stays lit, and how long it then takes to fade.
+priv const command_log_lit_ms: u64 = 1500
+priv const command_log_fade_ms: u64 = 300
+
+/// True while a command is running or its line is still lit, so the screen keeps redrawing.
+pub fn command_log_animating(s: State) -> bool {
+    for e in s.command_log {
+        if e.running || e.flash { return true }
+    }
+    false
+}
+
+/// Ends the lit phase of the lines whose time is up. Called on every animation tick.
+pub fn command_log_settle(mut s: State) {
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].flash && command_log_age(s.command_log[i], s.anim_ms) >= command_log_lit_ms + command_log_fade_ms {
+            s.command_log[i].flash = false
+        }
+    }
+}
+
+priv fn command_log_age(e: CmdEntry, now_ms: u64) -> u64 {
+    if now_ms > e.at_ms { now_ms - e.at_ms } else { 0 }
+}
+
+/// The `$ command` line of `e` at `now_ms`: a band of light running along it while the command
+/// runs, lit for a moment once it succeeded and then fading, red when it failed.
+pub fn command_log_line(e: CmdEntry, pal: Palette, now_ms: u64) -> Text {
+    let line = "$$ ${e.command}"
+    if !e.ok { line.push("  [failed]") }
+    let age = command_log_age(e, now_ms)
+    if !e.running {
+        let color = pal.text_muted
+        if !e.ok {
+            color = pal.error
+        } else if e.flash {
+            color = pal.status_bar_key
+            if age > command_log_lit_ms {
+                let t = std.num.min<u64>(command_log_fade_ms, age - command_log_lit_ms)
+                // Ease out: most of the change happens early.
+                let left = command_log_fade_ms - t
+                let keep = left * left * left * 255 / (command_log_fade_ms * command_log_fade_ms * command_log_fade_ms)
+                color = tui.Color.tint(pal.text_muted, pal.status_bar_key, keep.to_u8())
+            }
+        }
+        let len = line.len().to_u32()
+        return Text { s: line, spans: [Span { off: 0, len, fg: color }] }
+    }
+    // One span per character, each lit by its distance from the band's position.
+    let starts: Vec<u64> = []
+    for i in 0..line.len() {
+        if (line.byte(i) & 0xC0) != 0x80 { starts.push(i) }
+    }
+    let count = starts.len()
+    let phase = if count > 0 { (age / 80) % count } else { 0 }
+    let spans: Vec<Span> = []
+    for k in 0..count {
+        let from = starts[k]
+        let to = if k + 1 < count { starts[k + 1] } else { line.len() }
+        let d = if k > phase { k - phase } else { phase - k }
+        let wrapped = std.num.min<u64>(d, count - d)
+        let alpha: u64 = if wrapped * 28 >= 85 { 38 } else { (100 - wrapped * 28) * 255 / 100 }
+        spans.push(Span { off: from.to_u32(), len: (to - from).to_u32(), fg: tui.Color.tint(pal.text_muted, pal.status_bar_key, alpha.to_u8()) })
+    }
+    Text { s: line, spans }
+}
+
 priv fn command_log_height(s: State) -> u64 {
     if s.layout.command_log.h > 1 { s.layout.command_log.h.to_u64() - 1 } else { 0 }
 }
 
 pub fn command_log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
     let focused = s.focus == Focus.CommandLog
-    let right = if s.busy > 0 { "running…" } else { "" }
     v.col_keyed("command_log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
-        kit_title(mut v, s.pal, "4", ["Command log"], 0, focused, right)
+        kit_title(mut v, s.pal, "4", ["Command log"], 0, focused, "")
         let height = if r.h > 1 { r.h.to_u64() - 1 } else { 0 }
         if height == 0 { return }
         if s.command_log.len() == 0 {
@@ -34,8 +100,7 @@ pub fn command_log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
                     let entry_rows = 1 + s.command_log[i].output.len()
                     if row + entry_rows > top && row < bottom {
                         if row >= top && row < bottom {
-                            let color = if s.command_log[i].ok { s.pal.text } else { s.pal.error }
-                            v.text_untrusted("$$ ${s.command_log[i].command}", tui.TextOptions { width: .Fill, foreground: color })
+                            kit_text_row(mut v, command_log_line(s.command_log[i], s.pal, s.anim_ms), tui.TextOptions { width: .Fill })
                         }
                         for j in 0..s.command_log[i].output.len() {
                             let line_row = row + 1 + j

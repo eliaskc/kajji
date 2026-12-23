@@ -76,6 +76,10 @@ pub fn log_loaded(mut s: State) {
     let height = log_height(s)
     if s.files_open {
         log_file_sync_top(mut s, log_files_height(s))
+        if s.focus == Focus.Bookmarks {
+            let rev_h = log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
+            s.log_top = kit_scroll(s.log_top, 0, log_commits_total(s.commits), rev_h)
+        }
     } else if s.log_tab == LogTab.Oplog {
         s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
     } else {
@@ -90,9 +94,9 @@ pub fn log_loaded(mut s: State) {
 /// click selects a revision or an operation.
 pub fn log_reveal_selection(mut s: State) {
     let height = log_height(s)
-    if s.files_open {
+    if s.files_open && s.focus != Focus.Bookmarks {
         log_file_sync_top(mut s, log_files_height(s))
-    } else if s.log_tab == LogTab.Oplog {
+    } else if s.log_tab == LogTab.Oplog && !s.files_open {
         s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
     } else {
         s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
@@ -761,6 +765,15 @@ priv fn log_remove_collapsed(mut s: State, path: str) {
     s.collapsed = kept
 }
 
+/// The first file row's index into `State.files` in the current tree order, or 0.
+pub fn log_first_file_index(s: State) -> u64 {
+    let rows = log_tree_rows(s)
+    for i in 0..rows.len() {
+        if !rows[i].is_dir { return rows[i].file }
+    }
+    0
+}
+
 /// Keeps the files list scrolled to its selected file.
 pub fn log_sel_sync_top(mut s: State) {
     if !s.files_open { return }
@@ -1071,6 +1084,8 @@ priv fn log_files_act(mut s: State, act: Act) -> bool {
             let h = log_height(s)
             s.file_tree = !s.file_tree
             log_file_sync_top(mut s, h)
+            files_reorder_detail(mut s)
+            log_files_scroll_detail(mut s)
             true
         }
         .Escape => {

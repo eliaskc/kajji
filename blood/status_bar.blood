@@ -35,7 +35,7 @@ pub fn status_fit_hints(hints: Vec<Hint>, room: u64) -> u64 {
 
 pub fn status_draw(s: State, mut v: tui.View<Msg>) {
     let mode = status_mode_word(s)
-    let mode_text = " ${mode} "
+    let mode_text = if s.files_open { " DIFF  " } else { " ${mode} " }
     let mode_w = mode_text.str_width()
 
     let hints: Vec<Hint> = []
@@ -53,9 +53,6 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
     if !s.notice.is_empty() {
         right_w += s.notice.str_width() + 2
     }
-    if s.busy > 0 {
-        right_w += "working…".str_width() + 2
-    }
     right_w += status_hints_width(globals)
     right_w += 2 + 1 + s.version.str_width() + 1
 
@@ -71,10 +68,6 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
         v.spacer(.Fill, .fixed(1))
         if !s.notice.is_empty() {
             v.text_untrusted(s.notice, tui.TextOptions { foreground: if s.notice_error { s.pal.error } else { s.pal.highlight } })
-            v.text("  ")
-        }
-        if s.busy > 0 {
-            v.text("working…", tui.TextOptions { foreground: s.pal.text_muted })
             v.text("  ")
         }
         kit_hints(mut v, s.pal, globals, tui.Color {})

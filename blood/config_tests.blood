@@ -169,3 +169,23 @@ test "system theme mode follows terminal background reports and defaults dark" {
     let _ = app_event(mut s2, terminal.Event.Background { light: true, rgb: .None }, b"")
     assert s2.pal.background == Palette.dark().background
 }
+
+test "the palette is built on the terminal's own background" {
+    let s = State.new("/repo", "repo")
+    let _ = app_event(mut s, terminal.Event.Background { light: false, rgb: .Some(0x1e2030) }, b"")
+    assert s.pal.background == tui.Color.hex(0x1e2030)
+    assert s.pal.background_secondary == tui.Color.hex(0x282a3a)
+    assert s.pal.background_element == tui.Color.hex(0x323444)
+    assert s.pal.text == Palette.dark().text
+    let _ = app_event(mut s, terminal.Event.Background { light: true, rgb: .Some(0xfffaf0) }, b"")
+    assert s.pal.background_secondary == tui.Color.hex(0xf5f0e6)
+    assert s.pal.text == Palette.light().text
+    // A mode forced against the terminal's keeps its own background.
+    s.theme_mode = ConfigThemeMode.Dark
+    let _ = app_event(mut s, terminal.Event.Background { light: true, rgb: .Some(0xfffaf0) }, b"")
+    assert s.pal.background == Palette.dark().background
+    let _ = app_event(mut s, terminal.Event.Background { light: false, rgb: .Some(0x1e2030) }, b"")
+    assert s.pal.background == tui.Color.hex(0x1e2030)
+    assert theme_shift(0xfff005, 20, false) == 0xffff19
+    assert theme_shift(0x050a14, 10, true) == 0x00000a
+}

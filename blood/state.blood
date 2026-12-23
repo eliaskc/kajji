@@ -333,6 +333,9 @@ pub struct State {
     /// Config applied to this state: theme mode (for terminal background reports) and the
     /// keybind overrides used by `commands()` callers.
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// What the terminal last said about its own background: whether it is light, and its color.
+    term_light: bool = false
+    term_bg: Option<u32> = .None
     keybinds: ConfigKeybinds = ConfigKeybinds {}
 
     /// Which panel's inline filter bar is open, or .None.
@@ -620,6 +623,9 @@ pub fn State.run_op(mut s: State, move args: Vec<str>) {
         command.push(display_arg(a))
     }
     s.busy += 1
+    // Shown in the command log at once, animated until the answer replaces it.
+    s.command_log.push(CmdEntry { command: command.clone(), running: true, at_ms: s.anim_ms })
+    command_log_follow(mut s)
     s.outbox.push(Req.Op { command, args })
 }
 

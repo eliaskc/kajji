@@ -159,6 +159,8 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
         .FilesLoaded { rev, files } => {
             if rev != s.files_rev { return tui.Action.None }
             s.files = files
+            if s.files_open && s.files.len() > 0 { s.file_sel = log_first_file_index(s) }
+            files_reorder_detail(mut s)
             log_loaded(mut s)
             if s.files_open && s.file_sel < s.files.len() {
                 let path = s.files[s.file_sel].path.clone()
@@ -227,12 +229,12 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
 
 /// Handles a key, a mouse wheel turn or a paste that no widget took.
 pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
-    if ev is terminal.Event.Background { light, .. } {
-        if s.theme_mode == ConfigThemeMode.System {
-            s.pal = if light { Palette.light() } else { Palette.dark() }
-            return tui.Action.Redraw
-        }
-        return tui.Action.None
+    if ev is terminal.Event.Background { light, rgb } {
+        s.term_light = light
+        // A report without a color (a light/dark switch) makes the last color stale.
+        s.term_bg = rgb
+        s.pal = Palette.resolve(s.theme_mode, s.term_light, s.term_bg)
+        return tui.Action.Redraw
     }
     if s.start_screen {
         return start_screen_event(mut s, ev, bytes)
@@ -388,14 +390,14 @@ priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -
         }
         cmd
     }
-    let words: Vec<str> = if use_jj { ["jj".clone(), "-R".clone(), repo.clone()] } else { [program.clone()] }
+    let words: Vec<str> = if use_jj { ["jj", "-R", repo.clone()] } else { [program.clone()] }
     for a in args {
         words.push(a.clone())
     }
     let argv: Vec<std.bytes.Bytes> = []
     for w in words {
         let one = std.bytes.Bytes.with_capacity(w.len())
-        one.push_str(w.clone())
+        one.push_str(w)
         argv.push(move one)
     }
     let opts = std.sys.SpawnOptions {

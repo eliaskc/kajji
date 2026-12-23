@@ -164,4 +164,10 @@ pub struct CmdEntry {
     ok: bool = true
     /// stdout then stderr, with jj's colors.
     output: Vec<Text> = []
+    /// True from the moment the command is queued until it answers.
+    running: bool = false
+    /// True for a moment after a command succeeded, while its line is lit.
+    flash: bool = false
+    /// When it started (while `running`) or finished (while `flash`), on the animation clock.
+    at_ms: u64 = 0
 }

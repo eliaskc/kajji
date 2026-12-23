@@ -64,6 +64,6 @@ test "status bar shows notice and working notes" {
     let app = tui.TestApp.new<Msg>(140, 30)
     app.draw { mut v => status_draw(s, mut v) }
     assert app.contains("something failed")
-    assert app.contains("working…")
+    assert !app.contains("working…")
     assert app.contains("v0.1.0")
 }

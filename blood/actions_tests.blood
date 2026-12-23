@@ -354,7 +354,7 @@ test "op_done notices errors and still refreshes" {
     let ok = test_state()
     let good = CmdEntry { command: "jj new aaaa", ok: true, output: [] }
     op_done(mut ok, move good)
-    assert ok.notice == "jj new aaaa"
+    assert ok.notice == ""
     assert !ok.notice_error
     assert act_test_has_log(ok)
 }

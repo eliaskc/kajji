@@ -89,8 +89,42 @@ test "command log empty and running states" {
     app.draw { mut v => app_draw(mut s, mut v) }
     assert app.contains("No commands executed yet")
 
-    s.busy = 1
+    s.run_op(["git", "fetch"])
+    assert command_log_animating(s)
     let app2 = tui.TestApp.new<Msg>(100, 30)
     app2.draw { mut v => app_draw(mut s, mut v) }
-    assert app2.contains("running…")
+    assert app2.contains("$$ jj git fetch")
+    assert !app2.contains("running…")
+}
+
+test "a command runs lit in the log, then stays lit briefly and fades" {
+    let s = test_state()
+    s.run_op(["git", "fetch"])
+    assert s.command_log.len() == 1 && s.command_log[0].running
+    let pal = s.pal
+    // The band of light moves along the line while it runs.
+    let a = command_log_line(s.command_log[0], pal, 0)
+    let b = command_log_line(s.command_log[0], pal, 400)
+    assert a.spans.len() == "$$ jj git fetch".len()
+    assert a.spans[0].fg == pal.status_bar_key
+    assert b.spans[0].fg != pal.status_bar_key
+    assert b.spans[5].fg == pal.status_bar_key
+    // The answer replaces the running line.
+    s.anim_ms = 1000
+    op_done(mut s, CmdEntry { command: "jj git fetch", ok: true, output: [text_plain("Nothing changed.")] })
+    assert s.command_log.len() == 1
+    assert !s.command_log[0].running && s.command_log[0].flash
+    assert s.notice == ""
+    assert command_log_line(s.command_log[0], pal, 2000).spans[0].fg == pal.status_bar_key
+    let fading = command_log_line(s.command_log[0], pal, 2600).spans[0].fg
+    assert fading != pal.status_bar_key && fading != pal.text_muted
+    s.anim_ms = 2900
+    command_log_settle(mut s)
+    assert !command_log_animating(s)
+    assert command_log_line(s.command_log[0], pal, 2900).spans[0].fg == pal.text_muted
+    // A failure is red and says so.
+    op_done(mut s, CmdEntry { command: "jj new zz", ok: false, output: [] })
+    let failed = command_log_line(s.command_log[1], pal, 3000)
+    assert failed.s == "$$ jj new zz  [failed]"
+    assert failed.spans[0].fg == pal.error
 }

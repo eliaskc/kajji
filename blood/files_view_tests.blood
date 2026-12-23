@@ -1,0 +1,346 @@
+namespace kajji
+
+priv fn files_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn files_test_file(path: str, lines: u64) -> DiffFile {
+    let hunk_lines: Vec<DiffLine> = []
+    for i in 0..lines {
+        hunk_lines.push(DiffLine {
+            kind: LineKind.Add,
+            new_no: (i + 1).to_u32(),
+            text: "${path} line ${i + 1}",
+        })
+    }
+    DiffFile {
+        path: path.clone(),
+        status: FileStatus.Modified,
+        adds: lines.to_u32(),
+        hunks: [Hunk { new_start: 1, new_count: lines.to_u32(), lines: hunk_lines }],
+    }
+}
+
+priv fn files_test_state() -> State {
+    let s = test_state()
+    s.files_open = true
+    s.files_rev = "aaaa"
+    s.files = [
+        FileChange { path: "docs/a.md", status: FileStatus.Modified },
+        FileChange { path: "docs/b.md", status: FileStatus.Modified },
+        FileChange { path: "src/c.rs", status: FileStatus.Modified },
+    ]
+    s.detail = Detail {
+        rev: "aaaa",
+        change_id: "aaaa",
+        commit_id: "1111",
+        files: [
+            files_test_file("docs/a.md", 30),
+            files_test_file("docs/b.md", 30),
+            files_test_file("src/c.rs", 30),
+        ],
+    }
+    s.layout = layout_compute(100, 30, s)
+    s
+}
+
+test "files layout weights and left width at 70, 90, 120 and 160 columns" {
+    assert files_layout_weights(70) == (1, 1)
+    assert files_layout_weights(79) == (1, 1)
+    assert files_layout_weights(80) == (2, 3)
+    assert files_layout_weights(99) == (2, 3)
+    assert files_layout_weights(100) == (3, 7)
+    assert files_layout_weights(139) == (3, 7)
+    assert files_layout_weights(140) == (1, 4)
+    assert files_layout_weights(160) == (1, 4)
+    assert files_left_width(70) == 35
+    assert files_left_width(80) == 32
+    assert files_left_width(90) == 36
+    assert files_left_width(120) == 36
+    assert files_left_width(160) == 32
+    // 70 is the 1:1 case, 90 and 120 share the rounded 2:3 and 3:7 widths.
+    assert files_left_width(90) == files_left_width(120)
+}
+
+test "files layout puts Files over Revisions and the diff full height on the right" {
+    let s = test_state()
+    s.files_open = true
+    let l = layout_compute(120, 20, s)
+    assert l.cols == 120 && l.rows == 20
+    assert l.log == Rect { x: 0, y: 0, w: 36, h: 13 }
+    assert l.bookmarks == Rect { x: 0, y: 14, w: 36, h: 4 }
+    assert l.detail == Rect { x: 37, y: 0, w: 83, h: 18 }
+    assert l.command_log == Rect {}
+    // Narrow and wide screens keep the same 3:1 split of the body height.
+    let n = layout_compute(80, 20, s)
+    assert n.log.w == 32 && n.log.h == 13
+    assert n.detail.x == 33 && n.detail.w == 47 && n.detail.h == 18
+    let w = layout_compute(160, 20, s)
+    assert w.log.w == 32 && w.detail.x == 33 && w.detail.w == 127
+    let m70 = layout_compute(70, 20, s)
+    assert m70.log.w == 35 && m70.detail.x == 36 && m70.detail.w == 34
+    let m90 = layout_compute(90, 20, s)
+    assert m90.log.w == 36 && m90.detail.x == 37 && m90.detail.w == 53
+}
+
+test "files detail has no commit header and shows only the diff" {
+    let s = files_test_state()
+    let rows = detail_build_rows_mode(s.detail, false, false, 80, true)
+    assert rows.len() > 0
+    assert rows[0].kind == DetailRowKind.FileHeader
+    assert rows[0].file == 0
+    let normal = detail_build_rows(s.detail, false, false, 80)
+    assert normal[0].kind == DetailRowKind.HeaderId
+}
+
+test "selecting a file scrolls the diff to that file" {
+    let s = files_test_state()
+    s.detail_cache.valid = false
+    detail_scroll_to_file(mut s, "docs/b.md")
+    let rows = s.detail_cache.rows
+    assert s.detail_top > 0
+    assert s.detail_top < rows.len()
+    assert rows[s.detail_top].kind == DetailRowKind.FileHeader
+    assert rows[s.detail_top].file == 1
+    // Moving selection in the files list scrolls the diff the same way.
+    s.file_sel = 0
+    s.detail_top = 0
+    assert log_act(mut s, Act.NavDown)
+    assert s.file_sel == 1
+    let rows2 = s.detail_cache.rows
+    assert rows2[s.detail_top].kind == DetailRowKind.FileHeader
+    assert rows2[s.detail_top].file == 1
+}
+
+test "scrolling the diff updates the selected file" {
+    let s = files_test_state()
+    s.detail_cache.valid = false
+    s.file_sel = 0
+    s.detail_top = 0
+    assert detail_act(mut s, Act.NextFile)
+    assert s.detail_cache.rows[s.detail_top].file == 1
+    assert s.file_sel == 1
+    assert detail_act(mut s, Act.NextFile)
+    assert s.file_sel == 2
+}
+
+test "files mode cycles focus through Files, Revisions and Detail and Escape leaves" {
+    let s = files_test_state()
+    s.focus = Focus.Log
+    perform(mut s, Act.FocusNext)
+    assert s.focus == Focus.Bookmarks
+    assert s.files_open
+    perform(mut s, Act.FocusNext)
+    assert s.focus == Focus.Detail
+    perform(mut s, Act.FocusNext)
+    assert s.focus == Focus.Log
+    perform(mut s, Act.FocusPrev)
+    assert s.focus == Focus.Detail
+    perform(mut s, Act.FocusPrev)
+    assert s.focus == Focus.Bookmarks
+    perform(mut s, Act.FocusPrev)
+    assert s.focus == Focus.Log
+    // 2 focuses the Revisions panel without leaving the files layout; 4 does nothing there.
+    perform(mut s, Act.FocusBookmarks)
+    assert s.focus == Focus.Bookmarks && s.files_open
+    perform(mut s, Act.FocusCommandLog)
+    assert s.focus == Focus.Bookmarks && s.files_open
+
+    perform(mut s, Act.Escape)
+    assert !s.files_open
+    assert s.focus == Focus.Log
+
+    let d = files_test_state()
+    d.focus = Focus.Detail
+    perform(mut d, Act.Escape)
+    assert !d.files_open
+    assert d.focus == Focus.Log
+}
+
+test "ctrl+x enters and leaves the files layout" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    perform(mut s, Act.ToggleFocusMode)
+    assert s.files_open
+    assert s.focus == Focus.Log
+    assert s.files_rev == "aaaa"
+    let sent = false
+    for r in s.outbox {
+        if r is Req.Files { rev } && rev == "aaaa" { sent = true }
+    }
+    assert sent
+    perform(mut s, Act.ToggleFocusMode)
+    assert !s.files_open
+    assert s.focus == Focus.Log
+}
+
+test "files keys map to open, open all, navigation and escape" {
+    assert command_for(Ctx.Files, files_test_key('e', 0)) == .Some(Act.OpenEditor)
+    assert command_for(Ctx.Files, files_test_key('E', terminal.MOD_SHIFT)) == .Some(Act.OpenEditorAll)
+    assert command_for(Ctx.Files, files_test_key('d', 0)) == .Some(Act.JjRestore)
+    assert command_for(Ctx.Files, files_test_key('-', 0)) == .Some(Act.ToggleFileTree)
+    assert command_keybind_name(Act.OpenEditor) == "open_editor"
+    assert command_keybind_name(Act.OpenEditorAll) == "open_editor_all"
+
+    let s = files_test_state()
+    s.editor = "sh"
+    let _ = app_event(mut s, files_test_key('j', 0), b"")
+    assert s.file_sel == 1
+    let _ = app_event(mut s, files_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert !s.files_open
+}
+
+test "files status bar says DIFF and lists the files hints" {
+    let s = files_test_state()
+    s.focus = Focus.Log
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains(" DIFF  ")
+    assert app.contains("d discard")
+    assert app.contains("- tree/list")
+    assert app.contains("e open")
+    assert app.contains("E open all")
+    assert app.contains("v diff view")
+    assert app.contains("w wrap")
+}
+
+test "editor names and line arguments follow the TypeScript app" {
+    assert files_editor_name("code --wait") == "code"
+    assert files_editor_name("/usr/bin/nvim") == "nvim"
+    assert files_editor_name("  /opt/vscode/bin/code-insiders  ") == "code-insiders"
+    let paths: Vec<str> = ["a b/c.txt"]
+    assert files_editor_args("code", paths, 31) == ["--goto", "a b/c.txt:31"]
+    assert files_editor_args("cursor", paths, 3) == ["--goto", "a b/c.txt:3"]
+    assert files_editor_args("hx", paths, 9) == ["a b/c.txt:9"]
+    assert files_editor_args("subl", paths, 9) == ["a b/c.txt:9"]
+    assert files_editor_args("vi", paths, 7) == ["+7", "a b/c.txt"]
+    assert files_editor_args("/usr/bin/nvim", paths, 7) == ["+7", "a b/c.txt"]
+    assert files_editor_args("idea", paths, 4) == ["--line", "4", "a b/c.txt"]
+    assert files_editor_args("unknown", paths, 4) == paths
+    assert files_editor_args("code", paths, 0) == paths
+    let two: Vec<str> = ["a.txt", "b.txt"]
+    assert files_editor_args("code", two, 4) == two
+}
+
+test "editor script quotes paths, materialises history and cleans up" {
+    assert files_shell_quote("src/guide.md") == "src/guide.md"
+    assert files_shell_quote("it's here") == "'it'\\''s here'"
+    assert files_shell_quote("") == "''"
+    assert files_shell_double_quote("a\"b$$c") == "a\\\"b\\$$c"
+    let work = files_editor_script("code", "/repo", "abc", true, ["docs/a b.md"], 12)
+    assert work.contains("exec code --goto \"$$p:12\"")
+    assert work.contains("'/repo/docs/a b.md'")
+    assert !work.contains("jj file show")
+    let hist = files_editor_script("vi", "/repo", "deadbeef", false, ["docs/a b.md", "README.md"], 0)
+    assert hist.contains("kajji-revisions-XXXXXX")
+    assert hist.contains("trap 'rm -rf \"$$d\"' EXIT")
+    assert hist.contains("jj file show -r deadbeef 'docs/a b.md' > \"$$d/0/docs/a b.md\"")
+    assert hist.contains("jj file show -r deadbeef README.md > \"$$d/0/README.md\"")
+    assert hist.contains("vi \"$$d/0/docs/a b.md\" \"$$d/0/README.md\"")
+    assert hist.contains("code=")
+    assert hist.contains("exit $$code")
+}
+
+test "e opens the selected file with the repo path or a historical file" {
+    let s = files_test_state()
+    s.editor = "code"
+    s.detail_cache.valid = false
+    s.file_sel = 1
+    detail_scroll_to_file(mut s, "docs/b.md")
+    perform(mut s, Act.OpenEditor)
+    assert s.quit
+    assert s.interactive_program == "sh"
+    assert s.interactive.len() == 2
+    assert s.interactive[0] == "-lc"
+    let script = s.interactive[1].clone()
+    assert script.contains("jj file show -r 1111 docs/b.md")
+    assert script.contains("/kajji-revisions-")
+    assert script.contains("code --goto \"$$p:1\"")
+    assert s.interactive_command == "code --goto docs/b.md:1"
+    // Working copy files use absolute paths and no jj materialisation.
+    let w = files_test_state()
+    w.editor = "code"
+    w.files_rev = "bbbb"
+    w.commits[1].is_working_copy = true
+    w.detail_cache.valid = false
+    w.file_sel = 1
+    detail_scroll_to_file(mut w, "docs/b.md")
+    perform(mut w, Act.OpenEditor)
+    assert w.interactive.len() == 2
+    let wscript = w.interactive[1].clone()
+    assert !wscript.contains("jj file show")
+    assert wscript.contains("exec code --goto \"$$p:1\"")
+    assert wscript.contains("p=/tmp/repo/docs/b.md")
+}
+
+test "e and E refuse deleted and binary files and skip them in open all" {
+    let s = files_test_state()
+    s.editor = "vi"
+    s.detail_cache.valid = false
+    s.files[1].status = FileStatus.Deleted
+    s.file_sel = 1
+    perform(mut s, Act.OpenEditor)
+    assert !s.quit
+    assert s.notice == "Cannot open deleted file: docs/b.md"
+
+    s.notice = ""
+    s.files[2].status = FileStatus.Modified
+    s.detail.files[2].binary = true
+    s.file_sel = 2
+    perform(mut s, Act.OpenEditor)
+    assert !s.quit
+    assert s.notice == "Cannot open binary file: src/c.rs"
+
+    s.notice = ""
+    perform(mut s, Act.OpenEditorAll)
+    assert s.quit
+    let script = s.interactive[1].clone()
+    assert script.contains("docs/a.md")
+    assert !script.contains("docs/b.md")
+    assert !script.contains("src/c.rs")
+
+    let empty = test_state()
+    empty.files_open = true
+    empty.files = []
+    perform(mut empty, Act.OpenEditor)
+    assert !empty.quit
+    assert empty.notice == "No openable files in this diff"
+}
+
+test "editing a revision reloads the files and selects the first visible file" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    perform(mut s, Act.ToggleFocusMode)
+    s.files = [
+        FileChange { path: "README.md", status: FileStatus.Deleted },
+        FileChange { path: "docs/guide.md", status: FileStatus.Modified },
+        FileChange { path: "src/main.rs", status: FileStatus.Modified },
+    ]
+    s.detail = Detail {
+        rev: "aaaa",
+        files: [
+            files_test_file("README.md", 2),
+            files_test_file("docs/guide.md", 4),
+            files_test_file("src/main.rs", 4),
+        ],
+    }
+    // Simulate the worker answering FilesLoaded and DetailLoaded.
+    let _ = app_update(mut s, Msg.FilesLoaded {
+        rev: "aaaa",
+        files: [
+            FileChange { path: "README.md", status: FileStatus.Deleted },
+            FileChange { path: "docs/guide.md", status: FileStatus.Modified },
+            FileChange { path: "src/main.rs", status: FileStatus.Modified },
+        ],
+    })
+    assert s.file_sel == 1
+    // FilesLoaded reorders the diff like the tree (docs/ before README.md), and the selected
+    // file is the first visible one, so the diff is positioned at it.
+    assert s.detail.files[0].path == "docs/guide.md"
+    assert s.detail.files[2].path == "src/main.rs"
+    let _ = app_update(mut s, Msg.DetailLoaded { gen: s.detail_gen, detail: s.detail.clone(), error: "" })
+    assert s.detail.files[0].path == "docs/guide.md"
+    assert s.detail.files[0].path == s.files[s.file_sel].path
+    assert s.detail_cache.rows[s.detail_top].kind == DetailRowKind.FileHeader
+    assert s.detail_cache.rows[s.detail_top].file == 0
+}
