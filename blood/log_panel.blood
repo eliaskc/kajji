@@ -65,7 +65,9 @@ pub fn log_loaded(mut s: State) {
     } else if s.log_tab == LogTab.Oplog {
         s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
     } else {
-        s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
+        // Keep the scroll position: more revisions may have arrived while the user was scrolled
+        // away from the selection, and jumping back to it would undo their scrolling.
+        s.log_top = kit_scroll(s.log_top, 0, log_commits_total(s.commits), height)
     }
     s.request_detail(false)
 }

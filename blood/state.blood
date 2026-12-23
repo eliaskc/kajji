@@ -372,7 +372,12 @@ pub fn State.request_log(mut s: State) {
 /// Asks for a longer log when the selection is close to the last loaded revision.
 pub fn State.request_more_log(mut s: State) {
     if !s.log_more || s.log_loading { return }
-    if s.log_sel + log_page / 2 < s.commits.len() { return }
+    // Near the end means the selection or the scrolled window, whichever is further down.
+    let lines: u64 = 0
+    for c in s.commits { lines += c.lines.len() }
+    let sel_far = s.log_sel + log_page / 2 >= s.commits.len()
+    let view_far = s.log_top + s.layout.log.h.to_u64() + log_page / 2 >= lines
+    if !sel_far && !view_far { return }
     s.log_limit += std.num.max<u64>(log_page, s.log_limit)
     s.request_log()
 }
