@@ -1,5 +1,5 @@
-/// Pure file-tree building for the files view: folders first, single-child folder chains
-/// collapsed, then flattened to rows for the current set of collapsed folders.
+/// Pure file-tree building for the files view: folders and files sorted by name, single-child
+/// folder chains collapsed, then flattened to rows for the current set of collapsed folders.
 namespace kajji
 
 /// One visible row of the files view. `file` is the index into `State.files` for a file row
@@ -63,14 +63,35 @@ priv fn tree_insert(mut node: TreeNode, file_i: u64, parts: Vec<str>, at: u64) {
     }
 }
 
+priv fn tree_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Sorts like JavaScript's `localeCompare` for the names people give files: case-insensitive
+/// byte order first, lowercase before uppercase on a tie.
+priv fn tree_name_cmp(a: str, b: str) -> i64 {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let x = tree_lower(a.byte(i))
+        let y = tree_lower(b.byte(i))
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return if x > y { -1 } else { 1 } }
+    }
+    0
+}
+
 priv fn tree_sort(mut node: TreeNode) {
     node.children.sort_by { a, b =>
-        if a.is_dir && !b.is_dir { .Less }
-        else if !a.is_dir && b.is_dir { .Greater }
-        else { a.name.cmp(b.name) }
+        let c = tree_name_cmp(a.name, b.name)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
     }
-    for i in 0..node.children.len() {
-        tree_sort(mut node.children[i])
+    for child in mut node.children {
+        tree_sort(mut child)
     }
 }
 
@@ -109,9 +130,10 @@ priv fn tree_flatten(node: TreeNode, depth: u16, collapsed: Vec<str>, mut out: V
     }
 }
 
-/// The rows the files view shows, from `files` in order. Tree mode sorts folders before files and
-/// collapses single-child folder chains; flat mode lists files by full path.
-pub fn tree_rows(files: Vec<FileChange>, collapsed: Vec<str>, as_tree: bool) -> Vec<TreeRow> {
+/// The rows the files view shows, from `files` in order. Tree mode sorts folders and files
+/// together by name and collapses single-child folder chains; flat mode lists files by full
+/// path. When `root_name` is non-empty, the tree starts with a row for the repository root.
+pub fn tree_rows_with_root(files: Vec<FileChange>, collapsed: Vec<str>, as_tree: bool, root_name: str) -> Vec<TreeRow> {
     let out: Vec<TreeRow> = []
     if !as_tree {
         for i in 0..files.len() {
@@ -124,18 +146,41 @@ pub fn tree_rows(files: Vec<FileChange>, collapsed: Vec<str>, as_tree: bool) -> 
                 collapsed: false,
             })
         }
-        out.sort_by { a, b => a.name.cmp(b.name) }
+        out.sort_by { a, b =>
+            let c = tree_name_cmp(a.name, b.name)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
         return out
     }
-    let root = TreeNode { name: "", path: "", is_dir: true, file: 0u64, children: [] }
+    let root = TreeNode {
+        name: root_name.clone(),
+        path: "",
+        is_dir: true,
+        file: 0u64,
+        children: [],
+    }
     for i in 0..files.len() {
         let parts = tree_split(files[i].path.clone())
         tree_insert(mut root, i, parts, 0)
     }
     tree_sort(mut root)
+    if !root_name.is_empty() {
+        let compressed: Vec<TreeNode> = []
+        for i in 0..root.children.len() {
+            compressed.push(tree_compress(root.children[i].clone()))
+        }
+        root.children = compressed
+        tree_flatten(root, 0, collapsed, mut out)
+        return out
+    }
     for i in 0..root.children.len() {
         let child = tree_compress(root.children[i].clone())
         tree_flatten(child, 0, collapsed, mut out)
     }
     out
+}
+
+/// The rows the files view shows without a repository-root row.
+pub fn tree_rows(files: Vec<FileChange>, collapsed: Vec<str>, as_tree: bool) -> Vec<TreeRow> {
+    tree_rows_with_root(files, collapsed, as_tree, "")
 }

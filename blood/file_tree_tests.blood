@@ -1,6 +1,6 @@
 namespace kajji
 
-test "tree orders folders before files and sorts names" {
+test "tree sorts folders and files together by name" {
     let files: Vec<FileChange> = [
         FileChange { path: "b.txt", status: FileStatus.Modified },
         FileChange { path: "src/z.blood", status: FileStatus.Added },
@@ -10,25 +10,69 @@ test "tree orders folders before files and sorts names" {
     ]
     let rows = tree_rows(files, [], true)
     assert rows.len() == 7
-    assert rows[0].name == "docs"
-    assert rows[0].is_dir
+    assert rows[0].name == "a.txt"
+    assert !rows[0].is_dir
     assert rows[0].depth == 0
-    assert rows[1].name == "readme.md"
-    assert !rows[1].is_dir
+    assert rows[0].file == 2
+    assert rows[1].name == "b.txt"
+    assert rows[1].file == 0
+    assert rows[2].name == "docs"
+    assert rows[2].is_dir
+    assert rows[3].name == "readme.md"
+    assert !rows[3].is_dir
+    assert rows[3].depth == 1
+    assert rows[3].file == 3
+    assert rows[4].name == "src"
+    assert rows[4].is_dir
+    assert rows[5].name == "a.blood"
+    assert rows[5].file == 4
+    assert rows[5].depth == 1
+    assert rows[6].name == "z.blood"
+    assert rows[6].file == 1
+}
+
+test "tree names compare like localeCompare" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "README.md", status: FileStatus.Modified },
+        FileChange { path: "docs/a.md", status: FileStatus.Modified },
+        FileChange { path: "z.txt", status: FileStatus.Modified },
+        FileChange { path: "Alpha.txt", status: FileStatus.Modified },
+        FileChange { path: "alpha.txt", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows(files, [], true)
+    assert rows.len() == 6
+    assert rows[0].name == "alpha.txt"
+    assert rows[1].name == "Alpha.txt"
+    assert rows[2].name == "docs"
+    assert rows[3].name == "a.md"
+    assert rows[4].name == "README.md"
+    assert rows[5].name == "z.txt"
+}
+
+test "tree mode starts with a repository root row" {
+    let files: Vec<FileChange> = [
+        FileChange { path: "src/a.blood", status: FileStatus.Modified },
+        FileChange { path: "README.md", status: FileStatus.Modified },
+    ]
+    let rows = tree_rows_with_root(files, [], true, "repo")
+    assert rows.len() == 4
+    assert rows[0].name == "repo"
+    assert rows[0].is_dir
+    assert rows[0].path == ""
+    assert rows[0].depth == 0
+    assert rows[1].name == "README.md"
     assert rows[1].depth == 1
-    assert rows[1].file == 3
     assert rows[2].name == "src"
     assert rows[2].is_dir
+    assert rows[2].depth == 1
     assert rows[3].name == "a.blood"
-    assert rows[3].file == 4
-    assert rows[3].depth == 1
-    assert rows[4].name == "z.blood"
-    assert rows[4].file == 1
-    assert rows[5].name == "a.txt"
-    assert rows[5].depth == 0
-    assert rows[5].file == 2
-    assert rows[6].name == "b.txt"
-    assert rows[6].file == 0
+    assert rows[3].depth == 2
+    let flat = tree_rows_with_root(files, [], false, "repo")
+    assert flat.len() == 2
+    assert flat[0].name == "README.md"
+    assert flat[0].depth == 0
+    assert flat[1].name == "src/a.blood"
+    assert flat[1].depth == 0
 }
 
 test "single-child folder chains collapse into one row" {
@@ -70,11 +114,11 @@ test "collapsed folders hide their children" {
     ]
     let rows = tree_rows(files, ["src"], true)
     assert rows.len() == 2
-    assert rows[0].name == "src"
-    assert rows[0].is_dir
-    assert rows[0].collapsed
-    assert rows[1].name == "README.md"
-    assert !rows[1].is_dir
+    assert rows[0].name == "README.md"
+    assert !rows[0].is_dir
+    assert rows[1].name == "src"
+    assert rows[1].is_dir
+    assert rows[1].collapsed
 }
 
 test "collapsing a nested folder hides only its children" {
@@ -85,14 +129,16 @@ test "collapsing a nested folder hides only its children" {
     ]
     let rows = tree_rows(files, ["src/nested"], true)
     assert rows.len() == 4
-    assert rows[0].name == "src"
-    assert !rows[0].collapsed
-    assert rows[1].name == "nested"
-    assert rows[1].is_dir
-    assert rows[1].collapsed
-    assert rows[1].depth == 1
+    assert rows[0].name == "README.md"
+    assert !rows[0].is_dir
+    assert rows[1].name == "src"
+    assert !rows[1].collapsed
     assert rows[2].name == "a.blood"
-    assert rows[3].name == "README.md"
+    assert rows[2].depth == 1
+    assert rows[3].name == "nested"
+    assert rows[3].is_dir
+    assert rows[3].collapsed
+    assert rows[3].depth == 1
 }
 
 test "collapsed folder chains hide their files by full path" {

@@ -21,6 +21,7 @@ pub enum BookmarkView {
     Local
     Remote
     All
+    Deleted
 }
 
 /// Where a command applies. `Global` commands apply everywhere unless the focused context
@@ -252,6 +253,11 @@ pub struct State {
     ops: Vec<OpEntry> = []
     op_sel: u64 = 0
     op_top: u64 = 0
+    /// How many operations the op log asks jj for. Grows as the selection nears the end.
+    op_limit: u64 = log_page
+    /// True when jj has more operations than `op_limit`.
+    op_more: bool = false
+    op_loading: bool = false
 
     // Bookmarks panel.
     bookmarks: Vec<Bookmark> = []
@@ -259,19 +265,34 @@ pub struct State {
     bookmark_top: u64 = 0
     bookmark_view: BookmarkView = BookmarkView.Local
     bookmark_filter: str = ""
+    /// The bookmark whose comparison with `origin` the detail panel shows, or "".
+    bookmark_diff: str = ""
+    /// An origin action waiting for the remote bookmarks to load: "compare", "reset" or "".
+    bookmark_pending: str = ""
+    /// The selected bookmark's name and remote when the pending action was requested.
+    bookmark_pending_name: str = ""
+    bookmark_pending_remote: str = ""
 
     // Detail panel.
     detail: Detail = Detail {}
     /// What the detail panel should show: a revision and a path in it ("" for all files).
     detail_rev: str = ""
     detail_path: str = ""
+    /// The revision a bookmark comparison diffs from; "" for the revision's own parent.
+    detail_from: str = ""
     detail_loading: bool = false
     detail_error: str = ""
     detail_gen: u64 = 0
     detail_top: u64 = 0
     detail_x: u64 = 0
     diff_split: bool = false
-    diff_wrap: bool = false
+    diff_wrap: bool = true
+    /// `diff.layout` from the config: auto, unified or split.
+    diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
+    /// `diff.autoSwitchWidth`: switch to split when the effective panel width reaches it.
+    diff_auto_switch_width: u64 = 120
+    /// Cached row layout and measurements of `detail`.
+    detail_cache: DetailRowCache = DetailRowCache {}
 
     // Command log panel.
     command_log: Vec<CmdEntry> = []
@@ -282,7 +303,14 @@ pub struct State {
     notice: str = ""
     notice_error: bool = false
 
+    /// Config applied to this state: theme mode (for terminal background reports) and the
+    /// keybind overrides used by `commands()` callers.
+    theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    keybinds: ConfigKeybinds = ConfigKeybinds {}
+
     modal: ModalState
+    /// The pull request flow in progress, if any.
+    github_flow: GithubFlow = GithubFlow {}
 
     /// Requests for the worker. Anything may push here: the app sends them after each event.
     outbox: Vec<Req> = []
@@ -318,7 +346,7 @@ pub fn State.target_revs(s: State) -> Vec<str> {
 pub enum Msg {
     LogLoaded { gen: u64, commits: Vec<Commit>, more: bool, error: str }
     BookmarksLoaded { all: bool, bookmarks: Vec<Bookmark> }
-    OplogLoaded { ops: Vec<OpEntry> }
+    OplogLoaded { ops: Vec<OpEntry>, more: bool }
     FilesLoaded { rev: str, files: Vec<FileChange> }
     DetailLoaded { gen: u64, detail: Detail, error: str }
     /// A command that changes the repository finished.
@@ -341,10 +369,11 @@ pub enum Req {
     Log { gen: u64, revset: str, limit: u64 }
     /// `all` adds the bookmarks on remotes, which is slow in repositories with many.
     Bookmarks { all: bool }
-    Oplog
+    Oplog { limit: u64 }
     Files { rev: str }
-    /// `path` is "" for the whole revision.
-    Detail { gen: u64, rev: str, path: str }
+    /// `path` is "" for the whole revision. `from` diffs from that revision instead of the
+    /// revision's parent, for comparing a bookmark with its origin copy.
+    Detail { gen: u64, rev: str, path: str, from: str }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
     Op { command: str, args: Vec<str> }
     /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
@@ -382,17 +411,37 @@ pub fn State.request_more_log(mut s: State) {
     s.request_log()
 }
 
+/// Asks the worker for the op log again at its current limit.
+pub fn State.request_oplog(mut s: State) {
+    s.op_loading = true
+    s.outbox.push(Req.Oplog { limit: s.op_limit })
+}
+
+/// Asks for a longer op log when the selection is close to the last loaded operation.
+pub fn State.request_more_oplog(mut s: State) {
+    if !s.op_more || s.op_loading { return }
+    let lines: u64 = 0
+    for o in s.ops { lines += o.lines.len() }
+    let sel_far = s.op_sel + 5 >= s.ops.len()
+    let view_far = s.op_top + s.layout.log.h.to_u64() + 5 >= lines
+    if !sel_far && !view_far { return }
+    s.op_limit += std.num.max<u64>(log_page, s.op_limit)
+    s.request_oplog()
+}
+
 /// Asks the worker for the bookmarks, with the remote ones only when a view shows them.
 pub fn State.request_bookmarks(mut s: State) {
     s.bookmarks_loading = true
-    s.outbox.push(Req.Bookmarks { all: s.bookmark_view != BookmarkView.Local })
+    let all = s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All
+    s.outbox.push(Req.Bookmarks { all })
 }
 
 /// Reloads everything jj can change: call it after a command ran or when the user refreshes.
 pub fn State.request_refresh(mut s: State) {
+    s.bookmark_diff = ""
     s.request_log()
     s.request_bookmarks()
-    s.outbox.push(Req.Oplog)
+    s.request_oplog()
     if s.files_open { s.outbox.push(Req.Files { rev: s.files_rev.clone() }) }
     s.request_detail(true)
 }
@@ -400,23 +449,43 @@ pub fn State.request_refresh(mut s: State) {
 /// Points the detail panel at what is selected now and asks the worker for it. Call it whenever
 /// the selection may have changed: it does nothing when the target is the same, unless `force`.
 pub fn State.request_detail(mut s: State, force: bool) {
-    let rev = if s.files_open { s.files_rev.clone() } else { s.selected_rev() }
-    let path = if s.files_open && s.file_sel < s.files.len() { s.files[s.file_sel].path.clone() } else { "" }
-    if !force && rev == s.detail_rev && path == s.detail_path { return }
-    if rev != s.detail_rev || path != s.detail_path {
+    // A bookmark comparison is reloaded when explicitly forced (starting the comparison and
+    // refreshing); an ordinary selection-driven request leaves it for the revision at the cursor.
+    if !s.bookmark_diff.is_empty() && (!force || s.files_open) {
+        s.bookmark_diff = ""
+    }
+    let comparing = !s.bookmark_diff.is_empty()
+    let rev = if comparing {
+        s.bookmark_diff.clone()
+    } else if s.files_open {
+        s.files_rev.clone()
+    } else {
+        s.selected_rev()
+    }
+    let path = if !comparing && s.files_open && s.file_sel < s.files.len() {
+        s.files[s.file_sel].path.clone()
+    } else {
+        ""
+    }
+    let from = if comparing { "${s.bookmark_diff}@origin" } else { "" }
+    if !force && rev == s.detail_rev && path == s.detail_path && from == s.detail_from { return }
+    if rev != s.detail_rev || path != s.detail_path || from != s.detail_from {
         s.detail_top = 0
         s.detail_x = 0
     }
     s.detail_rev = rev.clone()
     s.detail_path = path.clone()
+    s.detail_from = from.clone()
     if rev.is_empty() {
         s.detail = Detail {}
         s.detail_loading = false
+        s.detail_error = ""
         return
     }
+    s.detail_error = ""
     s.detail_gen += 1
     s.detail_loading = true
-    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path })
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from })
 }
 
 /// An argument as the command log shows it: a full change id is cut to the 8 characters jj

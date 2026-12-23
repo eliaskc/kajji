@@ -10,6 +10,42 @@ priv fn diff_unquote(s: str) -> str {
     t
 }
 
+/// A diff line without the trailing carriage return of a CRLF file.
+priv fn diff_strip_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == 13 {
+        let part: view str = s[0..n - 1]
+        return part.to_owned()
+    }
+    s.clone()
+}
+
+/// `s` with every tab expanded to spaces at 4-column stops, matching the TS parser.
+priv fn diff_expand_tabs(s: str) -> str {
+    if !s.contains("\t") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        if s.byte(i) == '\t' {
+            let pad = 4 - (col % 4)
+            for _ in 0..pad { out.push_byte(' ') }
+            col += pad
+            i += 1
+        } else {
+            let b = s.byte(i)
+            let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+            let j = std.num.min<u64>(i + step, n)
+            let piece: view str = s[i..j]
+            out.push_str(piece)
+            col += piece.str_width()
+            i = j
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// A path from a diff header token, with its side prefix (`a/` or `b/`) stripped.
 priv fn diff_strip_side(tok: str, prefix: str) -> str {
     let t = diff_unquote(tok)
@@ -132,6 +168,150 @@ pub fn diff_mark_emphasis(mut h: Hunk) {
     }
 }
 
+/// One byte range of a line to emphasize in split view.
+@derive(Copy, Eq, Show)
+pub struct DiffEmph {
+    off: u32 = 0
+    len: u32 = 0
+}
+
+priv fn diff_utf8_step(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+}
+
+priv fn diff_byte_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn diff_byte_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
+priv fn diff_word_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let start = i
+        if diff_byte_space(b) {
+            while i < n && diff_byte_space(s.byte(i)) { i += 1 }
+        } else if diff_byte_word(b) {
+            while i < n {
+                let c = s.byte(i)
+                if !diff_byte_word(c) { break }
+                i += diff_utf8_step(c)
+                if i > n { i = n }
+            }
+        } else {
+            i += diff_utf8_step(b)
+            if i > n { i = n }
+        }
+        let piece: view str = s[start..i]
+        out.push(piece.to_owned())
+    }
+    out
+}
+
+priv fn diff_all_space(s: str) -> bool {
+    if s.is_empty() { return true }
+    for i in 0..s.len() {
+        if !diff_byte_space(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Merges byte ranges that touch or are separated by a single unchanged character.
+priv fn diff_merge_emph(ranges: Vec<DiffEmph>) -> Vec<DiffEmph> {
+    let out: Vec<DiffEmph> = []
+    for r in ranges {
+        if r.len == 0 { continue }
+        if out.len() > 0 {
+            let n = out.len() - 1
+            let last = out[n]
+            let last_end = last.off + last.len
+            let r_end = r.off + r.len
+            if r.off <= last_end + 1 {
+                let end = if last_end > r_end { last_end } else { r_end }
+                out[n] = DiffEmph { off: last.off, len: end - last.off }
+                continue
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// Word-level emphasis ranges for a deletion/addition line pair, in byte offsets. The diff is
+/// token based (words, whitespace runs and punctuation) like the TS split view's word diff.
+pub fn diff_word_emphasis(old: str, new: str) -> (Vec<DiffEmph>, Vec<DiffEmph>) {
+    let old_n = old.len()
+    let new_n = new.len()
+    let whole_old: Vec<DiffEmph> = if old_n > 0 { [DiffEmph { off: 0, len: old_n.to_u32() }] } else { [] }
+    let whole_new: Vec<DiffEmph> = if new_n > 0 { [DiffEmph { off: 0, len: new_n.to_u32() }] } else { [] }
+    if old_n == 0 || new_n == 0 { return (whole_old, whole_new) }
+    if old_n > 4096 || new_n > 4096 { return (whole_old, whole_new) }
+    let ta = diff_word_tokens(old)
+    let tb = diff_word_tokens(new)
+    let n = ta.len()
+    let m = tb.len()
+    if n == 0 || m == 0 { return (whole_old, whole_new) }
+    if n * m > 250000 { return (whole_old, whole_new) }
+
+    let oa: Vec<u64> = []
+    let ob: Vec<u64> = []
+    oa.push(0)
+    for t in ta { oa.push(oa[oa.len() - 1] + t.len()) }
+    ob.push(0)
+    for t in tb { ob.push(ob[ob.len() - 1] + t.len()) }
+
+    let cols = m + 1
+    let dp: Vec<u32> = []
+    for _ in 0..((n + 1) * cols) { dp.push(0u32) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let idx = i * cols + j
+            if ta[i] == tb[j] {
+                dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                let down = dp[(i + 1) * cols + j]
+                let right = dp[i * cols + j + 1]
+                dp[idx] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let ra: Vec<DiffEmph> = []
+    let rb: Vec<DiffEmph> = []
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while ai < n || bi < m {
+        if ai < n && bi < m && ta[ai] == tb[bi] {
+            ai += 1
+            bi += 1
+        } else if ai < n && (bi >= m || dp[(ai + 1) * cols + bi] >= dp[ai * cols + bi + 1]) {
+            if !diff_all_space(ta[ai]) {
+                let len = (oa[ai + 1] - oa[ai]).to_u32()
+                ra.push(DiffEmph { off: oa[ai].to_u32(), len })
+            }
+            ai += 1
+        } else if bi < m {
+            if !diff_all_space(tb[bi]) {
+                let len = (ob[bi + 1] - ob[bi]).to_u32()
+                rb.push(DiffEmph { off: ob[bi].to_u32(), len })
+            }
+            bi += 1
+        } else {
+            ai += 1
+        }
+    }
+    (diff_merge_emph(ra), diff_merge_emph(rb))
+}
+
 /// Parse one hunk starting at `start` (its `@@` header line). Returns the hunk and the next line.
 priv fn diff_parse_hunk_at(lines: Vec<str>, start: u64) -> (Hunk, u64) {
     let line = lines[start].clone()
@@ -176,19 +356,19 @@ priv fn diff_parse_hunk_at(lines: Vec<str>, start: u64) -> (Hunk, u64) {
         }
         let b = l.byte(0)
         if b == ' ' && old_left > 0 && new_left > 0 {
-            h.lines.push(DiffLine { kind: LineKind.Context, old_no, new_no, text: l[1..].clone() })
+            h.lines.push(DiffLine { kind: LineKind.Context, old_no, new_no, text: diff_expand_tabs(l[1..].clone()) })
             old_no += 1
             new_no += 1
             old_left -= 1
             new_left -= 1
             i += 1
         } else if b == '+' && new_left > 0 {
-            h.lines.push(DiffLine { kind: LineKind.Add, old_no: 0, new_no, text: l[1..].clone() })
+            h.lines.push(DiffLine { kind: LineKind.Add, old_no: 0, new_no, text: diff_expand_tabs(l[1..].clone()) })
             new_no += 1
             new_left -= 1
             i += 1
         } else if b == '-' && old_left > 0 {
-            h.lines.push(DiffLine { kind: LineKind.Del, old_no, new_no: 0, text: l[1..].clone() })
+            h.lines.push(DiffLine { kind: LineKind.Del, old_no, new_no: 0, text: diff_expand_tabs(l[1..].clone()) })
             old_no += 1
             old_left -= 1
             i += 1
@@ -205,7 +385,9 @@ priv fn diff_parse_hunk_at(lines: Vec<str>, start: u64) -> (Hunk, u64) {
 pub fn diff_parse(git_diff: str) -> Vec<DiffFile> {
     let files: Vec<DiffFile> = []
     if git_diff.trim().is_empty() { return files }
-    let lines = git_diff.lines()
+    let raw_lines = git_diff.lines()
+    let lines: Vec<str> = []
+    for rl in raw_lines { lines.push(diff_strip_cr(rl)) }
     let n = lines.len()
     let i: u64 = 0
     while i < n {

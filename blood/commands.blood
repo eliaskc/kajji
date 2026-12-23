@@ -137,6 +137,103 @@ pub fn commands() -> Vec<Command> {
     ]
 }
 
+/// The `DEFAULT_KEYBINDS` name for an action, or "" when it has none. Used to apply
+/// `keybinds` config overrides to every row of the command table.
+priv fn command_keybind_name(act: Act) -> str {
+    if act == Act.Quit { "quit" }
+    else if act == Act.FocusNext { "focus_next" }
+    else if act == Act.FocusPrev { "focus_prev" }
+    else if act == Act.FocusLog { "focus_panel_1" }
+    else if act == Act.FocusBookmarks { "focus_panel_2" }
+    else if act == Act.FocusDetail { "focus_panel_3" }
+    else if act == Act.FocusCommandLog { "focus_panel_4" }
+    else if act == Act.NavDown { "nav_down" }
+    else if act == Act.NavUp { "nav_up" }
+    else if act == Act.PageDown { "nav_page_down" }
+    else if act == Act.PageUp { "nav_page_up" }
+    else if act == Act.NavTop { "nav_top" }
+    else if act == Act.NavBottom { "nav_bottom" }
+    else if act == Act.Enter { "enter" }
+    else if act == Act.Escape { "escape" }
+    else if act == Act.NextTab { "next_tab" }
+    else if act == Act.PrevTab { "prev_tab" }
+    else if act == Act.Refresh { "refresh" }
+    else if act == Act.ToggleFocusMode { "toggle_focus_mode" }
+    else if act == Act.Palette { "command_palette" }
+    else if act == Act.Search { "search" }
+    else if act == Act.SelectToggle { "multiselect_toggle" }
+    else if act == Act.Visual { "multiselect_visual" }
+    else if act == Act.JjNew { "jj_new" }
+    else if act == Act.JjNewMenu { "jj_new_options" }
+    else if act == Act.JjEdit { "jj_edit" }
+    else if act == Act.JjDescribe { "jj_describe" }
+    else if act == Act.JjSquash { "jj_squash" }
+    else if act == Act.JjAbandon { "jj_abandon" }
+    else if act == Act.JjDuplicate { "jj_duplicate" }
+    else if act == Act.JjRebase { "jj_rebase" }
+    else if act == Act.JjUndo { "jj_undo" }
+    else if act == Act.JjRedo { "jj_redo" }
+    else if act == Act.JjRestore { "jj_restore" }
+    else if act == Act.JjSplit { "jj_split" }
+    else if act == Act.OpenRecent { "open_recent" }
+    else if act == Act.OpenPr { "open" }
+    else if act == Act.OpenPrDirect { "open_direct" }
+    else if act == Act.BookmarkCompareOrigin { "bookmark_diff_origin" }
+    else if act == Act.BookmarkResetOrigin { "bookmark_reset_origin" }
+    else if act == Act.JjResolve { "jj_resolve" }
+    else if act == Act.GitFetch { "jj_git_fetch" }
+    else if act == Act.GitFetchMenu { "jj_git_fetch_all" }
+    else if act == Act.GitPush { "jj_git_push" }
+    else if act == Act.GitPushMenu { "jj_git_push_all" }
+    else if act == Act.BookmarkCreate { "bookmark_create" }
+    else if act == Act.BookmarkDelete { "bookmark_delete" }
+    else if act == Act.BookmarkRename { "bookmark_rename" }
+    else if act == Act.BookmarkForget { "bookmark_forget" }
+    else if act == Act.BookmarkSet { "bookmark_set" }
+    else if act == Act.BookmarkMove { "bookmark_move" }
+    else if act == Act.BookmarkCycleView { "bookmark_cycle_view" }
+    else if act == Act.ToggleFileTree { "toggle_file_tree" }
+    else if act == Act.ToggleDiffStyle { "toggle_diff_style" }
+    else if act == Act.ToggleDiffWrap { "toggle_diff_wrap" }
+    else if act == Act.ScrollLeft { "diff_scroll_left" }
+    else if act == Act.ScrollRight { "diff_scroll_right" }
+    else if act == Act.PrevHunk { "nav_prev_hunk" }
+    else if act == Act.NextHunk { "nav_next_hunk" }
+    else if act == Act.PrevFile { "nav_prev_file" }
+    else if act == Act.NextFile { "nav_next_file" }
+    else { "" }
+}
+
+/// The command table with the user's keybind overrides applied: a row whose action has a
+/// configured `DEFAULT_KEYBINDS` name uses that key list instead of the default.
+pub fn commands_with(keybinds: ConfigKeybinds) -> Vec<Command> {
+    let base = commands()
+    if keybinds.is_empty() { return base }
+    let out: Vec<Command> = []
+    for i in 0..base.len() {
+        let c = base[i].clone()
+        let name = command_keybind_name(c.act)
+        if !name.is_empty() {
+            if keybinds.get(name) is .Some(keys) { c.keys = keys }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The command table for `s`, with the keybinds loaded into the state.
+pub fn State.commands(s: State) -> Vec<Command> {
+    commands_with(s.keybinds)
+}
+
+/// The first key bound to `act` in `all`, as the status bar and palette show it.
+pub fn command_first_key_for(all: Vec<Command>, act: Act) -> str {
+    for c in all {
+        if c.act == act { return command_first_key(c) }
+    }
+    ""
+}
+
 priv const KEY_MODS: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER
 
 priv fn key_named(name: str) -> u32 {
@@ -206,8 +303,8 @@ pub fn key_matches(keys: str, ev: terminal.Event) -> bool {
 }
 
 /// The command `ev` runs in `ctx`: one bound in `ctx` wins over a global one.
-pub fn command_for(ctx: Ctx, ev: terminal.Event) -> Option<Act> {
-    let all = commands()
+pub fn command_for_with(ctx: Ctx, ev: terminal.Event, keybinds: ConfigKeybinds) -> Option<Act> {
+    let all = commands_with(keybinds)
     for c in all {
         if c.ctx == ctx && key_matches(c.keys, ev) { return .Some(c.act) }
     }
@@ -215,6 +312,17 @@ pub fn command_for(ctx: Ctx, ev: terminal.Event) -> Option<Act> {
         if c.ctx == Ctx.Global && key_matches(c.keys, ev) { return .Some(c.act) }
     }
     .None
+}
+
+/// The command `ev` runs in `ctx` with the default keybinds.
+pub fn command_for(ctx: Ctx, ev: terminal.Event) -> Option<Act> {
+    command_for_with(ctx, ev, ConfigKeybinds {})
+}
+
+/// The command `ev` runs in `s`, honouring the keybind overrides loaded into `s`.
+pub fn State.command_for_event(s: State, ev: terminal.Event) -> Option<Act> {
+    if s.keybinds.is_empty() { return command_for(s.ctx(), ev) }
+    command_for_with(s.ctx(), ev, s.keybinds)
 }
 
 /// The first key of a command, as the status bar shows it.

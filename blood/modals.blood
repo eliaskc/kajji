@@ -25,6 +25,8 @@ priv fn modal_placeholder(purpose: Purpose) -> str {
         .BookmarkRename => "New name",
         .BookmarkFilter => "Filter",
         .Palette => "Search",
+        .PrBookmark => "Bookmark name"
+        .RecentRepos => "Search",
         _ => "",
     }
 }

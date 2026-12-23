@@ -35,6 +35,20 @@ pub struct Palette {
     diff_add_text: tui.Color
     diff_del_text: tui.Color
     diff_line_number: tui.Color
+    /// The `│` between the line number gutter and the text.
+    diff_separator: tui.Color
+    /// The hatched `╱` pattern of hunk gaps and missing split sides.
+    diff_gap_pattern: tui.Color
+}
+
+/// Picks the palette for the configured theme mode. `System` starts dark until the terminal
+/// reports its background (`Event.Background` then switches it in `app_event`).
+pub fn Palette.from_mode(mode: ConfigThemeMode) -> Palette {
+    match mode {
+        .Light => Palette.light(),
+        .Dark => Palette.dark(),
+        .System => Palette.dark(),
+    }
 }
 
 pub fn Palette.dark() -> Palette {
@@ -67,6 +81,8 @@ pub fn Palette.dark() -> Palette {
         diff_add_text: tui.Color.hex(0x3fb950),
         diff_del_text: tui.Color.hex(0xf85149),
         diff_line_number: tui.Color.hex(0x6e7681),
+        diff_separator: tui.Color.hex(0x30363d),
+        diff_gap_pattern: tui.Color.hex(0x2a2a2a),
     }
 }
 
@@ -100,5 +116,7 @@ pub fn Palette.light() -> Palette {
         diff_add_text: tui.Color.hex(0x4fae52),
         diff_del_text: tui.Color.hex(0xd84d4a),
         diff_line_number: tui.Color.hex(0x6f7782),
+        diff_separator: tui.Color.hex(0x30363d),
+        diff_gap_pattern: tui.Color.hex(0xdddddd),
     }
 }

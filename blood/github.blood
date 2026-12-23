@@ -1,17 +1,611 @@
 /// Opening pull requests on GitHub through the `gh` command.
 namespace kajji
 
+/// The state of the pull request flow. The UI thread never waits for `gh` or `jj`: every step
+/// queues a `Req.Run` and continues in `github_ran` with the answer.
+pub struct GithubFlow {
+    /// False before `github_open` starts one and once it ends or fails.
+    active: bool = false
+    /// `O` pushed the change directly instead of asking for a bookmark name.
+    direct: bool = false
+    /// The branch whose PR is opened, once there is one.
+    bookmark: str = ""
+    /// The remote of that bookmark, "" for a local bookmark.
+    bookmark_remote: str = ""
+    /// The revision id passed to `jj bookmark create -r` and `jj git push --change`.
+    rev: str = ""
+    /// The commit id passed to the trunk check and `gh browse`.
+    commit_id: str = ""
+    /// The change id used to find a bookmark after a direct push.
+    change_id: str = ""
+    /// The repository as "owner/name", resolved from the origin URL or `gh repo view`.
+    repo: str = ""
+    /// The existing open PR found by `gh pr list`, if any.
+    pr: str = ""
+}
+
+/// What the flow should do after a command answers. Pure decision helpers return this; tests
+/// cover every branch without running `gh` or touching the network.
+@derive(Copy, Eq, Show)
+pub enum GithubNext {
+    Stop
+    Remote
+    Repo
+    Trunk
+    CheckPush
+    PushBookmark
+    PushChange
+    ResolveBookmark
+    CreateBookmark
+    FindPr
+    ViewPr
+    CreatePr
+    Browse
+    PromptBookmark
+}
+
+/// What to do when the revision is not in trunk.
+@derive(Copy, Eq, Show)
+pub enum GithubTarget {
+    Bookmark
+    Direct
+    Prompt
+}
+
+/// The repository part of a GitHub remote URL as "owner/name", if it is one.
+pub fn github_parse_remote_url(url: str) -> Option<str> {
+    let s = url.trim()
+    let rest: Option<str> = if s.starts_with("https://github.com/") {
+        let p = "https://github.com/"
+        let v: view str = s[p.len()..s.len()]
+        .Some(v.to_owned())
+    } else if s.starts_with("http://github.com/") {
+        let p = "http://github.com/"
+        let v: view str = s[p.len()..s.len()]
+        .Some(v.to_owned())
+    } else if s.starts_with("git@github.com:") {
+        let p = "git@github.com:"
+        let v: view str = s[p.len()..s.len()]
+        .Some(v.to_owned())
+    } else if s.starts_with("ssh://git@github.com/") {
+        let p = "ssh://git@github.com/"
+        let v: view str = s[p.len()..s.len()]
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let .Some(body) = rest else { return .None }
+    let parts = body.split("/")
+    if parts.len() != 2 { return .None }
+    let owner = parts[0].trim()
+    let raw_name = parts[1].trim()
+    if owner.is_empty() || raw_name.is_empty() { return .None }
+    if github_name_has_whitespace(owner) || github_name_has_whitespace(raw_name) { return .None }
+    let name = if raw_name.ends_with(".git") {
+        let v: view str = raw_name[0..raw_name.len() - 4]
+        v.to_owned()
+    } else {
+        raw_name.clone()
+    }
+    if name.is_empty() { return .None }
+    .Some("${owner}/${name}")
+}
+
+/// The repository printed by `gh repo view --json nameWithOwner --jq .nameWithOwner`.
+pub fn github_parse_repo_view(ok: bool, stdout: str) -> Option<str> {
+    if !ok { return .None }
+    let s = stdout.trim()
+    if s.is_empty() { return .None }
+    let parts = s.split("/")
+    if parts.len() != 2 { return .None }
+    let owner = parts[0].trim()
+    let name = parts[1].trim()
+    if owner.is_empty() || name.is_empty() { return .None }
+    if github_name_has_whitespace(owner) || github_name_has_whitespace(name) { return .None }
+    .Some("${owner}/${name}")
+}
+
+/// Whether `jj log -r "<rev> & ::trunk()"` found the revision in trunk.
+pub fn github_in_trunk(ok: bool, stdout: str) -> bool {
+    ok && !stdout.trim().is_empty()
+}
+
+/// Whether a local bookmark has no matching `origin` copy at the same commit, so it needs a
+/// push before a PR can be opened for it. Remote bookmarks and bookmarks with no target are
+/// never pushed.
+pub fn github_needs_push(bookmark: Bookmark, all: Vec<Bookmark>) -> bool {
+    if !bookmark.remote.is_empty() || bookmark.change_id.is_empty() { return false }
+    for b in all {
+        if b.remote == "origin" && b.name == bookmark.name {
+            return b.commit_id.is_empty() || b.commit_id != bookmark.commit_id
+        }
+    }
+    true
+}
+
+/// A bookmark by name, preferring a local one over a remote copy.
+pub fn github_find_bookmark(bookmarks: Vec<Bookmark>, name: str, local_only: bool) -> Option<Bookmark> {
+    let fallback: Option<Bookmark> = .None
+    for i in 0..bookmarks.len() {
+        let b = bookmarks[i]
+        if b.name != name { continue }
+        if b.remote.is_empty() { return .Some(b.clone()) }
+        if !local_only && fallback is .None { fallback = .Some(b.clone()) }
+    }
+    fallback
+}
+
+/// Whether `raw` (a bookmark's change id, possibly comma separated) points at `change_id`.
+pub fn github_change_ids_contain(raw: str, change_id: str) -> bool {
+    let target = change_id.trim()
+    if target.is_empty() { return false }
+    let parts = raw.split(",")
+    for p in parts {
+        if p.trim() == target { return true }
+    }
+    false
+}
+
+/// A bookmark pointing at `change_id`. `local_only` skips the remote copies.
+pub fn github_bookmark_for_change(all: Vec<Bookmark>, change_id: str, local_only: bool) -> Option<Bookmark> {
+    for i in 0..all.len() {
+        let b = all[i]
+        if local_only && !b.remote.is_empty() { continue }
+        if github_change_ids_contain(b.change_id, change_id) { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// The bookmark for a change from the output of `jj bookmark list --all-remotes`: a local one
+/// first, then any remote copy. Used after `jj git push --change` creates or pushes its branch.
+pub fn github_resolve_bookmark(ok: bool, stdout: str, change_id: str) -> Option<Bookmark> {
+    if !ok { return .None }
+    let all = jj_parse_bookmarks(stdout)
+    let local = github_bookmark_for_change(all, change_id, true)
+    if local is .Some(_) { return local }
+    github_bookmark_for_change(all, change_id, false)
+}
+
+/// A PR number from `gh pr list ... --jq '.[].number'`, or "" when there is none.
+pub fn github_parse_pr_number(ok: bool, stdout: str) -> str {
+    if !ok { return "" }
+    for l in stdout.lines() {
+        let t = l.trim()
+        if t.is_empty() { continue }
+        let digits = true
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b < '0' || b > '9' { digits = false }
+        }
+        if digits { return t.clone() }
+    }
+    ""
+}
+
+/// Whether a bookmark name is non-empty and has no whitespace (what the name modal rejects).
+pub fn github_valid_bookmark_name(s: str) -> bool {
+    !s.is_empty() && !github_name_has_whitespace(s)
+}
+
+/// True when the worker could not spawn `program`.
+pub fn github_program_missing(stderr: str, program: str) -> bool {
+    stderr.contains("could not run ${program}")
+}
+
+/// The first non-empty line of stderr, else stdout, else `fallback`, with ANSI codes removed.
+pub fn github_error_line(stderr: str, stdout: str, fallback: str) -> str {
+    let line = github_first_line(stderr)
+    if !line.is_empty() { return line }
+    let line2 = github_first_line(stdout)
+    if !line2.is_empty() { return line2 }
+    fallback.clone()
+}
+
+/// The next step after the trunk query and, when a commit has no bookmark, after the direct
+/// or prompt choice.
+pub fn github_after_trunk(ok: bool, stdout: str, target: GithubTarget) -> GithubNext {
+    if github_in_trunk(ok, stdout) { return .Browse }
+    match target {
+        .Bookmark => .CheckPush,
+        .Direct => .PushChange,
+        .Prompt => .PromptBookmark,
+    }
+}
+
+/// The next step after `jj bookmark list --all-remotes`: push when origin is behind or missing,
+/// else look for an existing PR. A failed listing falls through to opening the PR.
+pub fn github_after_check_push(ok: bool, stdout: str, bookmark: Bookmark) -> GithubNext {
+    if !ok { return .FindPr }
+    let all = jj_parse_bookmarks(stdout)
+    let local = github_find_bookmark(all, bookmark.name, true)
+    let current = match local {
+        .Some(b) => b,
+        .None => bookmark.clone(),
+    }
+    if github_needs_push(current, all) { .PushBookmark } else { .FindPr }
+}
+
+/// The next step after `gh pr list`: open the PR when one exists, else create it. A failed
+/// query stops the flow so its error can be shown.
+pub fn github_after_find_pr(ok: bool, stdout: str) -> GithubNext {
+    if !ok { return .Stop }
+    if github_parse_pr_number(ok, stdout).is_empty() { return .CreatePr }
+    .ViewPr
+}
+
+priv fn github_name_has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12 { return true }
+    }
+    false
+}
+
+priv fn github_first_line(text: str) -> str {
+    for l in text.lines() {
+        let cleaned = ansi_strip(l)
+        let t = cleaned.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+priv fn github_short(rev: str) -> str {
+    if rev.len() > 8 {
+        let v: view str = rev[0..8]
+        v.to_owned()
+    } else {
+        rev.clone()
+    }
+}
+
+priv fn github_enqueue(mut s: State, tag: str, program: str, args: Vec<str>) {
+    s.outbox.push(Req.Run { tag: tag.clone(), program: program.clone(), args: args.clone() })
+}
+
+priv fn github_jj_args(tail: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--no-pager", "--color", "never"]
+    for a in tail { args.push(a.clone()) }
+    args
+}
+
+priv fn github_bookmark_list_args() -> Vec<str> {
+    let args: Vec<str> = ["--no-pager", "--color", "never"]
+    for a in jj_bookmark_args(true) { args.push(a.clone()) }
+    args
+}
+
+priv fn github_flow_bookmark(s: State) -> Bookmark {
+    Bookmark {
+        name: s.github_flow.bookmark.clone(),
+        remote: s.github_flow.bookmark_remote.clone(),
+        change_id: s.github_flow.change_id.clone(),
+        commit_id: s.github_flow.commit_id.clone(),
+    }
+}
+
+priv fn github_stop_with(mut s: State, text: str, error: bool) {
+    s.github_flow.active = false
+    s.set_notice(text, error)
+}
+
+priv fn github_gh_failed(mut s: State, stderr: str, stdout: str) {
+    if github_program_missing(stderr, "gh") {
+        github_stop_with(mut s, "gh is not installed", true)
+    } else {
+        github_stop_with(mut s, github_error_line(stderr, stdout, "gh command failed"), true)
+    }
+}
+
+priv fn github_jj_failed(mut s: State, stderr: str, stdout: str) {
+    if github_program_missing(stderr, "jj") {
+        github_stop_with(mut s, "jj is not installed", true)
+    } else {
+        github_stop_with(mut s, github_error_line(stderr, stdout, "jj command failed"), true)
+    }
+}
+
+priv fn github_start_trunk(mut s: State) {
+    let commit_id = if !s.github_flow.commit_id.is_empty() {
+        s.github_flow.commit_id.clone()
+    } else {
+        s.github_flow.rev.clone()
+    }
+    let revset = "${commit_id} & ::trunk()"
+    let tail: Vec<str> = ["log", "-r", revset, "--no-graph", "-T", "change_id"]
+    github_enqueue(mut s, "github.trunk", "jj", github_jj_args(tail))
+}
+
+priv fn github_start_browse(mut s: State) {
+    let commit_id = if !s.github_flow.commit_id.is_empty() {
+        s.github_flow.commit_id.clone()
+    } else {
+        s.github_flow.rev.clone()
+    }
+    s.set_notice("Opening commit…", false)
+    github_enqueue(mut s, "github.browse", "gh", ["browse", commit_id])
+}
+
+priv fn github_start_check_push(mut s: State) {
+    github_enqueue(mut s, "github.bookmarks", "jj", github_bookmark_list_args())
+}
+
+priv fn github_start_push_bookmark(mut s: State) {
+    let name = s.github_flow.bookmark.clone()
+    s.set_notice("Pushing ${name}…", false)
+    let tail: Vec<str> = ["git", "push", "--bookmark", name]
+    github_enqueue(mut s, "github.push", "jj", github_jj_args(tail))
+}
+
+priv fn github_start_find_pr(mut s: State) {
+    let name = s.github_flow.bookmark.clone()
+    let repo = s.github_flow.repo.clone()
+    s.set_notice("Opening PR…", false)
+    let args: Vec<str> = ["pr", "list", "--head", name, "--state", "open", "--json", "number", "--jq", ".[].number"]
+    if !repo.is_empty() {
+        args.push("--repo")
+        args.push(repo)
+    }
+    github_enqueue(mut s, "github.find_pr", "gh", args)
+}
+
+priv fn github_start_create_pr(mut s: State) {
+    let name = s.github_flow.bookmark.clone()
+    s.set_notice("Creating PR for ${name}…", false)
+    github_enqueue(mut s, "github.create_pr", "gh", ["pr", "create", "--web", "--head", name])
+}
+
+priv fn github_start_view_pr(mut s: State) {
+    let pr = s.github_flow.pr.clone()
+    let repo = s.github_flow.repo.clone()
+    s.set_notice("Opening PR #${pr}…", false)
+    let args: Vec<str> = ["pr", "view", pr, "--web"]
+    if !repo.is_empty() {
+        args.push("--repo")
+        args.push(repo)
+    }
+    github_enqueue(mut s, "github.view_pr", "gh", args)
+}
+
+priv fn github_open_bookmark_modal(mut s: State) {
+    let rev = s.github_flow.rev.clone()
+    let change_id = s.github_flow.change_id.clone()
+    let commit_id = s.github_flow.commit_id.clone()
+    s.modal = ModalState.closed()
+    s.modal.kind = ModalKind.Input
+    s.modal.purpose = Purpose.PrBookmark
+    s.modal.title = "Create bookmark to open PR"
+    s.modal.subject = [rev, change_id.clone(), commit_id]
+    let prefill = "push-${github_short(change_id)}"
+    s.modal.input = tui.TextInputState.single_line().with_text(prefill)
+    s.set_notice("", false)
+}
+
 /// Opens the pull request of the selected revision or bookmark in the browser, creating it when
 /// there is none. `direct` skips GitHub's form.
 pub fn github_open(mut s: State, direct: bool) {
-    s.set_notice("Not built yet", false)
+    let flow = GithubFlow {}
+    flow.active = true
+    flow.direct = direct
+    if s.ctx() == Ctx.Bookmarks {
+        if s.bookmark_sel >= s.bookmarks.len() { return }
+        let b = s.bookmarks[s.bookmark_sel].clone()
+        if !b.remote.is_empty() {
+            s.set_notice("Only local bookmarks can be opened", true)
+            return
+        }
+        if b.change_id.is_empty() {
+            s.set_notice("Bookmark has no target change", true)
+            return
+        }
+        flow.bookmark = b.name.clone()
+        flow.bookmark_remote = b.remote.clone()
+        flow.change_id = b.change_id.clone()
+        flow.commit_id = if b.commit_id.is_empty() { b.change_id.clone() } else { b.commit_id.clone() }
+        flow.rev = b.change_id.clone()
+    } else {
+        if s.log_sel >= s.commits.len() { return }
+        let c = s.commits[s.log_sel].clone()
+        flow.change_id = c.change_id.clone()
+        flow.rev = c.rev()
+        flow.commit_id = if c.commit_id.is_empty() { flow.rev.clone() } else { c.commit_id.clone() }
+        if c.bookmarks.len() > 0 {
+            let name = c.bookmarks[0].clone()
+            let found = github_find_bookmark(s.bookmarks, name, false)
+            if found is .Some(b) {
+                flow.bookmark = b.name.clone()
+                flow.bookmark_remote = b.remote.clone()
+                if !b.change_id.is_empty() { flow.change_id = b.change_id.clone() }
+                if !b.commit_id.is_empty() { flow.commit_id = b.commit_id.clone() }
+            }
+        }
+    }
+    s.github_flow = flow
+    s.set_notice("Opening PR…", false)
+    github_enqueue(mut s, "github.remote", "git", ["remote", "get-url", "origin"])
 }
 
 /// The user named the bookmark to open a pull request from. `subject` is what `github_open` put
 /// in `ModalState.subject`.
 pub fn github_submit(mut s: State, text: str, subject: Vec<str>) {
+    if subject.len() > 0 { s.github_flow.rev = subject[0].clone() }
+    if subject.len() > 1 { s.github_flow.change_id = subject[1].clone() }
+    if subject.len() > 2 { s.github_flow.commit_id = subject[2].clone() }
+    s.github_flow.active = true
+    s.github_flow.direct = false
+    let name = text.trim().clone()
+    if name.is_empty() {
+        github_stop_with(mut s, "Bookmark name cannot be empty", true)
+        return
+    }
+    if !github_valid_bookmark_name(name) {
+        github_stop_with(mut s, "Bookmark name cannot contain spaces", true)
+        return
+    }
+    let rev = if !s.github_flow.rev.is_empty() {
+        s.github_flow.rev.clone()
+    } else if !s.github_flow.change_id.is_empty() {
+        s.github_flow.change_id.clone()
+    } else {
+        s.github_flow.commit_id.clone()
+    }
+    if rev.is_empty() {
+        github_stop_with(mut s, "Nothing selected to open a PR for", true)
+        return
+    }
+    s.github_flow.bookmark = name.clone()
+    s.github_flow.bookmark_remote = ""
+    s.set_notice("Creating bookmark ${name}…", false)
+    let tail: Vec<str> = ["bookmark", "create", name, "-r", rev]
+    github_enqueue(mut s, "github.create", "jj", github_jj_args(tail))
 }
 
 /// The answer to a `Req.Run` whose tag starts with "github.".
 pub fn github_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag == "github.remote" {
+        if ok {
+            let parsed = github_parse_remote_url(stdout)
+            if parsed is .Some(repo) {
+                s.github_flow.repo = repo
+                github_start_trunk(mut s)
+                return
+            }
+        }
+        github_enqueue(mut s, "github.repo", "gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+        return
+    }
+    if tag == "github.repo" {
+        if ok {
+            let parsed = github_parse_repo_view(ok, stdout)
+            if parsed is .Some(repo) {
+                s.github_flow.repo = repo
+                github_start_trunk(mut s)
+                return
+            }
+        }
+        if github_program_missing(stderr, "gh") {
+            github_stop_with(mut s, "gh is not installed", true)
+        } else {
+            github_stop_with(mut s, "Not a GitHub repository", true)
+        }
+        return
+    }
+    if tag == "github.trunk" {
+        let target = if !s.github_flow.bookmark.is_empty() {
+            GithubTarget.Bookmark
+        } else if s.github_flow.direct {
+            GithubTarget.Direct
+        } else {
+            GithubTarget.Prompt
+        }
+        let next = github_after_trunk(ok, stdout, target)
+        match next {
+            .Browse => github_start_browse(mut s),
+            .CheckPush => github_start_check_push(mut s),
+            .PushChange => {
+                let rev = s.github_flow.rev.clone()
+                s.set_notice("Pushing change…", false)
+                let tail: Vec<str> = ["git", "push", "--change", rev]
+                github_enqueue(mut s, "github.push_change", "jj", github_jj_args(tail))
+            }
+            .PromptBookmark => github_open_bookmark_modal(mut s),
+            _ => github_stop_with(mut s, "Nothing to open", true),
+        }
+        return
+    }
+    if tag == "github.browse" {
+        if ok {
+            let short = github_short(s.github_flow.commit_id)
+            github_stop_with(mut s, "Opened commit ${short}", false)
+        } else {
+            github_gh_failed(mut s, stderr, stdout)
+        }
+        return
+    }
+    if tag == "github.bookmarks" {
+        let bookmark = github_flow_bookmark(s)
+        let next = github_after_check_push(ok, stdout, bookmark)
+        if next == .PushBookmark {
+            github_start_push_bookmark(mut s)
+        } else {
+            github_start_find_pr(mut s)
+        }
+        return
+    }
+    if tag == "github.create" {
+        if !ok {
+            github_jj_failed(mut s, stderr, stdout)
+            return
+        }
+        s.request_refresh()
+        github_start_push_bookmark(mut s)
+        return
+    }
+    if tag == "github.push" {
+        if !ok {
+            github_jj_failed(mut s, stderr, stdout)
+            return
+        }
+        s.request_refresh()
+        github_start_find_pr(mut s)
+        return
+    }
+    if tag == "github.push_change" {
+        if !ok {
+            github_jj_failed(mut s, stderr, stdout)
+            return
+        }
+        s.request_refresh()
+        s.set_notice("Resolving bookmark…", false)
+        github_enqueue(mut s, "github.resolve", "jj", github_bookmark_list_args())
+        return
+    }
+    if tag == "github.resolve" {
+        let change_id = s.github_flow.change_id.clone()
+        let found = github_resolve_bookmark(ok, stdout, change_id)
+        if found is .None {
+            github_stop_with(mut s, "Pushed the change, but couldn't resolve its bookmark yet. Try 'O' again.", true)
+            return
+        }
+        let .Some(b) = found else { return }
+        s.github_flow.bookmark = b.name.clone()
+        s.github_flow.bookmark_remote = b.remote.clone()
+        if !b.change_id.is_empty() { s.github_flow.change_id = b.change_id.clone() }
+        if !b.commit_id.is_empty() { s.github_flow.commit_id = b.commit_id.clone() }
+        s.request_refresh()
+        github_start_find_pr(mut s)
+        return
+    }
+    if tag == "github.find_pr" {
+        let next = github_after_find_pr(ok, stdout)
+        match next {
+            .ViewPr => {
+                let pr = github_parse_pr_number(ok, stdout)
+                s.github_flow.pr = pr
+                github_start_view_pr(mut s)
+            }
+            .CreatePr => github_start_create_pr(mut s),
+            .Stop => github_gh_failed(mut s, stderr, stdout),
+            _ => github_stop_with(mut s, "Could not check pull requests", true),
+        }
+        return
+    }
+    if tag == "github.view_pr" {
+        if ok {
+            let pr = s.github_flow.pr.clone()
+            github_stop_with(mut s, "Opened PR #${pr}", false)
+        } else {
+            github_gh_failed(mut s, stderr, stdout)
+        }
+        return
+    }
+    if tag == "github.create_pr" {
+        if ok {
+            let name = s.github_flow.bookmark.clone()
+            github_stop_with(mut s, "Opened PR for ${name}", false)
+        } else {
+            github_gh_failed(mut s, stderr, stdout)
+        }
+        return
+    }
 }

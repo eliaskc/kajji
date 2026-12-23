@@ -92,10 +92,11 @@ test "bookmarks cycle view keeps the selection visible" {
     assert s.bookmark_view == BookmarkView.Remote
     assert s.bookmark_sel == 1
     assert bookmarks_act(mut s, Act.BookmarkCycleView)
-    assert s.bookmark_view == BookmarkView.All
-    assert s.bookmark_sel == 1
+    assert s.bookmark_view == BookmarkView.Deleted
+    assert bookmarks_visible(s).len() == 0
     assert bookmarks_act(mut s, Act.BookmarkCycleView)
     assert s.bookmark_view == BookmarkView.Local
+    assert s.bookmark_sel == 0
     assert bookmarks_visible(s).contains(s.bookmark_sel)
 }
 
@@ -120,7 +121,8 @@ test "bookmarks panel draws names, change ids and descriptions" {
     assert app.contains("main")
     assert app.contains("bbbb")
     assert app.contains("second revision")
-    assert app.contains("feat@origin")
+    assert app.contains("@origin")
+    assert app.contains("remote work")
 }
 
 test "bookmarks panel shows empty states" {
@@ -140,4 +142,136 @@ test "bookmarks panel shows empty states" {
     let app2 = tui.TestApp.new<Msg>(100, 30)
     app2.draw { mut v => app_draw(mut s2, mut v) }
     assert app2.contains("No bookmarks match")
+}
+
+priv fn bookmarks_test_fg(t: Text, needle: str) -> tui.Color {
+    let pos = t.s.find(needle) ?? 0
+    for sp in t.spans {
+        let a = sp.off.to_u64()
+        if pos >= a && pos < a + sp.len.to_u64() { return sp.fg }
+    }
+    tui.Color {}
+}
+
+test "bookmarks remote and deleted views filter like the TypeScript panel" {
+    let s = bookmarks_test_three()
+    // A remote copy of a local bookmark is hidden from the remote-only view.
+    s.bookmarks.push(Bookmark { name: "main", remote: "origin", change_id: "dddd", commit_id: "1111" })
+    // Deleted local bookmarks appear in local and deleted views, but their origin copies
+    // are hidden from the remote-only view because a local bookmark has the same name.
+    s.bookmarks.push(Bookmark { name: "gone", change_id: "" })
+    s.bookmarks.push(Bookmark { name: "gone", remote: "origin", change_id: "eeee", commit_id: "2222" })
+    s.bookmark_view = BookmarkView.Remote
+    let remote = bookmarks_visible(s)
+    assert remote.len() == 1
+    assert remote[0] == 1
+    s.bookmark_view = BookmarkView.Deleted
+    let deleted = bookmarks_visible(s)
+    assert deleted.len() == 1
+    assert deleted[0] == 4
+    s.bookmark_view = BookmarkView.Local
+    let local = bookmarks_visible(s)
+    assert local.len() == 3
+    assert local[0] == 0
+    assert local[1] == 2
+    assert local[2] == 4
+}
+
+test "bookmarks row text keeps jj styles and origin and deleted markers" {
+    let pal = Palette.dark()
+    let local = Bookmark {
+        name: "main",
+        name_display: "\u{1b}[38;5;5mmain\u{1b}[39m",
+        change_id: "aaaa",
+        commit_id: "1111",
+        change_short: "changefu",
+        change_display: "\u{1b}[1m\u{1b}[38;5;5mc\u{1b}[0m\u{1b}[38;5;8mhangefu\u{1b}[39m",
+        description: "(empty) second",
+        description_display: "\u{1b}[38;5;2m(empty) \u{1b}[39msecond",
+    }
+    let origin = Bookmark { name: "main", remote: "origin", change_id: "rrrr", commit_id: "2222" }
+    let t = bookmarks_row_text(local, pal, [local.clone(), origin.clone()], false)
+    assert t.s == "main* changefu (empty) second"
+    assert bookmarks_test_fg(t, "main") == tui.Color.palette(5)
+    assert bookmarks_test_fg(t, "*") == tui.Color.palette(5)
+    assert bookmarks_test_fg(t, "c") == tui.Color.palette(5)
+    assert bookmarks_test_fg(t, "hangefu") == tui.Color.palette(8)
+    assert bookmarks_test_fg(t, "(empty)") == tui.Color.palette(2)
+    assert bookmarks_test_fg(t, "second") == pal.text_muted
+
+    let active = bookmarks_row_text(local, pal, [local.clone(), origin], true)
+    assert active.s == "main* changefu (empty) second"
+    assert bookmarks_test_fg(active, "main") == tui.Color.palette(5)
+    assert bookmarks_test_fg(active, "hangefu") == tui.Color.palette(8)
+    assert bookmarks_test_fg(active, "second") == pal.selection_text
+
+    // A local bookmark whose target matches origin has no marker.
+    let same = Bookmark { name: "main", remote: "origin", commit_id: "1111" }
+    let no_marker = bookmarks_row_text(local, pal, [local.clone(), same], false)
+    assert !no_marker.s.contains("*")
+    assert no_marker.s == "main changefu (empty) second"
+
+    // Remote entries show their remote as a separate muted column.
+    let remote = Bookmark {
+        name: "remoteonly",
+        remote: "origin",
+        change_id: "bbbb",
+        change_short: "bbbb",
+        description: "remote work",
+    }
+    let r = bookmarks_row_text(remote, pal, [remote.clone()], false)
+    assert r.s == "remoteonly bbbb @origin remote work"
+    assert bookmarks_test_fg(r, "@origin") == pal.text_muted
+    assert bookmarks_test_fg(r, "remote work") == pal.text_muted
+
+    // Deleted local bookmarks show only the deleted marker, colored error or selection text.
+    let gone = Bookmark { name: "gone", change_id: "", description: "ignored" }
+    let d = bookmarks_row_text(gone, pal, [gone.clone()], false)
+    assert d.s == "gone –deleted "
+    assert bookmarks_test_fg(d, "–deleted") == pal.error
+    assert !d.s.contains("ignored")
+    let da = bookmarks_row_text(gone, pal, [gone.clone()], true)
+    assert bookmarks_test_fg(da, "–deleted") == pal.selection_text
+}
+
+test "bookmarks remote and deleted views show their labels and empty texts" {
+    let s = test_state()
+    s.bookmarks = [Bookmark { name: "main", change_id: "bbbb" }]
+    s.bookmark_view = BookmarkView.Remote
+    s.bookmarks_loading = false
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("remote only")
+    assert app.contains("No remote-only bookmarks")
+
+    s.bookmark_view = BookmarkView.Deleted
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("deleted only")
+    assert app.contains("No deleted bookmarks")
+}
+
+test "bookmarks compare draws the diff header and origin description" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmark_diff = "main"
+    s.detail_rev = "main"
+    s.detail_from = "main@origin"
+    s.detail = Detail { rev: "main", files: [DiffFile { path: "a.txt" }] }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Diff: main@origin → main")
+    assert app.contains("local vs origin for main")
+}
+
+test "bookmarks escape clears a comparison when no filter is active" {
+    let s = test_state()
+    s.bookmark_diff = "main"
+    s.detail_rev = "main"
+    s.detail_from = "main@origin"
+    s.outbox.clear()
+    assert bookmarks_act(mut s, Act.Escape)
+    assert s.bookmark_diff.is_empty()
+    assert s.detail_from.is_empty()
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Detail { from: "", .. }
 }

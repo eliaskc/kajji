@@ -1,0 +1,340 @@
+namespace kajji
+
+priv fn bookmark_extras_test_local(name: str, change: str, commit: str) -> Bookmark {
+    Bookmark { name: name.clone(), change_id: change.clone(), commit_id: commit.clone(), description: "local work" }
+}
+
+priv fn bookmark_extras_test_origin(name: str, commit: str) -> Bookmark {
+    Bookmark { name: name.clone(), remote: "origin", change_id: "rrrr", commit_id: commit.clone(), description: "remote work" }
+}
+
+priv fn bookmark_extras_test_args(s: State) -> Vec<str> {
+    for i in 0..s.outbox.len() {
+        if s.outbox[i] is Req.Op { args, .. } { return args.clone() }
+    }
+    let none: Vec<str> = []
+    none
+}
+
+test "reset unavailable reasons match the TypeScript app" {
+    let local = bookmark_extras_test_local("main", "aaaa", "1111")
+    let origin = bookmark_extras_test_origin("main", "2222")
+    assert bookmark_reset_unavailable_reason(.None, [local.clone(), origin.clone()]) == "needs a local bookmark"
+    assert bookmark_reset_unavailable_reason(.Some(origin.clone()), [local.clone(), origin.clone()]) == "needs a local bookmark"
+    assert bookmark_reset_unavailable_reason(.Some(local.clone()), [local.clone()]) == "has no origin bookmark"
+    let empty_origin = bookmark_extras_test_origin("main", "")
+    assert bookmark_reset_unavailable_reason(.Some(local.clone()), [local.clone(), empty_origin]) == "has no origin bookmark"
+    let same = bookmark_extras_test_origin("main", "1111")
+    assert bookmark_reset_unavailable_reason(.Some(local.clone()), [local.clone(), same]) == "already matches origin"
+    assert bookmark_reset_unavailable_reason(.Some(local.clone()), [local.clone(), origin.clone()]) == ""
+    let deleted = Bookmark { name: "main", remote: "", change_id: "", commit_id: "" }
+    assert bookmark_reset_unavailable_reason(.Some(deleted.clone()), [deleted, origin]) == ""
+}
+
+test "origin diff and changed marker follow the origin copy" {
+    let local = bookmark_extras_test_local("main", "aaaa", "1111")
+    let origin = bookmark_extras_test_origin("main", "2222")
+    assert bookmark_has_origin_diff(local, [local.clone(), origin.clone()])
+    assert bookmark_origin_changed(local, [local.clone(), origin.clone()])
+    let same = bookmark_extras_test_origin("main", "1111")
+    assert !bookmark_has_origin_diff(local, [local.clone(), same.clone()])
+    assert !bookmark_origin_changed(local, [local.clone(), same])
+    // A local-only bookmark has changes to push, but is not marked with `*`.
+    assert bookmark_has_origin_diff(local, [local.clone()])
+    assert !bookmark_origin_changed(local, [local.clone()])
+    // A deleted local bookmark and a remote bookmark are never compared.
+    let deleted = Bookmark { name: "main", remote: "", change_id: "", commit_id: "" }
+    assert !bookmark_has_origin_diff(deleted, [deleted.clone(), origin.clone()])
+    assert !bookmark_origin_changed(deleted, [deleted.clone(), origin.clone()])
+    assert !bookmark_has_origin_diff(origin, [local, origin.clone()])
+    assert !bookmark_origin_changed(origin, [])
+    assert bookmark_has_origin_diff(
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        [bookmark_extras_test_local("main", "aaaa", "1111")],
+    )
+}
+
+test "the remote bookmark revset quotes names and remote" {
+    assert bookmark_remote_revset("main", "origin") == "remote_bookmarks(exact:\"main\", exact:\"origin\")"
+    assert bookmark_remote_revset("feature/my-branch", "origin") == "remote_bookmarks(exact:\"feature/my-branch\", exact:\"origin\")"
+    assert bookmark_remote_revset("a\"b\\c", "origin") == "remote_bookmarks(exact:\"a\\\"b\\\\c\", exact:\"origin\")"
+    assert bookmark_find_origin("main", [
+        bookmark_extras_test_origin("other", "2222"),
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "3333"),
+    ]) is .Some(o) && o.commit_id == "3333"
+    assert bookmark_find_origin("missing", []) is .None
+}
+
+test "compare to origin checks availability and requests a from/to detail" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "1111"),
+    ]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    bookmark_compare_origin(mut s)
+    assert s.notice == "No changes compared to origin."
+    assert !s.notice_error
+    assert s.bookmark_diff.is_empty()
+    assert s.outbox.len() == 0
+
+    s.bookmark_sel = 1
+    bookmark_compare_origin(mut s)
+    assert s.notice == "needs a local bookmark"
+    assert s.bookmark_diff.is_empty()
+
+    let deleted = Bookmark { name: "gone", remote: "", change_id: "", commit_id: "" }
+    s.bookmarks = [deleted, bookmark_extras_test_origin("gone", "1111")]
+    s.bookmark_sel = 0
+    bookmark_compare_origin(mut s)
+    assert s.notice == "No changes compared to origin."
+    assert s.bookmark_diff.is_empty()
+
+    let ok = test_state()
+    ok.focus = Focus.Bookmarks
+    ok.bookmarks_all = true
+    ok.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+    ]
+    ok.bookmark_sel = 0
+    ok.outbox.clear()
+    bookmark_compare_origin(mut ok)
+    assert ok.bookmark_diff == "main"
+    assert ok.detail_rev == "main"
+    assert ok.detail_from == "main@origin"
+    assert ok.detail_loading
+    assert ok.outbox.len() == 1
+    assert ok.outbox[0] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
+}
+
+test "reset to origin confirms and runs bookmark set with the origin revset" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+    ]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    bookmark_reset_origin(mut s)
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.purpose == Purpose.BookmarkResetOrigin
+    assert s.modal.title == "Reset main to origin?"
+    assert s.modal.body == ""
+    assert s.modal.subject.len() == 1
+    assert s.modal.subject[0] == "main"
+    assert s.outbox.len() == 0
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    let args = bookmark_extras_test_args(s)
+    assert args.len() == 6
+    assert args[0] == "bookmark"
+    assert args[1] == "set"
+    assert args[2] == "main"
+    assert args[3] == "-r"
+    assert args[4] == "remote_bookmarks(exact:\"main\", exact:\"origin\")"
+    assert args[5] == "--allow-backwards"
+}
+
+test "reset to origin notices why a bookmark cannot be reset" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "1111"),
+    ]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    bookmark_reset_origin(mut s)
+    assert s.notice == "Cannot reset main: already matches origin."
+    assert !s.notice_error
+    assert s.modal.kind == ModalKind.None
+    assert s.outbox.len() == 0
+
+    s.bookmarks = [bookmark_extras_test_local("only", "aaaa", "1111")]
+    s.bookmark_sel = 0
+    bookmark_reset_origin(mut s)
+    assert s.notice == "Cannot reset only: has no origin bookmark."
+    assert s.modal.kind == ModalKind.None
+
+    s.bookmarks = [bookmark_extras_test_origin("remote", "1111")]
+    s.bookmark_sel = 0
+    bookmark_reset_origin(mut s)
+    assert s.notice == "Cannot reset remote: needs a local bookmark."
+    assert s.modal.kind == ModalKind.None
+}
+
+test "reset restores a deleted local bookmark" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    let deleted = Bookmark { name: "feature", remote: "", change_id: "", commit_id: "" }
+    s.bookmarks = [deleted, bookmark_extras_test_origin("feature", "1234")]
+    s.bookmark_sel = 0
+    bookmark_reset_origin(mut s)
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.title == "Reset feature to origin?"
+    modal_submit(mut s)
+    let args = bookmark_extras_test_args(s)
+    assert args[2] == "feature"
+}
+
+test "reset submit ignores an empty subject" {
+    let s = test_state()
+    s.outbox.clear()
+    bookmark_reset_origin_submit(mut s, [])
+    assert s.outbox.len() == 0
+}
+
+test "detail requests switch between bookmark comparison and revisions" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+    ]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    bookmark_compare_origin(mut s)
+    assert s.outbox[0] is Req.Detail { from: "main@origin", .. }
+    // A selection-driven request leaves the comparison for the selected revision.
+    s.outbox.clear()
+    s.request_detail(false)
+    assert s.bookmark_diff.is_empty()
+    assert s.detail_from == ""
+    assert s.detail_rev == "aaaa"
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Detail { rev: "aaaa", from: "", .. }
+    // Refreshing clears the comparison.
+    s.bookmark_diff = "main"
+    s.request_refresh()
+    assert s.bookmark_diff.is_empty()
+}
+
+test "parsed bookmarks keep the styled display strings" {
+    let out = "__BJ__main__BJ__\u{1b}[38;5;5mmain\u{1b}[39m__BJ__origin__BJ__\u{1b}[1m\u{1b}[38;5;5ml\u{1b}[0m\u{1b}[38;5;8mpvpolmz\u{1b}[39m__BJ__kshort__BJ__changefull__BJ__commitfull__BJ__\u{1b}[38;5;2m(empty) \u{1b}[39msecond\n"
+    let list = jj_parse_bookmarks(out)
+    assert list.len() == 1
+    assert list[0].name == "main"
+    assert list[0].name_display.contains("\u{1b}[38;5;5m")
+    assert list[0].change_display.contains("\u{1b}[1m")
+    assert list[0].description == "(empty) second"
+    assert list[0].description_display.contains("\u{1b}[38;5;2m(empty) ")
+}
+
+test "starting a comparison leaves the log files view" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.files_open = true
+    s.files_rev = "aaaa"
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+    ]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    bookmark_compare_origin(mut s)
+    assert !s.files_open
+    assert s.bookmark_diff == "main"
+    assert s.detail_rev == "main"
+    assert s.detail_from == "main@origin"
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
+    // Comparing the same bookmark again does not reload it.
+    let gen = s.detail_gen
+    bookmark_compare_origin(mut s)
+    assert s.detail_gen == gen
+    assert s.notice.is_empty()
+}
+
+test "origin actions wait for remote bookmarks before deciding" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_loading = true
+    s.bookmarks = [bookmark_extras_test_local("main", "aaaa", "1111")]
+    s.bookmark_sel = 0
+    s.outbox.clear()
+    // While the local list is in flight, remember the action and decide nothing yet.
+    bookmark_compare_origin(mut s)
+    assert s.bookmark_pending == "compare"
+    assert s.outbox.len() == 0
+    assert s.notice.is_empty()
+    // The local-only answer asks for the full list so origin can be checked.
+    let local = bookmark_extras_test_local("main", "aaaa", "1111")
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: false, bookmarks: [local] })
+    assert s.bookmark_pending == "compare"
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Bookmarks { all: true }
+    // The full list arrives with an origin copy on the same target: no diff.
+    s.outbox.clear()
+    let local = bookmark_extras_test_local("main", "aaaa", "1111")
+    let origin = bookmark_extras_test_origin("main", "1111")
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [local, origin] })
+    assert s.bookmarks_all
+    assert s.bookmark_pending.is_empty()
+    assert s.outbox.len() == 0
+    assert s.notice == "No changes compared to origin."
+
+    // Reset likewise waits before reporting that a synced bookmark already matches origin.
+    s.bookmarks = [bookmark_extras_test_local("main", "aaaa", "1111")]
+    s.bookmarks_all = false
+    s.bookmarks_loading = false
+    s.notice = ""
+    s.outbox.clear()
+    bookmark_reset_origin(mut s)
+    assert s.bookmark_pending == "reset"
+    assert s.modal.kind == ModalKind.None
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Bookmarks { all: true }
+    s.outbox.clear()
+    let local = bookmark_extras_test_local("main", "aaaa", "1111")
+    let origin = bookmark_extras_test_origin("main", "1111")
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: [local, origin] })
+    assert s.bookmark_pending.is_empty()
+    assert s.modal.kind == ModalKind.None
+    assert s.outbox.len() == 0
+    assert s.notice == "Cannot reset main: already matches origin."
+}
+
+test "a pending origin action keeps the selected bookmark after the full list loads" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmark_view = BookmarkView.Local
+    s.bookmarks_loading = false
+    s.bookmarks = [
+        bookmark_extras_test_local("alpha", "aaaa", "1111"),
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+    ]
+    s.bookmark_sel = 1
+    s.outbox.clear()
+    bookmark_reset_origin(mut s)
+    assert s.bookmark_pending == "reset"
+    assert s.bookmark_pending_name == "main"
+    assert s.bookmark_pending_remote == ""
+    assert s.outbox.len() == 1
+    assert s.outbox[0] is Req.Bookmarks { all: true }
+    // Remote entries before the local one shift its index, but the action still targets main.
+    let full: Vec<Bookmark> = [
+        bookmark_extras_test_origin("zz-remote", "9999"),
+        bookmark_extras_test_local("alpha", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+    ]
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.BookmarksLoaded { all: true, bookmarks: full })
+    assert s.bookmark_pending.is_empty()
+    assert s.bookmark_pending_name.is_empty()
+    assert s.bookmark_sel == 3
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.title == "Reset main to origin?"
+    assert s.modal.subject[0] == "main"
+}

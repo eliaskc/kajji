@@ -1,19 +1,294 @@
 /// The repositories opened lately, and the modal that switches to one of them.
+/// The list lives in the TypeScript app's state file, `~/.local/state/kajji/state.json`, as
+/// `{"recentRepos": [{"path": "...", "lastOpened": "..."}], ...}`, so both apps share it.
 namespace kajji
 
-/// Remembers that `repo` was opened now.
-pub fn repos_record(repo: str) {
+/// How many recent repositories the list keeps, matching the TypeScript app.
+pub const repos_max: u64 = 10
+
+/// One entry of the state file's `recentRepos` list.
+@derive(std.Json, std.Eq, std.Show)
+pub struct repos_Entry {
+    path: str = ""
+    @std.Json(rename: "lastOpened") opened: str = ""
 }
 
-/// Opens the modal that lists the recent repositories.
+/// The part of the state file this module reads. Decoding skips the other fields.
+@derive(std.Json)
+priv struct repos_State {
+    @std.Json(rename: "recentRepos") recent: Option<Vec<repos_Entry>> = .None
+}
+
+/// A pure parse of the state file's text: the valid entries in file order, best first.
+pub fn repos_parse(text: str) -> Vec<repos_Entry> {
+    let entries: Vec<repos_Entry> = []
+    if text.trim().is_empty() { return entries }
+    let state: repos_State = try {
+        std.json.decode<repos_State>(text)?
+    } catch {
+        std.json.Bad { .. } => return entries,
+    }
+    match state.recent {
+        .None => {}
+        .Some(list) => {
+            for e in list {
+                if !e.path.is_empty() { entries.push(e.clone()) }
+            }
+        },
+    }
+    entries
+}
+
+/// `text` with `repo` first in `recentRepos`, stamped `now`, dropping the old entry for the same
+/// path and trimming to `repos_max`. Every other field of the state file is kept in order.
+pub fn repos_add(text: str, repo: str, now: str) -> str {
+    let added: Vec<repos_Entry> = []
+    added.push(repos_Entry { path: repo.clone(), opened: now.clone() })
+    for e in repos_parse(text) {
+        if e.path == repo { continue }
+        if added.len() >= repos_max { break }
+        added.push(e.clone())
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for e in added {
+        let entry = std.json.object()
+        entry.push("path", std.json.Value.Str { value: e.path.clone() })
+        entry.push("lastOpened", std.json.Value.Str { value: e.opened.clone() })
+        items.push(entry.finish())
+    }
+    let list_value: std.json.Value = .List { items }
+    let out = std.json.object()
+    let wrote = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => match move v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key = keys.get(i)
+                    if key == "recentRepos" {
+                        if !wrote {
+                            out.push("recentRepos", list_value)
+                            wrote = true
+                        }
+                    } else {
+                        out.push(key, values.get(i).clone())
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if !wrote { out.push("recentRepos", list_value) }
+    let compact = std.json.encode(out.finish())
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// `path` with a leading home directory replaced by `~`, as the TypeScript app shows it. Only
+/// whole path segments match.
+pub fn repos_abbrev(path: str, home: str) -> str {
+    if home.is_empty() || home == "/" { return path.clone() }
+    let h = if home.ends_with("/") {
+        let cut: view str = home[0..home.len() - 1]
+        cut.to_owned()
+    } else {
+        home.clone()
+    }
+    if path == h { return "~" }
+    let prefix = "${h}/"
+    if path.starts_with(prefix) {
+        let rest: view str = path[h.len()..]
+        return "~${rest}"
+    }
+    path.clone()
+}
+
+/// The state file for a `home` directory.
+pub fn repos_state_path(home: str) -> str {
+    let base = if home.len() > 1 && home.ends_with("/") {
+        let cut: view str = home[0..home.len() - 1]
+        cut.to_owned()
+    } else {
+        home.clone()
+    }
+    if base == "/" { "/.local/state/kajji/state.json" } else { "${base}/.local/state/kajji/state.json" }
+}
+
+/// The old state file location the TypeScript app migrates from.
+pub fn repos_legacy_state_path(home: str) -> str {
+    let base = if home.len() > 1 && home.ends_with("/") {
+        let cut: view str = home[0..home.len() - 1]
+        cut.to_owned()
+    } else {
+        home.clone()
+    }
+    if base == "/" { "/.config/kajji/state.json" } else { "${base}/.config/kajji/state.json" }
+}
+
+/// The directory holding the state file for a `home` directory.
+pub fn repos_state_dir(home: str) -> str {
+    let base = if home.len() > 1 && home.ends_with("/") {
+        let cut: view str = home[0..home.len() - 1]
+        cut.to_owned()
+    } else {
+        home.clone()
+    }
+    if base == "/" { "/.local/state/kajji" } else { "${base}/.local/state/kajji" }
+}
+
+/// A wall-clock reading as an ISO 8601 timestamp with milliseconds, like JavaScript's
+/// `new Date().toISOString()`.
+pub fn repos_iso_time(ns: i64) -> str {
+    let ms: i64 = std.i64.div_floor(ns, 1_000_000i64)
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+    if s.contains(".") { return s }
+    if s.ends_with("Z") {
+        let body: view str = s[0..s.len() - 1]
+        return "${body}.000Z"
+    }
+    s
+}
+
+/// An ISO 8601 timestamp as the modal's right-hand label, relative to `now_ns` like the
+/// TypeScript app's `formatRelativeTime`. Older than a month shows its date.
+pub fn repos_relative(iso: str, now_ns: i64) -> str {
+    let t = try {
+        std.time.parse_rfc3339(iso)?
+    } catch {
+        std.Malformed { .. } => return "",
+    }
+    let diff: i64 = now_ns - t.ns
+    let d: i64 = if diff < 0i64 { 0i64 } else { diff }
+    let mins: i64 = d / 60_000_000_000i64
+    if mins < 1i64 { return "just now" }
+    if mins < 60i64 { return "${mins}m ago" }
+    let hours: i64 = mins / 60i64
+    if hours < 24i64 { return "${hours}h ago" }
+    let days: i64 = hours / 24i64
+    if days == 1i64 { return "yesterday" }
+    if days < 7i64 { return "${days}d ago" }
+    if days < 30i64 { return "${days / 7i64}w ago" }
+    std.time.format_date(std.time.utc(t).date)
+}
+
+/// Splits the listing command's stdout: its wall-clock seconds, `$HOME`, and the state file text.
+pub fn repos_unwrap_listing(stdout: str) -> (i64, str, str) {
+    let nl1 = stdout.find("\n") ?? stdout.len()
+    let stamp: view str = stdout[0..nl1]
+    let now_s: i64 = std.num.parse_i64(stamp) ?? 0i64
+    let home = ""
+    let body = ""
+    if nl1 < stdout.len() {
+        let rest: str = {
+            let r: view str = stdout[nl1 + 1..]
+            r.to_owned()
+        }
+        let nl2 = rest.find("\n") ?? rest.len()
+        let h: view str = rest[0..nl2]
+        home = h.to_owned()
+        if nl2 < rest.len() {
+            let b: view str = rest[nl2 + 1..]
+            body = b.to_owned()
+        }
+    }
+    (now_s, home, body)
+}
+
+/// Remembers that `repo` was opened now. On any error it does nothing.
+pub fn repos_record(repo: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if repo.is_empty() { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return }
+    let path = repos_state_path(home)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let existing = ""
+    let source = if exists {
+        path
+    } else {
+        repos_legacy_state_path(home)
+    }
+    let present = if exists {
+        true
+    } else {
+        try {
+            std.sys.Fs.exists(source)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if present {
+        existing = try {
+            std.sys.Fs.read_text(source)?
+        } catch {
+            std.sys.IoError { .. } => return,
+            std.Malformed { .. } => return,
+        }
+    }
+    let now = repos_iso_time(std.time.wall_ns())
+    let next = repos_add(existing, repo, now)
+    let made = try {
+        std.sys.Fs.make_dir_all(repos_state_dir(home))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return }
+    let _ = try {
+        std.sys.write_text(path, next)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Opens the modal that lists the recent repositories. The worker reads the state file, so the
+/// UI thread needs no filesystem capability; `repos_ran` opens the modal with the answer.
 pub fn repos_open(mut s: State) {
-    s.set_notice("Not built yet", false)
+    let script = "echo \"$$(date +%s)\"; echo \"$$HOME\"; cat \"$$HOME/.local/state/kajji/state.json\""
+    let args: Vec<str> = ["-c", script]
+    s.outbox.push(Req.Run {
+        tag: "repos.list",
+        program: "/bin/sh",
+        args,
+    })
 }
 
-/// The user picked `item` in the modal.
+/// The user picked `item` in the modal. `item.key` carries the full repository path.
 pub fn repos_submit(mut s: State, item: MenuItem) {
+    if item.key.is_empty() { return }
+    s.switch_repo = item.key.clone()
+    s.quit = true
 }
 
 /// The answer to a `Req.Run` whose tag starts with "repos.".
 pub fn repos_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag != "repos.list" { return }
+    let _ = ok
+    let _ = stderr
+    let (now_s, home, body) = repos_unwrap_listing(stdout)
+    let now_ns: i64 = now_s * 1_000_000_000i64
+    let items: Vec<MenuItem> = []
+    for e in repos_parse(body) {
+        if e.path == s.repo { continue }
+        items.push(MenuItem {
+            key: e.path.clone(),
+            label: repos_abbrev(e.path, home),
+            detail: repos_relative(e.opened, now_ns),
+            code: 0,
+        })
+    }
+    if items.len() == 0 {
+        s.set_notice("No recent repositories", false)
+        return
+    }
+    open_choose(mut s, Purpose.RecentRepos, "Recent repositories", "", move items, [])
 }

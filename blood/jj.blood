@@ -18,6 +18,8 @@ pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sy
     }
     for a in args { full.push(a.clone()) }
     cmd.args = full
+    // Run inside the repository, so the paths jj prints are relative to its root.
+    cmd.cwd = repo.clone()
     let out = try { std.sys.run_bytes(cmd, 0)? } catch {
         std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
     }
@@ -53,7 +55,7 @@ priv fn jj_bookmark_template() -> str {
 }
 
 priv fn jj_detail_template() -> str {
-    r#""__JD__" ++ change_id ++ "__JD__" ++ commit_id ++ "__JD__" ++ author.name() ++ "__JD__" ++ author.email() ++ "__JD__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__JD__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__JD__" ++ description"#
+    r#""__JD__" ++ change_id ++ "__JD__" ++ commit_id ++ "__JD__" ++ author.name() ++ "__JD__" ++ author.email() ++ "__JD__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__JD__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__JD__" ++ description ++ "__JD__" ++ builtin_log_compact ++ "__JD__" ++ if(empty, label("empty", "(empty) "), "") ++ if(description.first_line(), description.first_line(), label("description placeholder", "(no description set)"))"#
 }
 
 /// The arguments for the log. `revset` is "" for jj's default.
@@ -131,18 +133,25 @@ pub fn jj_parse_bookmarks(out: str) -> Vec<Bookmark> {
         let description_display = parts[8].clone()
         list.push(Bookmark {
             name: ansi_strip(parts[1]).trim(),
+            name_display: parts[2].clone(),
             remote,
             change_id: ansi_strip(parts[6]).trim(),
             commit_id: ansi_strip(parts[7]).trim(),
             change_short: ansi_strip(parts[4]).trim(),
+            change_display: parts[4].clone(),
             description: ansi_strip(description_display).trim(),
+            description_display,
         })
     }
     list
 }
 
+pub fn jj_oplog_args_limit(limit: u64) -> Vec<str> {
+    ["op", "log", "--limit", "${limit}", "--ignore-working-copy"]
+}
+
 pub fn jj_oplog_args() -> Vec<str> {
-    ["op", "log", "--limit", "100"]
+    jj_oplog_args_limit(100)
 }
 
 priv fn jj_is_space(b: u8) -> bool {
@@ -292,15 +301,91 @@ pub fn jj_parse_files(out: str) -> Vec<FileChange> {
     list
 }
 
+priv fn jj_first_line(s: str) -> str {
+    let nl = s.find("\n") ?? s.len()
+    let part: view str = s[0..nl]
+    part.to_owned()
+}
+
+priv fn jj_trim_end_ws(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1 } else { break }
+    }
+    let part: view str = s[0..end]
+    part.to_owned()
+}
+
+/// `t` without bytes `start..end`, keeping the styles of the remaining bytes.
+priv fn jj_text_remove_range(t: Text, start: u64, end: u64) -> Text {
+    let n = t.s.len()
+    if start >= end || start >= n { return Text { s: t.s.clone(), spans: t.spans.clone() } }
+    let cut_end = std.num.min<u64>(end, n)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < start {
+        out.push_byte(t.s.byte(i))
+        i += 1
+    }
+    i = cut_end
+    while i < n {
+        out.push_byte(t.s.byte(i))
+        i += 1
+    }
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let a = sp.off.to_u64()
+        let b = a + sp.len.to_u64()
+        if a < start && b > a {
+            let e = if b < start { b } else { start }
+            spans.push(Span { off: a.to_u32(), len: (e - a).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+        if b > cut_end && a < n {
+            let ns = if a > cut_end { a } else { cut_end }
+            if b > ns {
+                spans.push(Span { off: (ns - start).to_u32(), len: (b - ns).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            }
+        }
+    }
+    Text { s: std.text.from_utf8_lossy(out.view_of()), spans }
+}
+
+/// `t` without the author email and the whitespace right after it, like the TS header's
+/// `stripEmail`.
+priv fn jj_strip_email(t: Text, email: str) -> Text {
+    if email.is_empty() { return Text { s: t.s.clone(), spans: t.spans.clone() } }
+    let at = t.s.find(email) ?? t.s.len()
+    if at >= t.s.len() { return Text { s: t.s.clone(), spans: t.spans.clone() } }
+    let n = t.s.len()
+    let cur = at + email.len()
+    while cur < n {
+        let b = t.s.byte(cur)
+        if b == ' ' || b == '\t' { cur += 1 } else { break }
+    }
+    jj_text_remove_range(t, at, cur)
+}
+
+priv fn jj_body_from_description(description: str) -> str {
+    let trimmed = description.trim()
+    if trimmed.is_empty() { return "" }
+    let lines = trimmed.lines()
+    if lines.len() <= 1 { return "" }
+    let parts: Vec<str> = []
+    for i in 1..lines.len() { parts.push(lines[i].clone()) }
+    std.text.join(parts, "\n").trim()
+}
+
 /// Loads what the detail panel shows for `rev`, limited to `path` unless it is "".
 /// The error is "" on success.
 pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
     let detail = Detail { rev: rev.clone() }
     let log_args: Vec<str> = ["log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
-    let log_out = jj_run(repo, log_args, false)
+    let log_out = jj_run(repo, log_args, true)
     if !log_out.ok { return (detail, log_out.stderr.clone()) }
     let parts = log_out.stdout.split(jj_detail_marker)
-    if parts.len() >= 8 {
+    if parts.len() >= 10 {
         detail.change_id = ansi_strip(parts[1]).trim()
         detail.commit_id = ansi_strip(parts[2]).trim()
         detail.author = ansi_strip(parts[3]).trim()
@@ -309,14 +394,28 @@ pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { s
         let bookmarks_raw = ansi_strip(parts[6]).trim()
         if !bookmarks_raw.is_empty() { detail.bookmarks = bookmarks_raw.split(",") }
         detail.description = ansi_strip(parts[7])
+        let ref_first = jj_first_line(parts[8])
+        detail.ref_line = jj_strip_email(ansi_parse(jj_trim_end_ws(ref_first)), detail.email)
+        detail.subject = ansi_parse(jj_trim_end_ws(parts[9]))
+        detail.body = jj_body_from_description(detail.description)
     }
-    let stat_args: Vec<str> = ["diff", "--stat", "-r", rev.clone()]
-    if !path.is_empty() { stat_args.push(path.clone()) }
+    let git_args: Vec<str> = ["diff", "--git", "-r", rev.clone()]
+    if !path.is_empty() { git_args.push(path.clone()) }
+    let git_out = jj_run(repo, git_args, false)
+    if !git_out.ok { return (detail, git_out.stderr.clone()) }
+    detail.files = diff_parse(git_out.stdout)
+    (detail, "")
+}
+
+/// Loads the diff between two revisions, such as a local bookmark and its origin copy (`--from`
+/// `from` `--to` `to`). The error is "" on success.
+pub fn jj_load_detail_from(repo: str, from: str, to: str) -> (Detail, str) needs { std.sys.Process } {
+    let detail = Detail { rev: to.clone() }
+    let stat_args: Vec<str> = ["diff", "--stat", "--from", from.clone(), "--to", to.clone()]
     let stat_out = jj_run(repo, stat_args, true)
     if !stat_out.ok { return (detail, stat_out.stderr.clone()) }
     detail.stat = ansi_parse_lines(stat_out.stdout)
-    let git_args: Vec<str> = ["diff", "--git", "-r", rev.clone()]
-    if !path.is_empty() { git_args.push(path.clone()) }
+    let git_args: Vec<str> = ["diff", "--git", "--from", from.clone(), "--to", to.clone()]
     let git_out = jj_run(repo, git_args, false)
     if !git_out.ok { return (detail, git_out.stderr.clone()) }
     detail.files = diff_parse(git_out.stdout)
