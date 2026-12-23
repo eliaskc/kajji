@@ -15,7 +15,7 @@ test "ansi parses one foreground color" {
     let t = ansi_parse("\u{1b}[31mred\u{1b}[39m")
     assert t.s == "red"
     assert t.spans.len() == 1
-    assert t.spans[0].fg == tui.Color.ansi(1)
+    assert t.spans[0].fg == ansi_color(1)
     assert t.spans[0].len == 3
     assert ansi_strip("\u{1b}[31mred\u{1b}[39m") == "red"
 }
@@ -27,7 +27,7 @@ test "ansi parses bold and color then reset" {
     assert t.spans[0].off == 0
     assert t.spans[0].len == 1
     assert t.spans[0].attrs == ui.tokens.ATTR_BOLD
-    assert t.spans[0].fg == tui.Color.palette(2)
+    assert t.spans[0].fg == ansi_color(2)
     assert t.spans[1].off == 1
     assert t.spans[1].len == 5
     assert t.spans[1].fg == tui.Color {}
@@ -69,10 +69,10 @@ test "ansi_text_slice drops leading cells and keeps styles" {
     assert s.spans.len() == 2
     assert s.spans[0].off == 0
     assert s.spans[0].len == 1
-    assert s.spans[0].fg == tui.Color.ansi(1)
+    assert s.spans[0].fg == ansi_color(1)
     assert s.spans[1].off == 1
     assert s.spans[1].len == 3
-    assert s.spans[1].fg == tui.Color.ansi(2)
+    assert s.spans[1].fg == ansi_color(2)
     assert ansi_text_slice(t, 0).s == "abcdef"
     assert ansi_text_slice(t, 99).s == ""
 }

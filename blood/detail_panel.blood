@@ -192,7 +192,7 @@ priv fn detail_line_tokens(mut c: DetailLexCache, d: Detail, file: u32, hunk: u3
         c.base = 0
         c.next = 0
         c.lines.clear()
-        c.lexer = syntax.start(c.lang.clone())
+        c.lexer = syntax.start(c.lang)
     }
     let n = d.files[fi].hunks[hi].lines.len()
     while c.next <= line && c.next < n {
@@ -414,11 +414,13 @@ priv fn detail_draw_header_id(mut v: tui.View<Msg>, s: State, width: u64) {
     })
 }
 
-priv fn detail_draw_header_author(mut v: tui.View<Msg>, s: State) {
+priv fn detail_draw_header_author(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
     let b = detail_text_new()
     let bg = s.pal.background
     if !s.bookmark_diff.is_empty() {
-        detail_text_push(mut b, "local vs origin for ${s.bookmark_diff}", s.pal.text_muted, bg, 0)
+        if row.part.to_u64() == 0 {
+            detail_text_push(mut b, "local vs origin for ${s.bookmark_diff}", s.pal.text_muted, bg, 0)
+        }
         kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
             width: .Fill,
             foreground: s.pal.text,
@@ -431,7 +433,9 @@ priv fn detail_draw_header_author(mut v: tui.View<Msg>, s: State) {
     detail_text_push(mut b, " <", s.pal.accent, bg, 0)
     detail_text_push(mut b, s.detail.email, s.pal.accent, bg, 0)
     detail_text_push(mut b, ">", s.pal.accent, bg, 0)
-    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+    let start_col = row.part.to_u64() * width
+    let full = Text { s: b.s, spans: b.spans }
+    kit_text_row(mut v, detail_text_slice_cols(full, start_col, width), tui.TextOptions {
         width: .Fill,
         foreground: s.pal.text,
         background: bg,
@@ -462,7 +466,7 @@ priv fn detail_draw_description(mut v: tui.View<Msg>, s: State, width: u64) {
     let indent_w: u64 = if sw + 4 <= width { 4 } else if sw < width { width - sw } else { 0 }
     let avail = if width > indent_w { width - indent_w } else { 1 }
     let styled = if subj.spans.len() == 0 {
-        text_colored(subj.s.clone(), fg)
+        text_colored(subj.s, fg)
     } else {
         subj
     }
@@ -526,12 +530,16 @@ fn detail_status_color(pal: Palette, status: FileStatus) -> tui.Color {
 // File stats (the commit header summary)
 // ---------------------------------------------------------------------------
 
+priv fn detail_stat_max_width(width: u64) -> u64 {
+    if width > 1 { width - 1 } else { width }
+}
+
 priv fn detail_stat_path_column(d: Detail, width: u64) -> (u64, u64) {
-    let max_path = width * 3 / 4
+    let max_w = detail_stat_max_width(width)
+    let max_path = max_w * 3 / 4
     let max_path_w = if max_path > 1 { max_path } else { 1 }
     let n = std.num.min<u64>(d.files.len(), detail_max_stat_rows)
     let mut_longest: u64 = 19
-    let longest = mut_longest
     let i: u64 = 0
     while i < n {
         let display = detail_truncate_path_middle(d.files[i].path, max_path_w)
@@ -541,7 +549,7 @@ priv fn detail_stat_path_column(d: Detail, width: u64) -> (u64, u64) {
     }
     let longest = mut_longest
     let path_col = if longest > max_path_w { max_path_w } else { longest }
-    let avail = width
+    let avail = max_w
     let avail_bar = if avail > path_col + 5 { avail - path_col - 5 } else { 1 }
     (path_col, avail_bar)
 }
@@ -566,7 +574,8 @@ priv fn detail_draw_stat(mut v: tui.View<Msg>, s: State, row: DetailRow, width: 
     let fi = row.index.to_u64()
     if fi >= s.detail.files.len() { return }
     let (path_col, avail_bar) = detail_stat_path_column(s.detail, width)
-    let max_path = width * 3 / 4
+    let max_w = detail_stat_max_width(width)
+    let max_path = max_w * 3 / 4
     let max_path_w = if max_path > 1 { max_path } else { 1 }
     let path_text = detail_truncate_path_middle(s.detail.files[fi].path, max_path_w)
     let bg = s.pal.background
@@ -789,21 +798,25 @@ priv fn detail_draw_binary_row(mut v: tui.View<Msg>, s: State, row: DetailRow, w
         }
     }
     let label = detail_truncate_middle(mut_label, 48)
-    let line: str = if idx == 3 {
+    let text: str = if idx == 3 {
         "BINARY"
     } else if idx == 4 {
         label
     } else if idx == 5 {
         "no diff preview"
     } else {
-        " "
+        ""
     }
     let color: tui.Color = if idx == 3 { s.pal.brand } else if idx == 4 { s.pal.text } else if idx == 5 { s.pal.text_muted } else { s.pal.text }
+    // The TS card centers within maxHeaderWidth + 4 columns, one wider than our content width.
+    let center_w = width + 1
+    let tw = text.str_width()
+    let pad: u64 = if center_w > tw { (center_w - tw) / 2 } else { 0 }
+    let line = "${std.text.repeat(" ", pad)}${text}"
     kit_text_row(mut v, text_colored(line, color), tui.TextOptions {
         width: .Fill,
         foreground: color,
         background: bg,
-        align: .Center,
     })
 }
 
@@ -1022,7 +1035,7 @@ priv fn detail_draw_line_split(
 priv fn detail_draw_row(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64, mut cache: DetailLexCache) {
     match row.kind {
         .HeaderId => detail_draw_header_id(mut v, s, width),
-        .HeaderAuthor => detail_draw_header_author(mut v, s),
+        .HeaderAuthor => detail_draw_header_author(mut v, s, row, width),
         .Blank => detail_draw_blank(mut v, s),
         .Description => detail_draw_description(mut v, s, width),
         .DescriptionBody => detail_draw_description_body(mut v, s, row, width),
@@ -1230,7 +1243,7 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
                         detail_draw_empty_state(mut v, s, total, height, width)
                     }
                     detail_draw_gutter_col(mut v, s, height)
-                    kit_scrollbar(mut v, s.pal, top, total, height)
+                    kit_scrollbar_for(mut v, s.pal, .Some(Focus.Detail), top, total, height)
                 }
             } else {
                 v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
@@ -1238,7 +1251,7 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
                         detail_draw_visible_rows(mut v, s, s.detail_cache.rows, top, height, width)
                     }
                     detail_draw_gutter_col(mut v, s, height)
-                    kit_scrollbar(mut v, s.pal, top, total, height)
+                    kit_scrollbar_for(mut v, s.pal, .Some(Focus.Detail), top, total, height)
                 }
             }
         }
@@ -1424,4 +1437,12 @@ pub fn detail_wheel(mut s: State, down: bool) {
 pub fn detail_loaded(mut s: State) {
     s.detail_cache.valid = false
     detail_clamp_top(mut s)
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn detail_scroll_to(mut s: State, num: u64, den: u64) {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    s.detail_top = kit_scroll_to(s.detail_cache.rows.len(), height, num, den)
 }

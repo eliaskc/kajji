@@ -42,6 +42,29 @@ priv fn ansi_params(s: str, from: u64, to: u64) -> Vec<u64> {
     params
 }
 
+/// One of the 16 basic colors, as the fixed shade kajji draws it in. jj's output looks the same
+/// in every terminal this way, whatever palette the terminal has. The two whites become the
+/// default text color, so they stay readable on a light background.
+pub fn ansi_color(n: u8) -> tui.Color {
+    match n {
+        0 => tui.Color.hex(0x1d1f21),
+        1 => tui.Color.hex(0xcc6666),
+        2 => tui.Color.hex(0xb5bd68),
+        3 => tui.Color.hex(0xf0c674),
+        4 => tui.Color.hex(0x81a2be),
+        5 => tui.Color.hex(0xb294bb),
+        6 => tui.Color.hex(0x8abeb7),
+        8 => tui.Color.hex(0x666666),
+        9 => tui.Color.hex(0xd54e53),
+        10 => tui.Color.hex(0xb9ca4a),
+        11 => tui.Color.hex(0xe7c547),
+        12 => tui.Color.hex(0x7aa6da),
+        13 => tui.Color.hex(0xc397d8),
+        14 => tui.Color.hex(0x70c0b1),
+        _ => tui.Color {},
+    }
+}
+
 /// One line of output as styled text.
 pub fn ansi_parse(line: str) -> Text {
     let out = std.bytes.Bytes.new()
@@ -90,19 +113,20 @@ pub fn ansi_parse(line: str) -> Text {
                         } else if p == 49 {
                             nbg = tui.Color {}
                         } else if p >= 30 && p <= 37 {
-                            nfg = tui.Color.ansi((p - 30).to_u8())
+                            nfg = ansi_color((p - 30).to_u8())
                         } else if p >= 40 && p <= 47 {
-                            nbg = tui.Color.ansi((p - 40).to_u8())
+                            nbg = ansi_color((p - 40).to_u8())
                         } else if p >= 90 && p <= 97 {
-                            nfg = tui.Color.ansi((p - 90 + 8).to_u8())
+                            nfg = ansi_color((p - 90 + 8).to_u8())
                         } else if p >= 100 && p <= 107 {
-                            nbg = tui.Color.ansi((p - 100 + 8).to_u8())
+                            nbg = ansi_color((p - 100 + 8).to_u8())
                         } else if p == 38 || p == 48 {
                             let tail = j + 1 < params.len()
                             if tail {
                                 let mode = params[j + 1]
                                 if mode == 5 && j + 2 < params.len() {
-                                    let col = tui.Color.palette(params[j + 2].to_u8())
+                                    let n8 = params[j + 2].to_u8()
+                                    let col = if n8 < 16 { ansi_color(n8) } else { tui.Color.palette(n8) }
                                     if p == 38 { nfg = col } else { nbg = col }
                                     j += 2
                                 } else if mode == 2 && j + 4 < params.len() {

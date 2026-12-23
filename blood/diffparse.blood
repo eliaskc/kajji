@@ -222,7 +222,7 @@ priv fn diff_all_space(s: str) -> bool {
 }
 
 /// Merges byte ranges that touch or are separated by a single unchanged character.
-priv fn diff_merge_emph(ranges: Vec<DiffEmph>) -> Vec<DiffEmph> {
+priv fn diff_merge_emph(ranges: Vec<DiffEmph>, src: str) -> Vec<DiffEmph> {
     let out: Vec<DiffEmph> = []
     for r in ranges {
         if r.len == 0 { continue }
@@ -231,7 +231,12 @@ priv fn diff_merge_emph(ranges: Vec<DiffEmph>) -> Vec<DiffEmph> {
             let last = out[n]
             let last_end = last.off + last.len
             let r_end = r.off + r.len
-            if r.off <= last_end + 1 {
+            let mut_single: bool = last_end + 1 == r.off
+            if r.off > last_end && last_end < src.len() {
+                let step = diff_utf8_step(src.byte(last_end.to_u64()))
+                mut_single = last_end + step.to_u32() == r.off
+            }
+            if r.off <= last_end || mut_single {
                 let end = if last_end > r_end { last_end } else { r_end }
                 out[n] = DiffEmph { off: last.off, len: end - last.off }
                 continue
@@ -287,6 +292,7 @@ pub fn diff_word_emphasis(old: str, new: str) -> (Vec<DiffEmph>, Vec<DiffEmph>) 
 
     let ra: Vec<DiffEmph> = []
     let rb: Vec<DiffEmph> = []
+    let mut_edits: u64 = 0
     let ai: u64 = 0
     let bi: u64 = 0
     while ai < n || bi < m {
@@ -294,12 +300,14 @@ pub fn diff_word_emphasis(old: str, new: str) -> (Vec<DiffEmph>, Vec<DiffEmph>) 
             ai += 1
             bi += 1
         } else if ai < n && (bi >= m || dp[(ai + 1) * cols + bi] >= dp[ai * cols + bi + 1]) {
+            mut_edits += 1
             if !diff_all_space(ta[ai]) {
                 let len = (oa[ai + 1] - oa[ai]).to_u32()
                 ra.push(DiffEmph { off: oa[ai].to_u32(), len })
             }
             ai += 1
         } else if bi < m {
+            mut_edits += 1
             if !diff_all_space(tb[bi]) {
                 let len = (ob[bi + 1] - ob[bi]).to_u32()
                 rb.push(DiffEmph { off: ob[bi].to_u32(), len })
@@ -309,7 +317,14 @@ pub fn diff_word_emphasis(old: str, new: str) -> (Vec<DiffEmph>, Vec<DiffEmph>) 
             ai += 1
         }
     }
-    (diff_merge_emph(ra), diff_merge_emph(rb))
+    // jsdiff stops at a deterministic edit bound and highlights the whole line.
+    let edits = mut_edits
+    if edits > 128 { return (whole_old, whole_new) }
+    let old_merged = diff_merge_emph(ra, old)
+    let new_merged = diff_merge_emph(rb, new)
+    let final_old = if old_merged.len() > 256 { whole_old } else { old_merged }
+    let final_new = if new_merged.len() > 256 { whole_new } else { new_merged }
+    (final_old, final_new)
 }
 
 /// Parse one hunk starting at `start` (its `@@` header line). Returns the hunk and the next line.

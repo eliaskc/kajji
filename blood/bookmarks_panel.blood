@@ -184,7 +184,7 @@ pub fn bookmarks_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
                     }
                 }
             }
-            kit_scrollbar(mut v, s.pal, top, vis.len(), height)
+            kit_scrollbar_for(mut v, s.pal, .Some(Focus.Bookmarks), top, vis.len(), height)
         }
     }
     v.on_click(Msg.FocusPanel { focus: Focus.Bookmarks })
@@ -347,4 +347,13 @@ pub fn bookmarks_loaded(mut s: State) {
         if s.bookmark_top > max_top { s.bookmark_top = max_top }
     }
     bookmarks_resume_pending(mut s)
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down. The list follows its selection,
+/// so this moves the selection.
+pub fn bookmarks_scroll_to(mut s: State, num: u64, den: u64) {
+    let vis = bookmarks_visible(s)
+    if vis.len() == 0 || den == 0 { return }
+    let n = if num > den { den } else { num }
+    s.bookmark_sel = vis[(vis.len() - 1) * n / den]
 }
