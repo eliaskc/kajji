@@ -188,6 +188,8 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             }
         }
         .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
+        .RepoChanged => auto_refresh_check(mut s),
+        .RepoState { state } => auto_refresh_answer(mut s, state),
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,
         .ScrollTo { panel, num, den } => {
@@ -334,6 +336,7 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process } 
             let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
             Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
         }
+        .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
         .Op { command, args } => {
             let out = jj_run(repo, args, true)
             let output = ansi_parse_lines(out.stdout)
@@ -451,13 +454,19 @@ pub fn main() -> u8 {
             defer std.sync.Channel.release(reqs)
             let tick_ctl = std.sync.Channel.new<u8>(16)
             defer std.sync.Channel.release(tick_ctl)
+            let watch_stop = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release(watch_stop)
             let waker = wake.waker()
+            let watched = if state.start_screen { "" } else { repo.clone() }
             scope {
                 // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
                 let task = fork { worker(repo, reqs, inbox, waker) }
                 let task2 = fork { worker(repo, reqs, inbox, waker) }
                 let task3 = fork { worker(repo, reqs, inbox, waker) }
                 let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
+                let watch_task = fork { auto_refresh_loop(watched, watch_stop, inbox, waker) }
+                state.repo_checking = false
+                auto_refresh_rebase(mut state)
                 send_outbox(mut state, reqs)
                 state.ticking = false
                 animation_sync(mut state, std.perf.now_ns(), tick_ctl)
@@ -480,10 +489,12 @@ pub fn main() -> u8 {
                 std.sync.Channel.close(inbox)
                 std.sync.Channel.close(reqs)
                 std.sync.Channel.close(tick_ctl)
+                std.sync.Channel.close(watch_stop)
                 let _ = std.tasks.Task.join(move task)
                 let _ = std.tasks.Task.join(move task2)
                 let _ = std.tasks.Task.join(move task3)
                 let _ = std.tasks.Task.join(move tick_task)
+                let _ = std.tasks.Task.join(move watch_task)
             }
             if status == 0 && !state.switch_repo.is_empty() {
                 // Open another repository: start over there, or stay with a notice when it isn't one.

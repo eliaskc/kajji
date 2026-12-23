@@ -1,0 +1,126 @@
+/// Reloads the app when the repository changes behind its back: a file saved in the working
+/// copy, or a `jj` command run in another terminal.
+///
+/// A watcher thread reports changes. Each report leads to one cheap question to `jj` ("which
+/// commit is the working copy, which operation is the latest?"), and only a different answer
+/// reloads the panels. That keeps kajji's own reads, which touch files under `.jj`, from
+/// feeding back into more reloads.
+namespace kajji
+
+/// How long the watcher waits for changes before it looks whether it should stop.
+priv const auto_refresh_wait_ms: u64 = 100
+
+/// The directory holding the repository's operation heads: `.jj/repo/op_heads`, where
+/// `.jj/repo` is a file naming the real place in a secondary workspace.
+pub fn auto_refresh_op_heads(repo: str) -> str needs { std.sys.Fs } {
+    let link = "${repo}/.jj/repo"
+    // Reading it fails where it is a directory, which is the usual case.
+    let target = try { std.sys.Fs.read_text(link)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if target.trim().is_empty() { return "${link}/op_heads" }
+    auto_refresh_store_path(repo, target)
+}
+
+/// `auto_refresh_op_heads` for a workspace whose `.jj/repo` file holds `target`.
+pub fn auto_refresh_store_path(repo: str, target: str) -> str {
+    let t = target.trim()
+    if t.is_empty() { return "" }
+    if t.starts_with("/") { return "${t}/op_heads" }
+    "${repo}/.jj/${t}/op_heads"
+}
+
+/// Whether a change to `path` can mean the repository changed. Git's and jj's own bookkeeping
+/// does not count, except jj's operation heads, which move exactly when an operation is added.
+pub fn auto_refresh_relevant(path: str) -> bool {
+    if path.contains("/op_heads/") || path.ends_with("/op_heads") { return true }
+    if path.contains("/.jj/") || path.ends_with("/.jj") { return false }
+    if path.contains("/.git/") || path.ends_with("/.git") { return false }
+    true
+}
+
+/// The watcher thread: sends `Msg.RepoChanged` for each batch of relevant changes until `stop`
+/// closes. Does nothing when `repo` is "" or cannot be watched.
+pub fn auto_refresh_loop(
+    repo: str,
+    stop: std.sync.Channel<u8>,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    if repo.is_empty() { return }
+    let cfg = watch.Config { ignore: [".git"], coalesce_ms: 150, gitignore: true }
+    let w = try { watch.Watch.open(move cfg)? } catch { std.sys.IoError { .. } => return }
+    defer watch.Watch.close(move w)
+    let _ = w.attach(repo)
+    let heads = auto_refresh_op_heads(repo)
+    if !heads.is_empty() { let _ = w.attach(heads) }
+    let batch: Vec<watch.Event> = []
+    let over: Vec<watch.Overflow> = []
+    loop {
+        let failed = try { let _ = w.next_batch(mut batch, auto_refresh_wait_ms)?; false } catch { std.sys.IoError { .. } => true }
+        if failed { return }
+        // Dropped events mean anything may have changed.
+        let changed = w.take_overflow(mut over) > 0
+        over.clear()
+        for e in batch {
+            if auto_refresh_relevant(e.path) { changed = true }
+        }
+        batch.clear()
+        if changed {
+            if inbox.send(Msg.RepoChanged).is_err() { return }
+            let _ = waker.wake()
+        }
+        match stop.recv_timeout(1) {
+            .Ok(_) => return,
+            .Err(err) => match err {
+                .Timeout => {},
+                .Closed => return,
+            },
+        }
+    }
+}
+
+/// Asks `jj` what state the repository is in, unless that question is already on its way; then
+/// it is asked once more when the answer arrives.
+pub fn auto_refresh_check(mut s: State) {
+    if s.start_screen { return }
+    if s.repo_checking {
+        s.repo_check_again = true
+        return
+    }
+    s.repo_checking = true
+    s.outbox.push(Req.RepoState)
+}
+
+/// The answer to `auto_refresh_check`: reloads when it differs from the last one. `state` is ""
+/// when `jj` failed, which changes nothing.
+pub fn auto_refresh_answer(mut s: State, state: str) {
+    s.repo_checking = false
+    if !state.is_empty() {
+        // With no baseline (at startup, and after kajji's own command, which reloads by
+        // itself) the answer only becomes the baseline.
+        if !s.repo_state.is_empty() && s.repo_state != state && s.busy == 0 { s.request_refresh() }
+        s.repo_state = state.clone()
+    }
+    if s.repo_check_again {
+        s.repo_check_again = false
+        auto_refresh_check(mut s)
+    }
+}
+
+/// kajji ran a command itself and reloads anyway: take the state after it as the new baseline.
+pub fn auto_refresh_rebase(mut s: State) {
+    s.repo_state = ""
+    auto_refresh_check(mut s)
+}
+
+/// The working copy's commit and the latest operation, as one string. Reading the working
+/// copy's commit makes `jj` snapshot it, which is how a saved file becomes visible.
+pub fn auto_refresh_read(repo: str) -> str needs { std.sys.Process } {
+    let wc = jj_run(repo, ["log", "--no-graph", "-r", "@", "-T", "commit_id"], false)
+    if !wc.ok { return "" }
+    let op = jj_run(repo, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id"], false)
+    if !op.ok { return "" }
+    "${wc.stdout.trim()} ${op.stdout.trim()}"
+}

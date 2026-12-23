@@ -1,0 +1,58 @@
+namespace kajji
+
+test "only working copy files and operation heads count as changes" {
+    assert auto_refresh_relevant("/repo/src/main.rs")
+    assert auto_refresh_relevant("/repo/.jj/repo/op_heads/heads/abc")
+    assert !auto_refresh_relevant("/repo/.jj/working_copy/checkout")
+    assert !auto_refresh_relevant("/repo/.jj/repo/store/extra/x")
+    assert !auto_refresh_relevant("/repo/.git/index")
+    assert auto_refresh_relevant("/repo/.gitignore")
+}
+
+test "a secondary workspace finds the operation heads of the main repository" {
+    assert auto_refresh_store_path("/ws", "/main/.jj/repo\n") == "/main/.jj/repo/op_heads"
+    assert auto_refresh_store_path("/ws", "../../main/.jj/repo") == "/ws/.jj/../../main/.jj/repo/op_heads"
+    assert auto_refresh_store_path("/ws", "") == ""
+}
+
+test "a change reloads only when jj reports a different state" {
+    let s = State.new("/repo", "repo")
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.RepoChanged)
+    assert s.outbox.len() == 1 && s.outbox[0] is Req.RepoState
+    // A second report while the question is out asks once more afterwards, not twice now.
+    let _ = app_update(mut s, Msg.RepoChanged)
+    assert s.outbox.len() == 1
+    s.outbox.clear()
+    // The first answer is the baseline.
+    let _ = app_update(mut s, Msg.RepoState { state: "c1 o1" })
+    assert s.outbox.len() == 1 && s.outbox[0] is Req.RepoState
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.RepoState { state: "c1 o1" })
+    assert s.outbox.len() == 0
+    // The same state again: nothing. A new one: reload.
+    let _ = app_update(mut s, Msg.RepoChanged)
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.RepoState { state: "c2 o2" })
+    assert s.outbox.len() > 1
+    assert s.repo_state == "c2 o2"
+    // A failed question changes nothing.
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.RepoState { state: "" })
+    assert s.outbox.len() == 0 && s.repo_state == "c2 o2"
+}
+
+test "kajji's own command does not reload twice" {
+    let s = State.new("/repo", "repo")
+    s.repo_state = "c1 o1"
+    s.run_op(["new"])
+    s.outbox.clear()
+    op_done(mut s, CmdEntry { command: "jj new", ok: true, output: [] })
+    let reloads: u64 = 0
+    for r in s.outbox { if r is Req.Log { .. } { reloads += 1 } }
+    assert reloads == 1
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.RepoState { state: "c2 o2" })
+    assert s.outbox.len() == 0
+    assert s.repo_state == "c2 o2"
+}
