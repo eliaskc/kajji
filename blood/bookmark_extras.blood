@@ -1,0 +1,136 @@
+/// Comparing a bookmark with its copy on the remote, and resetting it to that copy.
+namespace kajji
+
+/// `s` between double quotes for a jj revset string argument, like JSON.stringify does for the
+/// TypeScript app.
+priv fn bookmark_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\")
+    escaped = escaped.replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// The revset for `name` on `remote`: exact patterns so names with revset characters work.
+pub fn bookmark_remote_revset(name: str, remote: str) -> str {
+    "remote_bookmarks(exact:${bookmark_quote(name)}, exact:${bookmark_quote(remote)})"
+}
+
+/// The `origin` copy of a bookmark name, if one is in `bookmarks`.
+pub fn bookmark_find_origin(name: str, bookmarks: Vec<Bookmark>) -> Option<Bookmark> {
+    for i in 0..bookmarks.len() {
+        let b = bookmarks[i]
+        if b.remote == "origin" && b.name == name {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `bookmark` is local, has a target, and differs from its origin copy (or has none).
+pub fn bookmark_has_origin_diff(bookmark: Bookmark, bookmarks: Vec<Bookmark>) -> bool {
+    if !bookmark.remote.is_empty() || bookmark.change_id.is_empty() { return false }
+    match bookmark_find_origin(bookmark.name, bookmarks) {
+        .Some(origin) => origin.commit_id.is_empty() || origin.commit_id != bookmark.commit_id,
+        .None => true,
+    }
+}
+
+/// Whether the bookmarks panel marks `bookmark` with `*`: a local bookmark with a target whose
+/// origin copy exists and points somewhere else.
+pub fn bookmark_origin_changed(bookmark: Bookmark, bookmarks: Vec<Bookmark>) -> bool {
+    if !bookmark.remote.is_empty() || bookmark.change_id.is_empty() { return false }
+    match bookmark_find_origin(bookmark.name, bookmarks) {
+        .Some(origin) => !origin.commit_id.is_empty() && origin.commit_id != bookmark.commit_id,
+        .None => false,
+    }
+}
+
+/// Why `bookmark` cannot be reset to origin, or "" when it can.
+pub fn bookmark_reset_unavailable_reason(bookmark: Option<Bookmark>, bookmarks: Vec<Bookmark>) -> str {
+    let .Some(local) = bookmark else { return "needs a local bookmark" }
+    if !local.remote.is_empty() { return "needs a local bookmark" }
+    let .Some(origin) = bookmark_find_origin(local.name, bookmarks) else {
+        return "has no origin bookmark"
+    }
+    if origin.commit_id.is_empty() { return "has no origin bookmark" }
+    if origin.commit_id == local.commit_id { return "already matches origin" }
+    ""
+}
+
+/// Origin comparisons and resets need the full bookmark list, including remote copies that jj
+/// leaves out of its local-only listing. Asks the worker for it and returns false while
+/// `bookmarks_loaded` waits to run `action` ("compare" or "reset").
+priv fn bookmark_wait_for_remotes(mut s: State, action: str) -> bool {
+    if s.bookmarks_all { return true }
+    s.bookmark_pending = action.clone()
+    if s.bookmark_sel < s.bookmarks.len() {
+        s.bookmark_pending_name = s.bookmarks[s.bookmark_sel].name.clone()
+        s.bookmark_pending_remote = s.bookmarks[s.bookmark_sel].remote.clone()
+    } else {
+        s.bookmark_pending_name = ""
+        s.bookmark_pending_remote = ""
+    }
+    if !s.bookmarks_loading {
+        s.bookmarks_loading = true
+        s.outbox.push(Req.Bookmarks { all: true, quick: false, seq: s.bookmarks_seq })
+    }
+    false
+}
+
+/// Shows how the selected bookmark differs from its remote copy.
+pub fn bookmark_compare_origin(mut s: State) {
+    if !bookmark_wait_for_remotes(mut s, "compare") { return }
+    if s.bookmark_sel >= s.bookmarks.len() {
+        s.set_notice("No changes compared to origin.", false)
+        return
+    }
+    let bookmark = s.bookmarks[s.bookmark_sel].clone()
+    if !bookmark.remote.is_empty() {
+        s.set_notice("needs a local bookmark", false)
+        return
+    }
+    if !bookmark_has_origin_diff(bookmark, s.bookmarks) {
+        s.set_notice("No changes compared to origin.", false)
+        return
+    }
+    if s.bookmark_diff == bookmark.name { return }
+    s.bookmark_diff = bookmark.name
+    // The comparison takes over the detail panel from the log's files view.
+    s.files_open = false
+    s.request_detail(true)
+}
+
+/// Asks whether to move the selected bookmark back to where the remote has it.
+pub fn bookmark_reset_origin(mut s: State) {
+    if !bookmark_wait_for_remotes(mut s, "reset") { return }
+    let selected: Option<Bookmark> = if s.bookmark_sel < s.bookmarks.len() {
+        .Some(s.bookmarks[s.bookmark_sel].clone())
+    } else {
+        .None
+    }
+    let reason = bookmark_reset_unavailable_reason(selected, s.bookmarks)
+    if !reason.is_empty() {
+        if s.bookmark_sel < s.bookmarks.len() {
+            let name = s.bookmarks[s.bookmark_sel].name.clone()
+            s.set_notice("Cannot reset ${name}: ${reason}.", false)
+        } else {
+            s.set_notice("Cannot reset: ${reason}.", false)
+        }
+        return
+    }
+    if s.bookmark_sel >= s.bookmarks.len() { return }
+    let name = s.bookmarks[s.bookmark_sel].name.clone()
+    open_confirm(mut s, Purpose.BookmarkResetOrigin, "Reset ${name} to origin?", "", [name])
+}
+
+/// The user confirmed. `subject` is what `bookmark_reset_origin` put in `ModalState.subject`.
+pub fn bookmark_reset_origin_submit(mut s: State, subject: Vec<str>) {
+    if subject.len() == 0 { return }
+    let name = subject[0].clone()
+    let rev = bookmark_remote_revset(name, "origin")
+    let args: Vec<str> = ["bookmark", "set", name, "-r", rev, "--allow-backwards"]
+    s.run_op(move args)
+}
+
+/// The answer to a `Req.Run` whose tag starts with "bookmark.".
+pub fn bookmark_extras_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+}

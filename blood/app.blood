@@ -1,0 +1,632 @@
+/// The app shell: screen layout, event routing, the worker that runs `jj`, and `main`.
+namespace kajji
+
+/// Where the panels go on a `cols` by `rows` screen. The last two rows are a blank line and the
+/// status bar. A vertical divider takes one column and each horizontal divider one row.
+pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
+    let body_h: u16 = if rows > 2 { rows - 2 } else { 0 }
+    let inner_w: u16 = if cols > 1 { cols - 1 } else { 0 }
+    if s.files_open {
+        // The files layout: Files over Revisions in a narrow left column, the diff alone on the
+        // right. The column weights follow the TypeScript app's getFilesLayoutWeights.
+        let left_w = files_left_width(cols)
+        let right_w = inner_w - left_w
+        let right_x = left_w + 1
+        let avail: u16 = if body_h > 1 { body_h - 1 } else { 0 }
+        let files_h = (avail * 3 + 2) / 4
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: files_h },
+            bookmarks: Rect { x: 0, y: files_h + 1, w: left_w, h: avail - files_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    // Diff focus mode: the detail panel takes most of the width and the two lower panels are
+    // hidden.
+    let wide = s.focus_mode
+    let left_w: u16 = if !wide { (inner_w + 1) / 2 } else {
+        let third = inner_w * 3 / 10
+        let min_w: u16 = 32
+        if third < min_w && inner_w > min_w * 2 { min_w } else { third }
+    }
+    let right_w = inner_w - left_w
+    let right_x = left_w + 1
+    if wide || body_h < 12 {
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: body_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    let avail = body_h - 1
+    // The TS flex layout rounds fractional flex heights to the nearest row.
+    let log_h = (avail * 3 + 2) / 4
+    let command_focused = s.focus == Focus.CommandLog
+    let detail_h = if command_focused { (avail * 4 + 3) / 7 } else { (avail * 4 + 2) / 5 }
+    Layout {
+        cols, rows,
+        log: Rect { x: 0, y: 0, w: left_w, h: log_h },
+        bookmarks: Rect { x: 0, y: log_h + 1, w: left_w, h: avail - log_h },
+        detail: Rect { x: right_x, y: 0, w: right_w, h: detail_h },
+        command_log: Rect { x: right_x, y: detail_h + 1, w: right_w, h: avail - detail_h },
+    }
+}
+
+priv fn rect_contains(r: Rect, col: u32, row: u32) -> bool {
+    r.w > 0 && r.h > 0 && col >= r.x.to_u32() && col < (r.x + r.w).to_u32() && row >= r.y.to_u32() && row < (r.y + r.h).to_u32()
+}
+
+/// The panel at a screen cell, if any.
+pub fn layout_panel_at(l: Layout, col: u32, row: u32) -> Option<Focus> {
+    if rect_contains(l.log, col, row) { return .Some(Focus.Log) }
+    if rect_contains(l.bookmarks, col, row) { return .Some(Focus.Bookmarks) }
+    if rect_contains(l.detail, col, row) { return .Some(Focus.Detail) }
+    if rect_contains(l.command_log, col, row) { return .Some(Focus.CommandLog) }
+    .None
+}
+
+priv fn scroll_panel_to(mut s: State, panel: Focus, num: u64, den: u64) {
+    match panel {
+        .Log => log_scroll_to(mut s, num, den),
+        .Bookmarks => if s.files_open { log_revisions_scroll_to(mut s, num, den) } else { bookmarks_scroll_to(mut s, num, den) },
+        .Detail => detail_scroll_to(mut s, num, den),
+        .CommandLog => command_log_scroll_to(mut s, num, den),
+    }
+}
+
+priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
+    v.divider(tui.DividerOptions { foreground: pal.background_element })
+}
+
+/// Draws the whole screen from the state.
+pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
+    s.layout.cols = v.width()
+    s.layout.rows = v.height()
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => start_screen_draw(s, mut v),
+            .Recovery => recovery_draw(s, mut v),
+            .WhatsNew => whats_new_draw(s, mut v),
+            .Main => {},
+        }
+        return
+    }
+    let l = layout_compute(v.width(), v.height(), s)
+    s.layout = l
+    let pal = s.pal.clone()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.background }) { mut v =>
+        let body_h: u16 = if l.rows > 2 { l.rows - 2 } else { 0 }
+        v.row(tui.Box { width: .Fill, height: .fixed(body_h) }) { mut v =>
+            v.col(tui.Box { width: .fixed(l.log.w), height: .Fill }) { mut v =>
+                log_draw(mut s, mut v, l.log)
+                if l.bookmarks.h > 0 {
+                    divider_h(mut v, pal)
+                    if s.files_open {
+                        log_draw_revisions_panel(mut s, mut v, l.bookmarks, s.focus == Focus.Bookmarks)
+                    } else {
+                        bookmarks_draw(mut s, mut v, l.bookmarks)
+                    }
+                }
+            }
+            v.divider(tui.DividerOptions { axis: .Vertical, foreground: pal.background_element })
+            v.col(tui.Box { width: .fixed(l.detail.w), height: .Fill }) { mut v =>
+                detail_draw(mut s, mut v, l.detail)
+                if l.command_log.h > 0 {
+                    divider_h(mut v, pal)
+                    command_log_draw(s, mut v, l.command_log)
+                }
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        status_draw(s, mut v)
+    }
+    modal_draw(mut s, mut v)
+}
+
+priv fn action_of(s: State) -> tui.Action {
+    if s.quit { tui.Action.Quit } else { tui.Action.Redraw }
+}
+
+/// Applies a message from the worker or from a click.
+pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .LogLoaded { gen, commits, more, error } => {
+            if gen != s.log_gen { return tui.Action.None }
+            s.log_loading = false
+            s.log_error = error
+            if !s.log_error.is_empty() {
+                let err_text = s.log_error.clone()
+                if recovery_on_log_error(mut s, err_text) { return action_of(s) }
+            }
+            if s.log_error.is_empty() {
+                s.commits = commits
+                s.log_more = more
+            }
+            log_loaded(mut s)
+            s.request_detail(false)
+            s.refresh_stale_detail()
+        }
+        .BookmarksLoaded { all, quick, seq, bookmarks } => {
+            if seq != s.bookmarks_seq { return tui.Action.None }
+            // The quick answer only fills in until the complete one is there.
+            if quick && s.bookmarks_full { return tui.Action.None }
+            if !quick { s.bookmarks_full = true }
+            // A local-only answer is stale once a view shows the remote ones.
+            if !all && (s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All) {
+                return tui.Action.None
+            }
+            s.bookmarks_loading = false
+            s.bookmarks_all = all
+            s.bookmarks = bookmarks
+            bookmarks_loaded(mut s)
+            github_prs_refresh(mut s)
+        }
+        .OplogLoaded { ops, more } => {
+            s.op_loading = false
+            s.ops = ops
+            s.op_more = more
+            log_loaded(mut s)
+        }
+        .FilesLoaded { rev, files } => {
+            if rev != s.files_rev { return tui.Action.None }
+            s.files = files
+            if s.files_open && s.files.len() > 0 { s.file_sel = log_first_file_index(s) }
+            files_reorder_detail(mut s)
+            log_loaded(mut s)
+            if s.files_open && s.file_sel < s.files.len() {
+                let path = s.files[s.file_sel].path.clone()
+                detail_scroll_to_file(mut s, path)
+            }
+        }
+        .DetailLoaded { gen, detail, error, difft_missing } => {
+            if gen != s.detail_gen { return tui.Action.None }
+            s.detail_loading = false
+            s.detail_error = error
+            s.detail = detail
+            if difft_missing { structural_notify_difft_missing(mut s) }
+            detail_loaded(mut s)
+            s.refresh_stale_detail()
+        }
+        .OpDone { entry } => op_done(mut s, move entry),
+        .Ran { tag, ok, stdout, stderr } => {
+            if tag.starts_with("github.") {
+                github_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("repos.") {
+                repos_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("bookmark.") {
+                bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("start.") {
+                start_screen_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("recovery.") {
+                recovery_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("whatsnew.") {
+                whats_new_ran(mut s, tag, ok, stdout, stderr)
+            }
+        }
+        .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
+        .RepoChanged => auto_refresh_check(mut s),
+        .OpOutput { command, lines } => command_log_streamed(mut s, command, lines),
+        .RepoState { state } => auto_refresh_answer(mut s, state),
+        .Do { act } => perform(mut s, act),
+        .FocusPanel { focus } => s.focus = focus,
+        .ScrollTo { panel, num, den } => {
+            s.drag = .Some(panel)
+            scroll_panel_to(mut s, panel, num, den)
+        }
+        .PickTab { tab } => {
+            s.focus = Focus.Log
+            s.log_tab = tab
+        }
+        .PickCommit { index } => {
+            if s.files_open {
+                s.focus = Focus.Bookmarks
+            } else {
+                s.focus = Focus.Log
+            }
+            if index < s.commits.len() { s.log_sel = index }
+            log_reveal_selection(mut s)
+            if s.files_open {
+                log_files_follow_revision(mut s)
+            } else {
+                s.request_detail(false)
+            }
+        }
+        .PickFile { index } => log_pick_file(mut s, index),
+        .PickOp { index } => {
+            s.focus = Focus.Log
+            if index < s.ops.len() { s.op_sel = index }
+            log_reveal_selection(mut s)
+        }
+        .PickBookmark { index } => {
+            s.focus = Focus.Bookmarks
+            if index < s.bookmarks.len() { s.bookmark_sel = index }
+        }
+        .PickModalItem { index } => modal_pick(mut s, index),
+    }
+    action_of(s)
+}
+
+/// Handles a key, a mouse wheel turn or a paste that no widget took.
+pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if ev is terminal.Event.Background { light, rgb } {
+        s.term_light = light
+        // A report without a color (a light/dark switch) makes the last color stale.
+        s.term_bg = rgb
+        s.pal = Palette.resolve(s.theme_mode, s.term_light, s.term_bg)
+        return tui.Action.Redraw
+    }
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => return start_screen_event(mut s, ev, bytes),
+            .Recovery => return recovery_event(mut s, ev, bytes),
+            .WhatsNew => return whats_new_event(mut s, ev, bytes),
+            .Main => {},
+        }
+    }
+    if s.modal.kind != ModalKind.None {
+        return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
+    }
+    if ev is terminal.Event.Mouse { kind, col, row, mods, .. } {
+        if kind == terminal.MOUSE_RELEASE {
+            s.drag = .None
+            return tui.Action.None
+        }
+        if kind == terminal.MOUSE_DRAG {
+            let .Some(panel) = s.drag else { return tui.Action.None }
+            let r = match panel {
+                .Log => s.layout.log,
+                .Bookmarks => s.layout.bookmarks,
+                .Detail => s.layout.detail,
+                .CommandLog => s.layout.command_log,
+            }
+            // The list starts under the panel's title row.
+            let first = r.y.to_u64() + 1
+            let den: u64 = if r.h > 2 { r.h.to_u64() - 2 } else { 1 }
+            let num: u64 = if row.to_u64() > first { row.to_u64() - first } else { 0 }
+            scroll_panel_to(mut s, panel, num, den)
+            return tui.Action.Redraw
+        }
+        // A sideways wheel, or the wheel with shift held, scrolls sideways.
+        let shift = (mods & terminal.MOD_SHIFT) != 0
+        let sideways = kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT
+            || (shift && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN))
+        if sideways {
+            let right = kind == terminal.MOUSE_SCROLL_RIGHT || kind == terminal.MOUSE_SCROLL_DOWN
+            let .Some(over) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+            match over {
+                .Log => if !s.files_open { log_hwheel(mut s, s.layout.log, s.log_tab == LogTab.Oplog, right) },
+                .Bookmarks => if s.files_open { log_hwheel(mut s, s.layout.bookmarks, false, right) } else { bookmarks_hwheel(mut s, right) },
+                .Detail => detail_hwheel(mut s, right),
+                .CommandLog => {},
+            }
+            return tui.Action.Redraw
+        }
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if !down && kind != terminal.MOUSE_SCROLL_UP { return tui.Action.None }
+        let .Some(panel) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+        match panel {
+            .Log => log_wheel(mut s, down),
+            .Bookmarks => if s.files_open { log_revisions_wheel(mut s, down) } else { bookmarks_wheel(mut s, down) },
+            .Detail => detail_wheel(mut s, down),
+            .CommandLog => command_log_wheel(mut s, down),
+        }
+        return tui.Action.Redraw
+    }
+    if s.filter_panel is .Some(_) {
+        return if filter_bar_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
+    }
+    let .Some(act) = s.command_for_event(ev) else { return tui.Action.None }
+    perform(mut s, act)
+    action_of(s)
+}
+
+/// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
+priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
+    match move req {
+        .Log { gen, revset, limit } => {
+            // One revision past the limit tells whether there are more.
+            let out = jj_run(repo, jj_log_args(revset, limit + 1), true)
+            if out.ok {
+                let commits = jj_parse_log(out.stdout)
+                let more = commits.len() > limit
+                if more { commits.truncate(limit) }
+                Msg.LogLoaded { gen, commits, more, error: "" }
+            } else {
+                Msg.LogLoaded { gen, commits: [], more: false, error: ansi_strip(out.stderr).trim() }
+            }
+        }
+        .Bookmarks { all, quick, seq } => {
+            let out = jj_run(repo, jj_bookmark_args_for(all, quick), true)
+            Msg.BookmarksLoaded { all, quick, seq, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
+        }
+        .Oplog { limit } => {
+            let out = jj_run(repo, jj_oplog_args_limit(limit + 1), true)
+            if out.ok {
+                let ops = jj_parse_oplog(out.stdout)
+                let more = ops.len() > limit
+                if more { ops.truncate(limit) }
+                Msg.OplogLoaded { ops, more }
+            } else {
+                Msg.OplogLoaded { ops: [], more: false }
+            }
+        }
+        .Files { rev } => {
+            let out = jj_run(repo, jj_files_args(rev), false)
+            Msg.FilesLoaded { rev: rev.clone(), files: if out.ok { jj_parse_files(out.stdout) } else { [] } }
+        }
+        .Detail { gen, rev, path, from, engine } => {
+            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine)
+            Msg.DetailLoaded { gen, detail, error, difft_missing }
+        }
+        .Run { tag, program, args } => {
+            let cmd = std.sys.command(program)
+            cmd.args = args.clone()
+            cmd.cwd = repo.clone()
+            let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+                std.sys.IoError { .. } => return Msg.Ran { tag, ok: false, stdout: "", stderr: "could not run ${program}" }
+            }
+            if out.spawn is .Some(_) { return Msg.Ran { tag, ok: false, stdout: "", stderr: "could not run ${program}" } }
+            let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+            Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
+        }
+        .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
+        // Served by `worker_run_op`, which needs the inbox to report output as it comes.
+        .Op { command, .. } => Msg.OpDone { entry: CmdEntry { command, ok: false, output: [] } },
+    }
+}
+
+/// Runs a `jj` command that changes the repository, sending what it prints to the UI line by
+/// line (`Msg.OpOutput`) while it runs. Returns the final `Msg.OpDone` with all of it.
+priv fn worker_run_op(
+    repo: str,
+    command: str,
+    args: Vec<str>,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> Msg needs { std.sys.Process, terminal.TermWakeSys } {
+    let failed = "kajji: could not run jj. Is it installed?"
+    let cmd = jj_command(repo, args, true)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    // One stream, so stdout and stderr lines keep the order jj printed them in.
+    opts.stderr = std.sys.Stream.MergeStdout
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => return Msg.OpDone { entry: CmdEntry { command: command.clone(), ok: false, output: [text_plain(failed)] } }
+    }
+    let all = ""
+    // What was read after the last complete line.
+    let partial = ""
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got: i64 = try { child.read_stdout_within(mut chunk, 100_000_000)?.to_i64() } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { -1 } else { 0 }
+        }
+        if got == 0 { break }
+        if got < 0 { continue }
+        let text = std.text.from_utf8_lossy(chunk.view_of())
+        all.push(text)
+        partial.push(text)
+        if (try partial.rfind("\n")).ok() is .Some(nl) {
+            let done: view str = partial[0..nl]
+            let lines = ansi_parse_lines(done.to_owned())
+            let rest: view str = partial[nl + 1..partial.len()]
+            partial = rest.to_owned()
+            if inbox.send(Msg.OpOutput { command: command.clone(), lines }).is_err() { break }
+            let _ = waker.wake()
+        }
+    }
+    let ok = try {
+        let out = child.close()?
+        if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    Msg.OpDone { entry: CmdEntry { command: command.clone(), ok, output: ansi_parse_lines(all) } }
+}
+
+priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    while (try reqs.recv()).ok() is .Some(req) {
+        let msg = if req is Req.Op { command, args } {
+            worker_run_op(repo, command, args, inbox, waker)
+        } else {
+            worker_serve(repo, move req)
+        }
+        if inbox.send(move msg).is_err() { return }
+        let _ = waker.wake()
+    }
+}
+
+priv fn send_outbox(mut s: State, reqs: std.sync.Channel<Req>) {
+    s.request_more_log()
+    s.request_more_oplog()
+    let out = std.mem.take(mut s.outbox)
+    for r in move out {
+        let _ = reqs.send(move r)
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i].clone()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+/// Runs `program` (default `jj` when empty) with `args` on the terminal itself, for commands
+/// that talk to the user.
+priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -> CmdEntry needs { std.sys.Process } {
+    let use_jj = program.is_empty() || program == "jj"
+    let command = if !display.is_empty() {
+        display.clone()
+    } else if use_jj {
+        let cmd = "jj"
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    } else {
+        let cmd = program.clone()
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    }
+    let words: Vec<str> = if use_jj { ["jj", "-R", repo.clone()] } else { [program.clone()] }
+    for a in args {
+        words.push(a.clone())
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let one = std.bytes.Bytes.with_capacity(w.len())
+        one.push_str(w)
+        argv.push(move one)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let ok = try {
+        let raw = std.sys.RawCommand.new(move argv)
+        raw.in_dir(repo)
+        let exit = std.sys.run_raw_inherit(raw, opts)?
+        if exit is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    CmdEntry { command, ok, output: [] }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if cli_wants(args.clone()) {
+            return cli_main(args)
+        }
+        let dir = if args.len() > 0 { args[0].clone() } else { "" }
+        let root = jj_root(dir)
+        let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
+        let cfg = config_load()
+        let state = State.new(repo.clone(), base_name(repo))
+        state.editor = files_editor_from_env()
+        state.start.home = std.os.env("HOME") ?? ""
+        config_apply(mut state, cfg)
+        let inspect = recovery_inspect_dir(dir, root.ok, if root.ok { root.stdout.clone() } else { "" })
+        if recovery_show_broken(mut state, inspect) {
+        } else if root.ok {
+            repos_record(repo)
+            state.request_log()
+            state.request_start_detail()
+            state.request_bookmarks()
+            state.request_oplog()
+            github_prs_start(mut state)
+            whats_new_request(mut state)
+        } else {
+            state.screen = AppScreen.Start
+            start_screen_request(mut state)
+        }
+        let status: i32 = 0
+        loop {
+            let config = tui.RunConfig { title: "kajji" }
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let inbox = std.sync.Channel.new<Msg>(256)
+            defer std.sync.Channel.release(inbox)
+            let reqs = std.sync.Channel.new<Req>(0)
+            defer std.sync.Channel.release(reqs)
+            let tick_ctl = std.sync.Channel.new<u8>(16)
+            defer std.sync.Channel.release(tick_ctl)
+            let watch_stop = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release(watch_stop)
+            let waker = wake.waker()
+            let watched = if state.screen != AppScreen.Main { "" } else { repo.clone() }
+            scope {
+                // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
+                let task = fork { worker(repo, reqs, inbox, waker) }
+                let task2 = fork { worker(repo, reqs, inbox, waker) }
+                let task3 = fork { worker(repo, reqs, inbox, waker) }
+                let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
+                let watch_task = fork { auto_refresh_loop(watched, watch_stop, inbox, waker) }
+                state.repo_checking = false
+                auto_refresh_rebase(mut state)
+                send_outbox(mut state, reqs)
+                state.ticking = false
+                animation_sync(mut state, std.perf.now_ns(), tick_ctl)
+                status = tui.run(
+                    mut rt, mut state, config, wake, inbox,
+                    { mut s, mut v => app_draw(mut s, mut v) },
+                    { mut s, move msg =>
+                        let action = app_update(mut s, move msg)
+                        send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
+                        action
+                    },
+                    { mut s, ev, bytes =>
+                        let action = app_event(mut s, ev, bytes)
+                        send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
+                        action
+                    },
+                )
+                std.sync.Channel.close(inbox)
+                std.sync.Channel.close(reqs)
+                std.sync.Channel.close(tick_ctl)
+                std.sync.Channel.close(watch_stop)
+                let _ = std.tasks.Task.join(move task)
+                let _ = std.tasks.Task.join(move task2)
+                let _ = std.tasks.Task.join(move task3)
+                let _ = std.tasks.Task.join(move tick_task)
+                let _ = std.tasks.Task.join(move watch_task)
+            }
+            if status == 0 && !state.switch_repo.is_empty() {
+                // Open another repository: start over there, or stay with a notice when it isn't one.
+                let next = jj_root(state.switch_repo)
+                state.switch_repo = ""
+                state.quit = false
+                state.outbox.clear()
+                if next.ok {
+                    repo = next.stdout.clone()
+                    state = State.new(repo.clone(), base_name(repo))
+                    state.editor = files_editor_from_env()
+                    state.start.home = std.os.env("HOME") ?? ""
+                    config_apply(mut state, cfg)
+                    let next_inspect = recovery_inspect_dir("", true, next.stdout)
+                    if recovery_show_broken(mut state, next_inspect) {
+                    } else {
+                        repos_record(repo)
+                        state.request_log()
+                        state.request_start_detail()
+                        state.request_bookmarks()
+                        state.request_oplog()
+                        github_prs_start(mut state)
+                        whats_new_request(mut state)
+                    }
+                } else {
+                    state.set_notice("Not a jj repository", true)
+                }
+                continue
+            }
+            if status != 0 || state.interactive.len() == 0 { break }
+            // The screen is back to normal here: give it to the program, then come back and reload.
+            let program = std.mem.take(mut state.interactive_program)
+            let display = std.mem.take(mut state.interactive_command)
+            let args = std.mem.take(mut state.interactive)
+            let entry = run_on_terminal(repo, program, args, display)
+            state.quit = false
+            state.outbox.clear()
+            state.busy += 1
+            op_done(mut state, move entry)
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}

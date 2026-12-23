@@ -1,0 +1,341 @@
+/// The command table: one row per thing the user can do in a context. Key handling, the status
+/// bar hints and the command palette all read this table, so they can't disagree.
+namespace kajji
+
+pub struct Command {
+    act: Act
+    /// Keys that run it, separated by commas: "j,down", "ctrl+u", "shift+tab", "N", "space".
+    keys: str
+    title: str
+    ctx: Ctx
+    /// Whether the status bar shows it as a hint.
+    hint: bool = false
+}
+
+priv fn cmd(act: Act, keys: str, title: str, ctx: Ctx) -> Command {
+    Command { act, keys: keys.clone(), title: title.clone(), ctx }
+}
+
+priv fn cmd_hint(act: Act, keys: str, title: str, ctx: Ctx) -> Command {
+    Command { act, keys: keys.clone(), title: title.clone(), ctx, hint: true }
+}
+
+/// Every command, most specific contexts first.
+pub fn commands() -> Vec<Command> {
+    [
+        cmd(.NavDown, "j,down", "down", .Revisions),
+        cmd(.NavUp, "k,up", "up", .Revisions),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Revisions),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Revisions),
+        cmd(.NavTop, "g,home", "top", .Revisions),
+        cmd(.NavBottom, "G,end", "bottom", .Revisions),
+        cmd(.NextTab, "],l,right", "next tab", .Revisions),
+        cmd(.PrevTab, "[,h,left", "previous tab", .Revisions),
+        cmd(.Enter, "enter", "view files", .Revisions),
+        cmd_hint(.JjNew, "n", "new", .Revisions),
+        cmd(.JjNewMenu, "N", "new menu", .Revisions),
+        cmd(.JjDuplicate, "D", "duplicate", .Revisions),
+        cmd(.JjResolve, "R", "resolve", .Revisions),
+        cmd(.JjEdit, "e", "edit", .Revisions),
+        cmd_hint(.JjSquash, "s", "squash", .Revisions),
+        cmd_hint(.JjRebase, "r", "rebase", .Revisions),
+        cmd(.JjSplit, "S", "split", .Revisions),
+        cmd_hint(.JjDescribe, "d", "describe", .Revisions),
+        cmd(.OpenPr, "o", "open PR", .Revisions),
+        cmd(.OpenPrDirect, "O", "open (direct)", .Revisions),
+        cmd(.JjAbandon, "a", "abandon", .Revisions),
+        cmd(.BookmarkSet, "b", "set bookmark", .Revisions),
+        cmd_hint(.SelectToggle, "space", "select", .Revisions),
+        cmd_hint(.Visual, "v", "visual", .Revisions),
+        cmd_hint(.Search, "/", "filter", .Revisions),
+        cmd(.Escape, "escape", "clear", .Revisions),
+
+        cmd(.NavDown, "j,down", "down", .Files),
+        cmd(.NavUp, "k,up", "up", .Files),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Files),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Files),
+        cmd(.NavTop, "g,home", "top", .Files),
+        cmd(.NavBottom, "G,end", "bottom", .Files),
+        cmd(.Enter, "enter", "toggle folder", .Files),
+        cmd(.Escape, "escape", "back", .Files),
+        cmd_hint(.JjRestore, "d", "discard", .Files),
+        cmd_hint(.ToggleFileTree, "-", "tree/list", .Files),
+        cmd_hint(.OpenEditor, "e", "open", .Files),
+        cmd_hint(.OpenEditorAll, "E", "open all", .Files),
+        cmd_hint(.ToggleDiffStyle, "v", "diff view", .Files),
+        cmd_hint(.ToggleDiffWrap, "w", "wrap", .Files),
+
+        cmd(.NavDown, "j,down", "down", .Oplog),
+        cmd(.NavUp, "k,up", "up", .Oplog),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Oplog),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Oplog),
+        cmd(.NavTop, "g,home", "top", .Oplog),
+        cmd(.NavBottom, "G,end", "bottom", .Oplog),
+        cmd(.NextTab, "],l,right", "next tab", .Oplog),
+        cmd(.PrevTab, "[,h,left", "previous tab", .Oplog),
+        cmd_hint(.JjRestore, "d", "restore", .Oplog),
+
+        cmd(.NavDown, "j,down", "down", .Bookmarks),
+        cmd(.NavUp, "k,up", "up", .Bookmarks),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Bookmarks),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Bookmarks),
+        cmd(.NavTop, "g,home", "top", .Bookmarks),
+        cmd(.NavBottom, "G,end", "bottom", .Bookmarks),
+        cmd_hint(.Enter, "enter", "view revisions", .Bookmarks),
+        cmd_hint(.BookmarkCreate, "c", "create", .Bookmarks),
+        cmd_hint(.BookmarkMove, "m", "move", .Bookmarks),
+        cmd_hint(.BookmarkRename, "r", "rename", .Bookmarks),
+        cmd_hint(.BookmarkDelete, "d", "delete", .Bookmarks),
+        cmd(.BookmarkForget, "x", "forget", .Bookmarks),
+        cmd(.BookmarkCompareOrigin, "C", "compare to origin", .Bookmarks),
+        cmd(.BookmarkResetOrigin, "R", "reset to origin", .Bookmarks),
+        cmd(.OpenPr, "o", "open PR", .Bookmarks),
+        cmd(.OpenPrDirect, "O", "open (direct)", .Bookmarks),
+        cmd(.JjNew, "n", "new", .Bookmarks),
+        cmd(.JjEdit, "e", "edit", .Bookmarks),
+        cmd_hint(.Search, "/", "filter", .Bookmarks),
+        cmd_hint(.BookmarkCycleView, "-", "cycle view", .Bookmarks),
+        cmd(.Escape, "escape", "clear filter", .Bookmarks),
+
+        cmd(.NavDown, "j,down", "scroll down", .Detail),
+        cmd(.NavUp, "k,up", "scroll up", .Detail),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Detail),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .Detail),
+        cmd(.NavTop, "g,home", "top", .Detail),
+        cmd(.NavBottom, "G,end", "bottom", .Detail),
+        cmd(.ScrollLeft, "h,left", "scroll left", .Detail),
+        cmd(.ScrollRight, "l,right", "scroll right", .Detail),
+        cmd_hint(.ToggleDiffStyle, "v", "diff view", .Detail),
+        cmd_hint(.ToggleDiffWrap, "w", "wrap", .Detail),
+        cmd_hint(.CycleDiffEngine, "-", "diff engine", .Detail),
+        cmd_hint(.PrevHunk, "[", "previous hunk", .Detail),
+        cmd_hint(.NextHunk, "]", "next hunk", .Detail),
+        cmd_hint(.PrevFile, "{", "previous file", .Detail),
+        cmd_hint(.NextFile, "}", "next file", .Detail),
+
+        cmd_hint(.NavDown, "j,down", "scroll down", .CommandLog),
+        cmd_hint(.NavUp, "k,up", "scroll up", .CommandLog),
+        cmd(.PageDown, "ctrl+d,pagedown", "page down", .CommandLog),
+        cmd(.PageUp, "ctrl+u,pageup", "page up", .CommandLog),
+        cmd(.NavTop, "g,home", "top", .CommandLog),
+        cmd(.NavBottom, "G,end", "bottom", .CommandLog),
+
+        cmd(.Quit, "q", "quit", .Global),
+        cmd(.FocusNext, "tab", "next panel", .Global),
+        cmd(.FocusPrev, "shift+tab", "previous panel", .Global),
+        cmd(.FocusLog, "1", "focus log panel", .Global),
+        cmd(.FocusBookmarks, "2", "focus refs panel", .Global),
+        cmd(.FocusDetail, "3", "focus detail panel", .Global),
+        cmd(.FocusCommandLog, "4", "command log", .Global),
+        cmd(.Palette, "ctrl+p,?", "commands", .Global),
+        cmd(.CycleDiffEngineGlobal, "ctrl+e", "diff engine", .Global),
+        cmd(.Refresh, "ctrl+r", "refresh", .Global),
+        cmd(.OpenRecent, "ctrl+o", "switch repo", .Global),
+        cmd(.ToggleFocusMode, "ctrl+x", "layout", .Global),
+        cmd(.GitFetch, "f", "git fetch", .Global),
+        cmd(.GitFetchMenu, "F", "fetch menu", .Global),
+        cmd(.GitPush, "p", "git push", .Global),
+        cmd(.GitPushMenu, "P", "push menu", .Global),
+        cmd(.JjUndo, "u", "undo", .Global),
+        cmd(.JjRedo, "U", "redo", .Global),
+    ]
+}
+
+/// The `DEFAULT_KEYBINDS` name for an action, or "" when it has none. Used to apply
+/// `keybinds` config overrides to every row of the command table.
+priv fn command_keybind_name(act: Act) -> str {
+    if act == Act.Quit { "quit" }
+    else if act == Act.FocusNext { "focus_next" }
+    else if act == Act.FocusPrev { "focus_prev" }
+    else if act == Act.FocusLog { "focus_panel_1" }
+    else if act == Act.FocusBookmarks { "focus_panel_2" }
+    else if act == Act.FocusDetail { "focus_panel_3" }
+    else if act == Act.FocusCommandLog { "focus_panel_4" }
+    else if act == Act.NavDown { "nav_down" }
+    else if act == Act.NavUp { "nav_up" }
+    else if act == Act.PageDown { "nav_page_down" }
+    else if act == Act.PageUp { "nav_page_up" }
+    else if act == Act.NavTop { "nav_top" }
+    else if act == Act.NavBottom { "nav_bottom" }
+    else if act == Act.Enter { "enter" }
+    else if act == Act.Escape { "escape" }
+    else if act == Act.NextTab { "next_tab" }
+    else if act == Act.PrevTab { "prev_tab" }
+    else if act == Act.Refresh { "refresh" }
+    else if act == Act.ToggleFocusMode { "toggle_focus_mode" }
+    else if act == Act.Palette { "command_palette" }
+    else if act == Act.Search { "search" }
+    else if act == Act.SelectToggle { "multiselect_toggle" }
+    else if act == Act.Visual { "multiselect_visual" }
+    else if act == Act.JjNew { "jj_new" }
+    else if act == Act.JjNewMenu { "jj_new_options" }
+    else if act == Act.JjEdit { "jj_edit" }
+    else if act == Act.JjDescribe { "jj_describe" }
+    else if act == Act.JjSquash { "jj_squash" }
+    else if act == Act.JjAbandon { "jj_abandon" }
+    else if act == Act.JjDuplicate { "jj_duplicate" }
+    else if act == Act.JjRebase { "jj_rebase" }
+    else if act == Act.JjUndo { "jj_undo" }
+    else if act == Act.JjRedo { "jj_redo" }
+    else if act == Act.JjRestore { "jj_restore" }
+    else if act == Act.JjSplit { "jj_split" }
+    else if act == Act.OpenRecent { "open_recent" }
+    else if act == Act.OpenPr { "open" }
+    else if act == Act.OpenPrDirect { "open_direct" }
+    else if act == Act.OpenEditor { "open_editor" }
+    else if act == Act.OpenEditorAll { "open_editor_all" }
+    else if act == Act.BookmarkCompareOrigin { "bookmark_diff_origin" }
+    else if act == Act.BookmarkResetOrigin { "bookmark_reset_origin" }
+    else if act == Act.JjResolve { "jj_resolve" }
+    else if act == Act.GitFetch { "jj_git_fetch" }
+    else if act == Act.GitFetchMenu { "jj_git_fetch_all" }
+    else if act == Act.GitPush { "jj_git_push" }
+    else if act == Act.GitPushMenu { "jj_git_push_all" }
+    else if act == Act.BookmarkCreate { "bookmark_create" }
+    else if act == Act.BookmarkDelete { "bookmark_delete" }
+    else if act == Act.BookmarkRename { "bookmark_rename" }
+    else if act == Act.BookmarkForget { "bookmark_forget" }
+    else if act == Act.BookmarkSet { "bookmark_set" }
+    else if act == Act.BookmarkMove { "bookmark_move" }
+    else if act == Act.BookmarkCycleView { "bookmark_cycle_view" }
+    else if act == Act.ToggleFileTree { "toggle_file_tree" }
+    else if act == Act.ToggleDiffStyle { "toggle_diff_style" }
+    else if act == Act.ToggleDiffWrap { "toggle_diff_wrap" }
+    else if act == Act.CycleDiffEngine { "cycle_diff_engine" }
+    else if act == Act.CycleDiffEngineGlobal { "cycle_diff_engine_global" }
+    else if act == Act.ScrollLeft { "diff_scroll_left" }
+    else if act == Act.ScrollRight { "diff_scroll_right" }
+    else if act == Act.PrevHunk { "nav_prev_hunk" }
+    else if act == Act.NextHunk { "nav_next_hunk" }
+    else if act == Act.PrevFile { "nav_prev_file" }
+    else if act == Act.NextFile { "nav_next_file" }
+    else { "" }
+}
+
+/// The command table with the user's keybind overrides applied: a row whose action has a
+/// configured `DEFAULT_KEYBINDS` name uses that key list instead of the default.
+pub fn commands_with(keybinds: ConfigKeybinds) -> Vec<Command> {
+    let base = commands()
+    if keybinds.is_empty() { return base }
+    let out: Vec<Command> = []
+    for i in 0..base.len() {
+        let c = base[i].clone()
+        let name = command_keybind_name(c.act)
+        if !name.is_empty() {
+            if keybinds.get(name) is .Some(keys) { c.keys = keys }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The command table for `s`, with the keybinds loaded into the state.
+pub fn State.commands(s: State) -> Vec<Command> {
+    commands_with(s.keybinds)
+}
+
+/// The first key bound to `act` in `all`, as the status bar and palette show it.
+pub fn command_first_key_for(all: Vec<Command>, act: Act) -> str {
+    for c in all {
+        if c.act == act { return command_first_key(c) }
+    }
+    ""
+}
+
+priv const KEY_MODS: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER
+
+priv fn key_named(name: str) -> u32 {
+    if name == "tab" { terminal.KEY_TAB }
+    else if name == "enter" { terminal.KEY_ENTER }
+    else if name == "escape" { terminal.KEY_ESCAPE }
+    else if name == "backspace" { terminal.KEY_BACKSPACE }
+    else if name == "delete" { terminal.KEY_DELETE }
+    else if name == "up" { terminal.KEY_UP }
+    else if name == "down" { terminal.KEY_DOWN }
+    else if name == "left" { terminal.KEY_LEFT }
+    else if name == "right" { terminal.KEY_RIGHT }
+    else if name == "pageup" { terminal.KEY_PAGE_UP }
+    else if name == "pagedown" { terminal.KEY_PAGE_DOWN }
+    else if name == "home" { terminal.KEY_HOME }
+    else if name == "end" { terminal.KEY_END }
+    else { 0 }
+}
+
+priv fn key_lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Whether `ev` is a press of the one key `token` names, such as "ctrl+u", "N" or "space".
+pub fn key_token_matches(token: str, ev: terminal.Event) -> bool {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    let have = mods & KEY_MODS
+    let want: u8 = 0
+    let base = ""
+    // A lone "+" is the plus key, so only split when something follows the last "+".
+    let parts: Vec<str> = if token.len() > 1 { token.split("+") } else { [] }
+    if parts.len() == 0 { parts.push(token.clone()) }
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if i + 1 < parts.len() {
+            if p == "ctrl" { want |= terminal.MOD_CTRL }
+            else if p == "shift" { want |= terminal.MOD_SHIFT }
+            else if p == "alt" { want |= terminal.MOD_ALT }
+            else if p == "super" { want |= terminal.MOD_SUPER }
+        } else {
+            base = p
+        }
+    }
+    if base == "space" { base = " " }
+    let named = key_named(base)
+    if named != 0 { return code == named && have == want }
+    if base.len() != 1 { return false }
+    let c = base.byte(0).to_u32()
+    if (want & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 {
+        return key_lower(code) == key_lower(c) && have == want
+    }
+    // A plain character: shift is part of what the key types, so it doesn't count as a modifier.
+    if (have & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return false }
+    let target = if (want & terminal.MOD_SHIFT) != 0 && c >= 'a' && c <= 'z' { c - 32 } else { c }
+    code == target
+}
+
+/// Whether `ev` matches any key in `keys` ("j,down").
+pub fn key_matches(keys: str, ev: terminal.Event) -> bool {
+    // "," alone is the comma key.
+    if keys == "," { return key_token_matches(keys, ev) }
+    for token in keys.split(",") {
+        if !token.is_empty() && key_token_matches(token, ev) { return true }
+    }
+    false
+}
+
+/// The command `ev` runs in `ctx`: one bound in `ctx` wins over a global one.
+pub fn command_for_with(ctx: Ctx, ev: terminal.Event, keybinds: ConfigKeybinds) -> Option<Act> {
+    let all = commands_with(keybinds)
+    for c in all {
+        if c.ctx == ctx && key_matches(c.keys, ev) { return .Some(c.act) }
+    }
+    for c in all {
+        if c.ctx == Ctx.Global && key_matches(c.keys, ev) { return .Some(c.act) }
+    }
+    .None
+}
+
+/// The command `ev` runs in `ctx` with the default keybinds.
+pub fn command_for(ctx: Ctx, ev: terminal.Event) -> Option<Act> {
+    command_for_with(ctx, ev, ConfigKeybinds {})
+}
+
+/// The command `ev` runs in `s`, honouring the keybind overrides loaded into `s`.
+pub fn State.command_for_event(s: State, ev: terminal.Event) -> Option<Act> {
+    if s.keybinds.is_empty() { return command_for(s.ctx(), ev) }
+    command_for_with(s.ctx(), ev, s.keybinds)
+}
+
+/// The first key of a command, as the status bar shows it.
+pub fn command_first_key(c: Command) -> str {
+    if c.keys == "," { return "," }
+    let parts = c.keys.split(",")
+    if parts.len() > 0 { parts[0].clone() } else { "" }
+}

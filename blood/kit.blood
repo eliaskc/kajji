@@ -1,0 +1,384 @@
+/// Shared widgets. Panels and modals draw through these so that titles, rows, scrollbars,
+/// hints and modal frames look the same everywhere.
+namespace kajji
+
+/// A `Text` with no styling.
+pub fn text_plain(s: str) -> Text {
+    Text { s: s.clone(), spans: [] }
+}
+
+/// A `Text` in one color.
+pub fn text_colored(s: str, fg: tui.Color) -> Text {
+    Text { s: s.clone(), spans: [Span { off: 0, len: s.len().to_u32(), fg }] }
+}
+
+/// The width of `t` in terminal cells.
+pub fn text_width(t: Text) -> u64 {
+    t.s.str_width()
+}
+
+/// The first row to show so that row `sel` is visible in a list of `total` rows, `height` rows
+/// tall, that showed `top` first before. Scrolls as little as it can.
+pub fn kit_window(sel: u64, top: u64, total: u64, height: u64) -> u64 {
+    if height == 0 || total <= height { return 0 }
+    let max_top = total - height
+    let t = if top > max_top { max_top } else { top }
+    if sel < t { return sel }
+    if sel >= t + height { return sel + 1 - height }
+    t
+}
+
+/// `top` moved by `delta` rows, kept inside a list of `total` rows, `height` rows tall.
+pub fn kit_scroll(top: u64, delta: i64, total: u64, height: u64) -> u64 {
+    if total <= height { return 0 }
+    let max_top = total - height
+    if delta < 0 {
+        let up = (0 - delta).to_u64()
+        return if up > top { 0 } else { top - up }
+    }
+    let next = top + delta.to_u64()
+    if next > max_top { max_top } else { next }
+}
+
+/// Draws `t` as one row. `options` set the width, background and base color: a span's own
+/// colors win, and a span without a background shows `options.background`.
+pub fn kit_text_row(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions = tui.TextOptions {}) {
+    if t.spans.len() == 0 {
+        v.text_untrusted(t.s, options)
+        return
+    }
+    v.rich(options) { mut v =>
+        for sp in t.spans {
+            let from = sp.off.to_u64()
+            let to = from + sp.len.to_u64()
+            if to <= t.s.len() && from < to {
+                let part: view str = t.s[from..to]
+                v.span(part, tui.Style { foreground: sp.fg, background: sp.bg, attributes: sp.attrs })
+            }
+        }
+    }
+}
+
+/// The byte length of the longest prefix of `s` that fits in `width` terminal cells, cut on a
+/// grapheme cluster boundary.
+priv fn kit_clip_len(s: str, width: u64) -> u64 {
+    let n = s.len()
+    let i = 0u64
+    let w = 0u64
+    while i < n {
+        let end = std.text.cluster_bounded(s, i, n).end
+        if end <= i { break }
+        let cw = ui.tokens.cluster_width_with(s, i, end, ui.tokens.WidthMethod.Unicode)
+        if w + cw > width { break }
+        w += cw
+        i = end
+    }
+    i
+}
+
+/// `t` cut to at most `width` cells with no ellipsis, keeping its span colors.
+pub fn kit_text_clip(t: Text, width: u64) -> Text {
+    if text_width(t) <= width { return t.clone() }
+    let cut = kit_clip_len(t.s, width)
+    let text = if cut >= t.s.len() {
+        t.s.clone()
+    } else {
+        let part: view str = t.s[0..cut]
+        part.to_owned()
+    }
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let from = sp.off.to_u64()
+        if from >= cut { continue }
+        let to = from + sp.len.to_u64()
+        let end = if to > cut { cut } else { to }
+        if end > from {
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+    }
+    Text { s: text, spans }
+}
+
+/// `t` scrolled sideways: its first `keep` cells stay, the next `skip` cells are left out.
+pub fn kit_text_scrolled(t: Text, keep: u64, skip: u64) -> Text {
+    if skip == 0 { return t.clone() }
+    let a = kit_clip_len(t.s, keep)
+    let b = kit_clip_len(t.s, keep + skip)
+    if b <= a { return t.clone() }
+    let cut = b - a
+    let head: view str = t.s[0..a]
+    let tail: view str = t.s[b..t.s.len()]
+    let text = head.to_owned()
+    text.push(tail)
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let from = sp.off.to_u64()
+        let to = from + sp.len.to_u64()
+        // The part before the gap, then the part after it, moved left.
+        if from < a {
+            let end = if to > a { a } else { to }
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+        if to > b {
+            let start = if from > b { from } else { b }
+            spans.push(Span { off: (start - cut).to_u32(), len: (to - start).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+        }
+    }
+    Text { s: text, spans }
+}
+
+/// A sideways scroll position moved by one wheel step, kept within what the widest row needs:
+/// `widest` cells of content in a `width` cells wide list.
+pub fn kit_scroll_x(x: u64, right: bool, widest: u64, width: u64) -> u64 {
+    let max_x = if widest > width { widest - width } else { 0 }
+    let next = if right { x + 3 } else if x > 3 { x - 3 } else { 0 }
+    if next > max_x { max_x } else { next }
+}
+
+/// Draws `t` as one row, hard-clipped to `width` cells: a row wider than its panel is cut at the
+/// edge rather than ending in `…`, matching the TypeScript lists.
+pub fn kit_text_row_clipped(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions, width: u64) {
+    if t.s.len() <= width || text_width(t) <= width {
+        kit_text_row(mut v, t, options)
+        return
+    }
+    let clipped = kit_text_clip(t, width)
+    kit_text_row(mut v, clipped, options)
+}
+
+/// The options for one row of a list: full width, and the selection colors when `selected`.
+pub fn kit_row_options(pal: Palette, selected: bool) -> tui.TextOptions {
+    if selected {
+        tui.TextOptions { width: .Fill, foreground: pal.selection_text, background: pal.selection_background }
+    } else {
+        tui.TextOptions { width: .Fill, foreground: pal.text }
+    }
+}
+
+/// The title row of a panel: its hotkey, its tabs (one name for a panel without tabs) and an
+/// optional note at the right edge. A focused panel has the brand color behind its title.
+pub fn kit_title(mut v: tui.View<Msg>, pal: Palette, hotkey: str, tabs: Vec<str>, active: u64, focused: bool, right: str) {
+    let bg = if focused { pal.title_bar_focused } else { tui.Color {} }
+    let fg = if focused { pal.title_text_focused } else { pal.text_muted }
+    let dim = if focused { pal.title_text_muted } else { pal.text_muted }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: bg }) { mut v =>
+        v.rich(tui.TextOptions { foreground: fg, background: bg }) { mut v =>
+            v.span(hotkey)
+            for i in 0..tabs.len() {
+                v.span(" ")
+                if i == active {
+                    v.span(tabs[i], tui.Style { foreground: fg, bold: tabs.len() > 1 })
+                } else {
+                    v.span(tabs[i], tui.Style { foreground: dim })
+                }
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        if !right.is_empty() {
+            v.text_untrusted(right, tui.TextOptions { foreground: fg, background: bg })
+        }
+    }
+}
+
+/// Where a list of `total` rows showing `height` starts when its scrollbar is dragged to
+/// `num` / `den` of the way down.
+pub fn kit_scroll_to(total: u64, height: u64, num: u64, den: u64) -> u64 {
+    if total <= height || den == 0 { return 0 }
+    let max_top = total - height
+    let n = if num > den { den } else { num }
+    max_top * n / den
+}
+
+/// A one-column scrollbar for a list of `total` rows showing `height` rows from `top`. Draws
+/// nothing but the track when everything fits.
+pub fn kit_scrollbar(mut v: tui.View<Msg>, pal: Palette, top: u64, total: u64, height: u64) {
+    kit_scrollbar_for(mut v, pal, .None, top, total, height)
+}
+
+/// `kit_scrollbar` for the list of `panel`: pressing a cell of it scrolls there, and the app
+/// keeps following the mouse until the button is let go.
+pub fn kit_scrollbar_for(mut v: tui.View<Msg>, pal: Palette, panel: Option<Focus>, top: u64, total: u64, height: u64) {
+    if height == 0 { return }
+    let fits = total <= height
+    // Two virtual rows per cell, so the thumb's ends sit on half cells and show as ▀ or ▄.
+    let track = height * 2
+    let thumb = if fits { 0 } else { std.num.max<u64>(2, track * height / total) }
+    let max_top = if fits { 1 } else { total - height }
+    let start = if fits { 0 } else { (track - thumb) * std.num.min<u64>(top, max_top) / max_top }
+    v.col(tui.Box { width: .fixed(1), height: .fixed(height.to_u16()) }) { mut v =>
+        for i in 0..height {
+            let cell_start = i * 2
+            let cell_end = cell_start + 2
+            let ch: str = if !fits && start < cell_end && start + thumb > cell_start {
+                let lo = std.num.max<u64>(start, cell_start)
+                let hi = std.num.min<u64>(start + thumb, cell_end)
+                if hi - lo >= 2 {
+                    "█"
+                } else if lo == cell_start {
+                    "▀"
+                } else {
+                    "▄"
+                }
+            } else {
+                " "
+            }
+            v.text(ch, tui.TextOptions { foreground: pal.scrollbar_thumb })
+            if !fits && panel is .Some(p) {
+                v.on_click(Msg.ScrollTo { panel: p, num: i, den: if height > 1 { height - 1 } else { 1 } })
+            }
+        }
+    }
+}
+
+/// A dimmed note that fills a panel with nothing to list, such as "No bookmarks".
+pub fn kit_empty(mut v: tui.View<Msg>, pal: Palette, note: str) {
+    v.text(note, tui.TextOptions { width: .Fill, foreground: pal.text_muted })
+}
+
+/// One key hint. `label` says what `key` does.
+pub struct Hint {
+    key: str
+    label: str
+}
+
+pub fn hint(key: str, label: str) -> Hint {
+    Hint { key: key.clone(), label: label.clone() }
+}
+
+/// A row of key hints: "y confirm • n cancel". Modals and the status bar both use it.
+pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color) {
+    v.rich(tui.TextOptions { foreground: pal.text_muted, background }) { mut v =>
+        for i in 0..hints.len() {
+            if i > 0 { v.span(" • ") }
+            v.span(hints[i].key, tui.Style { foreground: pal.status_bar_key })
+            v.span(" ")
+            v.span(hints[i].label)
+        }
+    }
+}
+
+/// Centred, grouped key hints for a modal: hints with the same label share one entry, with
+/// their keys joined by " / ", like the TypeScript DialogHints. `inner_w` is the width of the
+/// modal's content area; odd spare cells go to the left, matching the TypeScript app.
+pub fn kit_modal_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color, inner_w: u16) {
+    let labels: Vec<str> = []
+    let keys: Vec<str> = []
+    for i in 0..hints.len() {
+        let label = hints[i].label.clone()
+        let k = hints[i].key.clone()
+        let found: i64 = -1
+        for j in 0..labels.len() {
+            if labels[j] == label { found = j.to_i64() }
+        }
+        if found >= 0 {
+            let j = found.to_u64()
+            keys[j].push(" / ")
+            keys[j].push(k)
+        } else {
+            labels.push(label)
+            keys.push(k)
+        }
+    }
+    if labels.len() == 0 { return }
+    let total: u64 = 0
+    for i in 0..labels.len() {
+        if i > 0 { total += 3 }
+        total += keys[i].str_width() + 1 + labels[i].str_width()
+    }
+    let spare = if inner_w.to_u64() > total { inner_w.to_u64() - total } else { 0 }
+    let pad = ((spare + 1) / 2).to_u8()
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background, padding: tui.Insets { left: pad } }) { mut v =>
+        v.rich(tui.TextOptions { foreground: pal.text_muted, background }) { mut v =>
+            for i in 0..labels.len() {
+                if i > 0 { v.span(" • ", tui.Style { foreground: pal.text_muted }) }
+                v.span(keys[i], tui.Style { foreground: pal.status_bar_key })
+                v.span(" ")
+                v.span(labels[i], tui.Style { foreground: pal.text_muted })
+            }
+        }
+    }
+}
+
+/// A modal frame with `padding_h` cells at each side. Centred, no border, `pal.background`,
+/// padding 1 row top and bottom and one empty row between title, body and hints.
+/// `height` is the whole panel height, including padding; it sets the vertical centre the same
+/// way the TypeScript app does (an odd leftover puts the panel one row lower).
+@inline
+pub fn kit_modal_padded(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    key: str,
+    title: str,
+    width: u16,
+    height: u16,
+    padding_h: u8,
+    hints: Vec<Hint>,
+    body: (mut tui.View<Msg>) -> (),
+) {
+    let cols = v.width()
+    let rows = v.height()
+    let room = if cols > 2 { cols - 2 } else { 1 }
+    let w = if width > room { room } else { width }
+    let offset_x: i16 = if cols > w && (cols - w) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let offset_y: i16 = if rows > height && (rows - height) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let inner_w: u16 = if w > padding_h.to_u16() * 2u16 { w - padding_h.to_u16() * 2u16 } else { 1u16 }
+    let g = v.open_overlay(key, tui.Overlay {
+        width: .fixed(w),
+        background: pal.background,
+        padding: tui.Insets { top: 1u8, right: padding_h, bottom: 1u8, left: padding_h },
+        backdrop_alpha: 150,
+        offset_x,
+        offset_y,
+    })
+    defer v.end(move g)
+    if !title.is_empty() {
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, bold: true })
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+    }
+    body(mut v)
+    if hints.len() > 0 {
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+        kit_modal_hints(mut v, pal, hints, pal.background, inner_w)
+    }
+}
+
+/// The frame every modal uses: centred, no border, `pal.background`, a bold title, then `body`,
+/// then a row of centred hints. `width` and `height` are in cells; the width is cut down to fit
+/// the screen. `height` includes padding and sets the vertical centre like the TypeScript app.
+@inline
+pub fn kit_modal(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    key: str,
+    title: str,
+    width: u16,
+    height: u16,
+    hints: Vec<Hint>,
+    body: (mut tui.View<Msg>) -> (),
+) {
+    let cols = v.width()
+    let rows = v.height()
+    let room = if cols > 2 { cols - 2 } else { 1 }
+    let w = if width > room { room } else { width }
+    let offset_x: i16 = if cols > w && (cols - w) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let offset_y: i16 = if rows > height && (rows - height) % 2u16 == 1u16 { 1i16 } else { 0i16 }
+    let inner_w: u16 = if w > 4 { w - 4 } else { 1u16 }
+    let g = v.open_overlay(key, tui.Overlay {
+        width: .fixed(w),
+        background: pal.background,
+        padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 },
+        backdrop_alpha: 150,
+        offset_x,
+        offset_y,
+    })
+    defer v.end(move g)
+    if !title.is_empty() {
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, bold: true })
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+    }
+    body(mut v)
+    if hints.len() > 0 {
+        v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+        kit_modal_hints(mut v, pal, hints, pal.background, inner_w)
+    }
+}

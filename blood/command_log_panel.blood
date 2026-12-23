@@ -1,0 +1,193 @@
+/// Panel 4: the commands kajji ran and what they printed.
+namespace kajji
+
+pub fn command_log_row_count(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.command_log {
+        n += 1 + e.output.len()
+    }
+    n
+}
+
+/// How long a finished command's line stays lit, and how long it then takes to fade.
+priv const command_log_lit_ms: u64 = 1500
+priv const command_log_fade_ms: u64 = 300
+
+/// True while a command is running or its line is still lit, so the screen keeps redrawing.
+pub fn command_log_animating(s: State) -> bool {
+    for e in s.command_log {
+        if e.running || e.flash { return true }
+    }
+    false
+}
+
+/// Ends the lit phase of the lines whose time is up. Called on every animation tick.
+pub fn command_log_settle(mut s: State) {
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].flash && command_log_age(s.command_log[i], s.anim_ms) >= command_log_lit_ms + command_log_fade_ms {
+            s.command_log[i].flash = false
+        }
+    }
+}
+
+/// Adds `lines` to the output of the running `command`, and keeps the tail in view.
+pub fn command_log_streamed(mut s: State, command: str, lines: Vec<Text>) {
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == command {
+            for l in lines { s.command_log[i].output.push(l.clone()) }
+            command_log_follow(mut s)
+            return
+        }
+    }
+}
+
+priv fn command_log_age(e: CmdEntry, now_ms: u64) -> u64 {
+    if now_ms > e.at_ms { now_ms - e.at_ms } else { 0 }
+}
+
+/// The `$ command` line of `e` at `now_ms`: a band of light running along it while the command
+/// runs, lit for a moment once it succeeded and then fading, red when it failed.
+pub fn command_log_line(e: CmdEntry, pal: Palette, now_ms: u64) -> Text {
+    let line = "$$ ${e.command}"
+    if !e.ok { line.push("  [failed]") }
+    let age = command_log_age(e, now_ms)
+    if !e.running {
+        let color = pal.text_muted
+        if !e.ok {
+            color = pal.error
+        } else if e.flash {
+            color = pal.status_bar_key
+            if age > command_log_lit_ms {
+                let t = std.num.min<u64>(command_log_fade_ms, age - command_log_lit_ms)
+                // Ease out: most of the change happens early.
+                let left = command_log_fade_ms - t
+                let keep = left * left * left * 255 / (command_log_fade_ms * command_log_fade_ms * command_log_fade_ms)
+                color = tui.Color.tint(pal.text_muted, pal.status_bar_key, keep.to_u8())
+            }
+        }
+        let len = line.len().to_u32()
+        return Text { s: line, spans: [Span { off: 0, len, fg: color }] }
+    }
+    // One span per character, each lit by its distance from the band's position.
+    let starts: Vec<u64> = []
+    for i in 0..line.len() {
+        if (line.byte(i) & 0xC0) != 0x80 { starts.push(i) }
+    }
+    let count = starts.len()
+    let phase = if count > 0 { (age / 80) % count } else { 0 }
+    let spans: Vec<Span> = []
+    for k in 0..count {
+        let from = starts[k]
+        let to = if k + 1 < count { starts[k + 1] } else { line.len() }
+        let d = if k > phase { k - phase } else { phase - k }
+        let wrapped = std.num.min<u64>(d, count - d)
+        let alpha: u64 = if wrapped * 28 >= 85 { 38 } else { (100 - wrapped * 28) * 255 / 100 }
+        spans.push(Span { off: from.to_u32(), len: (to - from).to_u32(), fg: tui.Color.tint(pal.text_muted, pal.status_bar_key, alpha.to_u8()) })
+    }
+    Text { s: line, spans }
+}
+
+priv fn command_log_height(s: State) -> u64 {
+    if s.layout.command_log.h > 1 { s.layout.command_log.h.to_u64() - 1 } else { 0 }
+}
+
+pub fn command_log_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
+    let focused = s.focus == Focus.CommandLog
+    v.col_keyed("command_log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        kit_title(mut v, s.pal, "4", ["Command log"], 0, focused, "")
+        let height = if r.h > 1 { r.h.to_u64() - 1 } else { 0 }
+        if height == 0 { return }
+        if s.command_log.len() == 0 {
+            kit_empty(mut v, s.pal, "No commands executed yet")
+            return
+        }
+        let total = command_log_row_count(s)
+        let top = kit_scroll(s.command_top, 0, total, height)
+        let bottom = top + height
+        v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                let row: u64 = 0
+                for i in 0..s.command_log.len() {
+                    let entry_rows = 1 + s.command_log[i].output.len()
+                    if row + entry_rows > top && row < bottom {
+                        if row >= top && row < bottom {
+                            kit_text_row(mut v, command_log_line(s.command_log[i], s.pal, s.anim_ms), tui.TextOptions { width: .Fill })
+                        }
+                        for j in 0..s.command_log[i].output.len() {
+                            let line_row = row + 1 + j
+                            if line_row >= top && line_row < bottom {
+                                kit_text_row(mut v, s.command_log[i].output[j], tui.TextOptions { width: .Fill })
+                            }
+                        }
+                    }
+                    row += entry_rows
+                }
+            }
+            kit_scrollbar_for(mut v, s.pal, .Some(Focus.CommandLog), top, total, height)
+        }
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.CommandLog })
+}
+
+/// Handles `act` when the command log has the focus. False when the panel doesn't handle it.
+pub fn command_log_act(mut s: State, act: Act) -> bool {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    let max_top = if total > height { total - height } else { 0 }
+    match act {
+        .NavDown => {
+            if height > 0 { s.command_top = kit_scroll(s.command_top, 1, total, height) }
+            true
+        }
+        .NavUp => {
+            if height > 0 { s.command_top = kit_scroll(s.command_top, -1, total, height) }
+            true
+        }
+        .PageDown => {
+            if height > 0 {
+                let step = if height / 2 > 0 { (height / 2).to_i64() } else { 1 }
+                s.command_top = kit_scroll(s.command_top, step, total, height)
+            }
+            true
+        }
+        .PageUp => {
+            if height > 0 {
+                let step = if height / 2 > 0 { (height / 2).to_i64() } else { 1 }
+                s.command_top = kit_scroll(s.command_top, 0 - step, total, height)
+            }
+            true
+        }
+        .NavTop => {
+            s.command_top = if height > 0 { kit_scroll(0, 0, total, height) } else { 0 }
+            true
+        }
+        .NavBottom => {
+            s.command_top = if height > 0 { max_top } else { 0 }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn command_log_wheel(mut s: State, down: bool) {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    if height == 0 { return }
+    s.command_top = kit_scroll(s.command_top, if down { 3 } else { -3 }, total, height)
+}
+
+/// Scroll to the tail so the last row is visible.
+pub fn command_log_follow(mut s: State) {
+    let total = command_log_row_count(s)
+    let height = command_log_height(s)
+    if height == 0 {
+        s.command_top = 0
+        return
+    }
+    s.command_top = if total > height { total - height } else { 0 }
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn command_log_scroll_to(mut s: State, num: u64, den: u64) {
+    s.command_top = kit_scroll_to(command_log_row_count(s), command_log_height(s), num, den)
+}

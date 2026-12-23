@@ -1,0 +1,76 @@
+/// The bottom row: mode, hints for the focused panel, global hints and the version.
+namespace kajji
+
+/// The mode word at the left of the status bar.
+priv fn status_mode_word(s: State) -> str {
+    if s.files_open { "DIFF" }
+    else if s.visual { "VISUAL" }
+    else { "NORMAL" }
+}
+
+/// Width in cells of a run of key hints drawn by `kit_hints`.
+pub fn status_hints_width(hints: Vec<Hint>) -> u64 {
+    let w: u64 = 0
+    for i in 0..hints.len() {
+        if i > 0 { w += 3 }
+        w += hints[i].key.str_width() + 1 + hints[i].label.str_width()
+    }
+    w
+}
+
+/// How many hints from the front of `hints` fit in `room` cells. A hint is its key, a space
+/// and its label; hints are separated by " • ".
+pub fn status_fit_hints(hints: Vec<Hint>, room: u64) -> u64 {
+    let used: u64 = 0
+    let count: u64 = 0
+    for i in 0..hints.len() {
+        let sep: u64 = if count > 0 { 3 } else { 0 }
+        let w = hints[i].key.str_width() + 1 + hints[i].label.str_width()
+        if used + sep + w > room { return count }
+        used += sep + w
+        count += 1
+    }
+    count
+}
+
+pub fn status_draw(s: State, mut v: tui.View<Msg>) {
+    let mode = status_mode_word(s)
+    let mode_text = if s.files_open { " DIFF  " } else { " ${mode} " }
+    let mode_w = mode_text.str_width()
+
+    let hints: Vec<Hint> = []
+    let ctx = s.ctx()
+    let all = s.commands()
+    for c in all {
+        if c.ctx == ctx && c.hint { hints.push(hint(command_first_key(c), c.title)) }
+    }
+    let globals: Vec<Hint> = [
+        hint(command_first_key_for(all, Act.Palette), "commands"),
+        hint(command_first_key_for(all, Act.ToggleFocusMode), "layout"),
+    ]
+
+    let right_w: u64 = 0
+    if !s.notice.is_empty() {
+        right_w += s.notice.str_width() + 2
+    }
+    right_w += status_hints_width(globals)
+    right_w += 2 + 1 + s.version.str_width() + 1
+
+    let total = v.width().to_u64()
+    let overhead = mode_w + right_w + 1
+    let room = if total > overhead { total - overhead } else { 0 }
+    let fit = status_fit_hints(hints, room)
+    hints.truncate(fit)
+
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        v.text(mode_text, tui.TextOptions { foreground: s.pal.text_muted })
+        kit_hints(mut v, s.pal, hints, tui.Color {})
+        v.spacer(.Fill, .fixed(1))
+        if !s.notice.is_empty() {
+            v.text_untrusted(s.notice, tui.TextOptions { foreground: if s.notice_error { s.pal.error } else { s.pal.highlight } })
+            v.text("  ")
+        }
+        kit_hints(mut v, s.pal, globals, tui.Color {})
+        v.text("  v${s.version} ", tui.TextOptions { foreground: s.pal.text_muted })
+    }
+}

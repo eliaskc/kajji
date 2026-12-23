@@ -1,0 +1,883 @@
+/// Structural (syntax-aware) diff engine: Difftastic invocation, JSON parsing and flattening
+/// into the same `Detail` / `DiffFile` / `Hunk` / `DiffLine` model as the textual engine.
+namespace kajji
+
+/// Number of aligned context rows kept around each structural change.
+pub const structural_context_rows: u64 = 3
+
+/// One changed byte range inside a line, as Difftastic reports it.
+pub struct StructuralChange {
+    start: u64 = 0
+    end: u64 = 0
+    content: str = ""
+}
+
+/// One side of a changed line in Difftastic's output.
+pub struct StructuralSide {
+    line_number: u64 = 0
+    changes: Vec<StructuralChange> = []
+}
+
+/// One aligned pair of lines in a chunk.
+pub struct StructuralLine {
+    has_lhs: bool = false
+    lhs: StructuralSide = StructuralSide {}
+    has_rhs: bool = false
+    rhs: StructuralSide = StructuralSide {}
+}
+
+/// One aligned row of a structural diff; -1 is a missing side.
+@derive(Copy, Eq, Show)
+pub struct StructuralAlign {
+    old: i64 = -1
+    new: i64 = -1
+}
+
+@derive(Copy, Eq, Show)
+pub enum StructuralStatus {
+    Unchanged
+    Changed
+    Created
+    Deleted
+}
+
+/// One file entry of Difftastic's directory-mode JSON.
+pub struct StructuralFile {
+    path: str = ""
+    language: str = ""
+    status: StructuralStatus = StructuralStatus.Unchanged
+    has_aligned: bool = false
+    aligned_lines: Vec<StructuralAlign> = []
+    has_chunks: bool = false
+    chunks: Vec<Vec<StructuralLine>> = []
+}
+
+/// Outcome of flattening one structural file.
+pub enum StructuralFlattenResult {
+    Structural { file: DiffFile }
+    /// Difftastic found no structural change (formatting/whitespace only).
+    FormattingOnly
+    /// Not structurally representable; use the textual rendering.
+    Textual
+}
+
+/// Outcome of running the structural pipeline over a textual file list.
+pub enum StructuralRun {
+    Ok { files: Vec<DiffFile> }
+    /// Difftastic is not on PATH.
+    Missing
+    /// Anything else went wrong; the caller keeps the textual diff.
+    Failed
+}
+
+// ---------------------------------------------------------------------------
+// Parsing Difftastic JSON
+// ---------------------------------------------------------------------------
+
+priv fn structural_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn structural_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                if ks[i] == key { return .Some(vs[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn structural_parse_side(v: std.json.Value) -> Option<StructuralSide> {
+    if !structural_is_object(v) { return .None }
+    let .Some(lnv) = structural_json_get(v, "line_number") else { return .None }
+    let .Some(line_number) = lnv.as_u64() else { return .None }
+    let .Some(chv) = structural_json_get(v, "changes") else { return .None }
+    let .List { items } = chv else { return .None }
+    let changes: Vec<StructuralChange> = []
+    for i in 0..items.len() {
+        let c = items[i].clone()
+        if !structural_is_object(c) { return .None }
+        let .Some(sv) = structural_json_get(c, "start") else { return .None }
+        let .Some(ev) = structural_json_get(c, "end") else { return .None }
+        let .Some(cv) = structural_json_get(c, "content") else { return .None }
+        let .Some(start) = sv.as_u64() else { return .None }
+        let .Some(end) = ev.as_u64() else { return .None }
+        let .Some(content) = cv.as_str() else { return .None }
+        changes.push(StructuralChange { start, end, content })
+    }
+    .Some(StructuralSide { line_number, changes })
+}
+
+priv fn structural_parse_line(v: std.json.Value) -> Option<StructuralLine> {
+    if !structural_is_object(v) { return .None }
+    let line = StructuralLine {}
+    if structural_json_get(v, "lhs") is .Some(lv) {
+        let .Some(side) = structural_parse_side(lv) else { return .None }
+        line.has_lhs = true
+        line.lhs = side
+    }
+    if structural_json_get(v, "rhs") is .Some(rv) {
+        let .Some(side) = structural_parse_side(rv) else { return .None }
+        line.has_rhs = true
+        line.rhs = side
+    }
+    .Some(line)
+}
+
+priv fn structural_parse_align_value(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Null => .Some(-1i64),
+        .Number { .. } => {
+            let .Some(n) = v.as_u64() else { return .None }
+            if n > 9007199254740991u64 { return .None }
+            .Some(n.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+priv fn structural_parse_aligned(v: std.json.Value) -> Option<Vec<StructuralAlign>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<StructuralAlign> = []
+    for i in 0..items.len() {
+        let .List { items: pair } = items[i].clone() else { return .None }
+        if pair.len() != 2 { return .None }
+        let .Some(old) = structural_parse_align_value(pair[0].clone()) else { return .None }
+        let .Some(new) = structural_parse_align_value(pair[1].clone()) else { return .None }
+        out.push(StructuralAlign { old, new })
+    }
+    .Some(out)
+}
+
+priv fn structural_parse_chunks(v: std.json.Value) -> Option<Vec<Vec<StructuralLine>>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<Vec<StructuralLine>> = []
+    for i in 0..items.len() {
+        let .List { items: chunk_items } = items[i].clone() else { return .None }
+        let chunk: Vec<StructuralLine> = []
+        for j in 0..chunk_items.len() {
+            let .Some(line) = structural_parse_line(chunk_items[j].clone()) else { return .None }
+            chunk.push(line)
+        }
+        out.push(chunk)
+    }
+    .Some(out)
+}
+
+priv fn structural_parse_file(v: std.json.Value) -> Option<StructuralFile> {
+    if !structural_is_object(v) { return .None }
+    let .Some(pv) = structural_json_get(v, "path") else { return .None }
+    let .Some(lv) = structural_json_get(v, "language") else { return .None }
+    let .Some(sv) = structural_json_get(v, "status") else { return .None }
+    let .Some(path) = pv.as_str() else { return .None }
+    let .Some(language) = lv.as_str() else { return .None }
+    let .Some(status_text) = sv.as_str() else { return .None }
+    let status: StructuralStatus = if status_text == "unchanged" {
+        StructuralStatus.Unchanged
+    } else if status_text == "changed" {
+        StructuralStatus.Changed
+    } else if status_text == "created" {
+        StructuralStatus.Created
+    } else if status_text == "deleted" {
+        StructuralStatus.Deleted
+    } else {
+        return .None
+    }
+    let file = StructuralFile { path, language, status }
+    if structural_json_get(v, "aligned_lines") is .Some(av) {
+        let .Some(aligned) = structural_parse_aligned(av) else { return .None }
+        file.has_aligned = true
+        file.aligned_lines = aligned
+    }
+    if structural_json_get(v, "chunks") is .Some(cv) {
+        let .Some(chunks) = structural_parse_chunks(cv) else { return .None }
+        file.has_chunks = true
+        file.chunks = chunks
+    }
+    .Some(file)
+}
+
+/// Parse Difftastic's `--display json` directory-mode output. Any malformed or unexpected
+/// shape returns `.None` so the caller falls back to the textual engine, matching the TS
+/// app's strict schema validation.
+pub fn structural_parse_difft(text: str) -> Option<Vec<StructuralFile>> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .List { items } = root else { return .None }
+    let out: Vec<StructuralFile> = []
+    for i in 0..items.len() {
+        let .Some(f) = structural_parse_file(items[i].clone()) else { return .None }
+        out.push(f)
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Emphasis segments
+// ---------------------------------------------------------------------------
+
+priv struct StructuralSegment {
+    text: str = ""
+    changed: bool = false
+}
+
+pub fn structural_expand_tabs(s: str) -> str {
+    if !s.contains("\t") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        if s.byte(i) == '\t' {
+            let pad = 4 - (col % 4)
+            for _ in 0..pad { out.push_byte(' ') }
+            col += pad
+            i += 1
+        } else {
+            let b = s.byte(i)
+            let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+            let j = std.num.min<u64>(i + step, n)
+            let piece: view str = s[i..j]
+            out.push_str(piece)
+            col += piece.str_width()
+            i = j
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn structural_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn structural_has_nonspace(s: str) -> bool {
+    for i in 0..s.len() {
+        if !structural_is_space_byte(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn structural_boundary(s: str, off: u64) -> u64 {
+    let n = s.len()
+    let mut_end = std.num.min<u64>(off, n)
+    while mut_end > 0 && !std.text.is_char_boundary(s, mut_end) { mut_end -= 1 }
+    mut_end
+}
+
+priv fn structural_push_emph(mut out: Vec<DiffEmph>, off: u64, len: u64) {
+    if len == 0 { return }
+    if out.len() > 0 {
+        let last = out[out.len() - 1]
+        let last_end = last.off.to_u64() + last.len.to_u64()
+        if last_end == off {
+            out[out.len() - 1] = DiffEmph { off: last.off, len: (last.len.to_u64() + len).to_u32() }
+            return
+        }
+    }
+    out.push(DiffEmph { off: off.to_u32(), len: len.to_u32() })
+}
+
+/// Emphasis spans for one changed structural line, in byte offsets into the tab-expanded
+/// line. Partial replacements keep emphasis; full-line replacements and one-sided lines
+/// return no spans because the line background already communicates the change.
+pub fn structural_line_emphasis(content: str, changes: Vec<StructuralChange>) -> Vec<DiffEmph> {
+    let sorted: Vec<StructuralChange> = []
+    for c in changes { sorted.push(c.clone()) }
+    sorted.sort_by { a, b => a.start.cmp(b.start) }
+
+    let segments: Vec<StructuralSegment> = []
+    let n = content.len()
+    if sorted.len() == 0 {
+        segments.push(StructuralSegment { text: content.clone(), changed: false })
+    } else {
+        let cursor: u64 = 0
+        for c in sorted {
+            let start = structural_boundary(content, std.num.min<u64>(c.start, n))
+            let end = structural_boundary(content, std.num.min<u64>(c.end, n))
+            if start > cursor {
+                let part: view str = content[cursor..start]
+                segments.push(StructuralSegment { text: part.to_owned(), changed: false })
+            }
+            if end > start {
+                let part: view str = content[start..end]
+                segments.push(StructuralSegment { text: part.to_owned(), changed: true })
+            }
+            if end > cursor { cursor = end }
+        }
+        if cursor < n {
+            let part: view str = content[cursor..n]
+            segments.push(StructuralSegment { text: part.to_owned(), changed: false })
+        }
+    }
+
+    let meaningful = false
+    for seg in segments {
+        if !seg.changed && structural_has_nonspace(seg.text) { meaningful = true }
+    }
+    let has_unchanged_text = meaningful
+    if !has_unchanged_text { return [] }
+
+    let ranges: Vec<DiffEmph> = []
+    let col: u64 = 0
+    let out_off: u64 = 0
+    for seg in segments {
+        let s = seg.text
+        let sn = s.len()
+        let i: u64 = 0
+        while i < sn {
+            let b = s.byte(i)
+            if b == '\t' {
+                let pad = 4 - (col % 4)
+                if seg.changed { structural_push_emph(mut ranges, out_off, pad) }
+                out_off += pad
+                col += pad
+                i += 1
+            } else {
+                let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+                let j = std.num.min<u64>(i + step, sn)
+                let piece: view str = s[i..j]
+                if seg.changed { structural_push_emph(mut ranges, out_off, j - i) }
+                out_off += j - i
+                col += piece.str_width()
+                i = j
+            }
+        }
+    }
+    ranges
+}
+
+// ---------------------------------------------------------------------------
+// Flattening onto the rendering model
+// ---------------------------------------------------------------------------
+
+/// Files that can meaningfully go through the structural engine (not binary, not purely
+/// added or deleted).
+pub fn structural_candidate(file: DiffFile) -> bool {
+    !file.binary && file.status != FileStatus.Added && file.status != FileStatus.Deleted
+}
+
+priv fn structural_make_changed_line(
+    kind: LineKind,
+    raw: str,
+    line_number: u64,
+    counterpart_present: bool,
+    changes: Vec<StructuralChange>,
+) -> DiffLine {
+    let line = DiffLine {
+        kind,
+        old_no: if kind == LineKind.Del { line_number.to_u32() } else { 0 },
+        new_no: if kind == LineKind.Add { line_number.to_u32() } else { 0 },
+        text: structural_expand_tabs(raw),
+    }
+    if counterpart_present {
+        line.emph = structural_line_emphasis(raw, changes)
+    }
+    line
+}
+
+@derive(Copy)
+priv struct StructuralRange {
+    start: u64 = 0
+    end: u64 = 0
+}
+
+/// Map one Difftastic file result onto kajji's diff model, producing both the unified
+/// `hunk.lines` order and the pre-aligned `hunk.aligned` split rows.
+pub fn structural_flatten_file(
+    file: DiffFile,
+    old_content: str,
+    new_content: str,
+    result: StructuralFile,
+) -> StructuralFlattenResult {
+    if result.status == StructuralStatus.Unchanged { return StructuralFlattenResult.FormattingOnly }
+    if !result.has_aligned || result.aligned_lines.len() == 0
+        || !result.has_chunks || result.chunks.len() == 0
+        || result.status != StructuralStatus.Changed {
+        return StructuralFlattenResult.Textual
+    }
+
+    let old_lines = old_content.split("\n")
+    let new_lines = new_content.split("\n")
+    let aligned = result.aligned_lines
+
+    let alignment_old: Map<u64, u64> = Map.new()
+    let alignment_new: Map<u64, u64> = Map.new()
+    for i in 0..aligned.len() {
+        let a = aligned[i]
+        if a.old >= 0 { alignment_old.insert(a.old.to_u64(), i) }
+        if a.new >= 0 { alignment_new.insert(a.new.to_u64(), i) }
+    }
+
+    let changed_old: Map<u64, StructuralSide> = Map.new()
+    let changed_new: Map<u64, StructuralSide> = Map.new()
+    let ranges: Vec<StructuralRange> = []
+
+    for chunk in result.chunks {
+        let have = false
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for line in chunk {
+            if line.has_lhs {
+                changed_old.insert(line.lhs.line_number, line.lhs.clone())
+                if alignment_old.get_cloned(line.lhs.line_number) is .Some(idx) {
+                    if !have {
+                        lo = idx
+                        hi = idx
+                        have = true
+                    } else {
+                        if idx < lo { lo = idx }
+                        if idx > hi { hi = idx }
+                    }
+                }
+            }
+            if line.has_rhs {
+                changed_new.insert(line.rhs.line_number, line.rhs.clone())
+                if alignment_new.get_cloned(line.rhs.line_number) is .Some(idx) {
+                    if !have {
+                        lo = idx
+                        hi = idx
+                        have = true
+                    } else {
+                        if idx < lo { lo = idx }
+                        if idx > hi { hi = idx }
+                    }
+                }
+            }
+        }
+        if have {
+            let start = if lo > structural_context_rows { lo - structural_context_rows } else { 0 }
+            let max_end = aligned.len() - 1
+            let end_raw = hi + structural_context_rows
+            let end = if end_raw > max_end { max_end } else { end_raw }
+            ranges.push(StructuralRange { start, end })
+        }
+    }
+
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    let merged: Vec<StructuralRange> = []
+    for r in ranges {
+        if merged.len() > 0 {
+            let last = merged[merged.len() - 1]
+            if r.start <= last.end + 1 {
+                if r.end > last.end {
+                    merged[merged.len() - 1] = StructuralRange { start: last.start, end: r.end }
+                }
+                continue
+            }
+        }
+        merged.push(StructuralRange { start: r.start, end: r.end })
+    }
+
+    let hunks: Vec<Hunk> = []
+    for range in merged {
+        let first_old = 0u64
+        let first_new = 0u64
+        let have_old = false
+        let have_new = false
+        let old_count = 0u64
+        let new_count = 0u64
+        for ai in range.start..range.end + 1 {
+            let a = aligned[ai]
+            if a.old >= 0 {
+                if !have_old { first_old = a.old.to_u64() }
+                have_old = true
+                old_count += 1
+            }
+            if a.new >= 0 {
+                if !have_new { first_new = a.new.to_u64() }
+                have_new = true
+                new_count += 1
+            }
+        }
+        let old_start = if have_old { first_old + 1 } else { 1 }
+        let new_start = if have_new { first_new + 1 } else { 1 }
+
+        let lines: Vec<DiffLine> = []
+        let aligned_rows: Vec<HunkRow> = []
+        for ai in range.start..range.end + 1 {
+            let a = aligned[ai]
+            let old_n = a.old.to_u64()
+            let new_n = a.new.to_u64()
+            let raw_old: str = if a.old >= 0 && old_n < old_lines.len() { old_lines[old_n].clone() } else { "" }
+            let raw_new: str = if a.new >= 0 && new_n < new_lines.len() { new_lines[new_n].clone() } else { "" }
+            let old_change: Option<StructuralSide> = if a.old >= 0 { changed_old.get_cloned(old_n) } else { .None }
+            let new_change: Option<StructuralSide> = if a.new >= 0 { changed_new.get_cloned(new_n) } else { .None }
+            let has_change = old_change is .Some(_) || new_change is .Some(_)
+            let same = raw_old == raw_new
+
+            if a.old >= 0 && a.new >= 0 && (!has_change || same) {
+                if same {
+                    let context = DiffLine {
+                        kind: LineKind.Context,
+                        old_no: (old_n + 1).to_u32(),
+                        new_no: (new_n + 1).to_u32(),
+                        text: structural_expand_tabs(raw_old),
+                    }
+                    lines.push(context)
+                    let idx = (lines.len() - 1).to_i64()
+                    aligned_rows.push(HunkRow { left: idx, right: idx })
+                } else {
+                    let left = DiffLine {
+                        kind: LineKind.Context,
+                        old_no: (old_n + 1).to_u32(),
+                        new_no: 0,
+                        text: structural_expand_tabs(raw_old),
+                        hidden: true,
+                    }
+                    lines.push(left)
+                    let li = (lines.len() - 1).to_i64()
+                    let right = DiffLine {
+                        kind: LineKind.Context,
+                        old_no: 0,
+                        new_no: (new_n + 1).to_u32(),
+                        text: structural_expand_tabs(raw_new),
+                    }
+                    lines.push(right)
+                    let ri = (lines.len() - 1).to_i64()
+                    aligned_rows.push(HunkRow { left: li, right: ri })
+                }
+            } else {
+                let left_idx: i64 = -1
+                let right_idx: i64 = -1
+                if a.old >= 0 {
+                    let changes: Vec<StructuralChange> = match old_change {
+                        .Some(s) => s.changes.clone(),
+                        .None => [],
+                    }
+                    let d = structural_make_changed_line(
+                        LineKind.Del,
+                        raw_old,
+                        old_n + 1,
+                        a.new >= 0,
+                        changes,
+                    )
+                    lines.push(d)
+                    left_idx = (lines.len() - 1).to_i64()
+                }
+                if a.new >= 0 {
+                    let changes: Vec<StructuralChange> = match new_change {
+                        .Some(s) => s.changes.clone(),
+                        .None => [],
+                    }
+                    let d = structural_make_changed_line(
+                        LineKind.Add,
+                        raw_new,
+                        new_n + 1,
+                        a.old >= 0,
+                        changes,
+                    )
+                    lines.push(d)
+                    right_idx = (lines.len() - 1).to_i64()
+                }
+                aligned_rows.push(HunkRow { left: left_idx, right: right_idx })
+            }
+        }
+
+        hunks.push(Hunk {
+            old_start: old_start.to_u32(),
+            old_count: old_count.to_u32(),
+            new_start: new_start.to_u32(),
+            new_count: new_count.to_u32(),
+            header: "",
+            lines,
+            structural: true,
+            aligned: aligned_rows,
+        })
+    }
+
+    let out = DiffFile {
+        path: file.path.clone(),
+        old_path: file.old_path.clone(),
+        status: file.status,
+        binary: file.binary,
+        adds: file.adds,
+        dels: file.dels,
+        hunks,
+    }
+    StructuralFlattenResult.Structural { file: out }
+}
+
+// ---------------------------------------------------------------------------
+// Invoking jj and Difftastic (worker thread only)
+// ---------------------------------------------------------------------------
+
+priv fn structural_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn structural_parent(path: str) -> str {
+    let slash = path.rfind("/") ?? path.len()
+    if slash < path.len() {
+        let part: view str = path[0..slash]
+        part.to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn structural_make_session() -> Option<str> needs { std.sys.Fs } {
+    let base = "/tmp"
+    let seed = std.sys.Fs.temp_seed(base)
+    let pid = seed.0
+    let nonce = seed.1
+    for n in 0..64u64 {
+        let name = std.os.temp_name(base, "kajji-structural", pid, nonce + n)
+        let made: bool = try {
+            std.sys.Fs.create_dir(name)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { false } else { return .None },
+        }
+        if made { return .Some(name) }
+    }
+    .None
+}
+
+priv fn structural_cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn structural_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    out
+}
+
+/// Runs the structural pipeline for a revision (or bookmark comparison) and maps the
+/// textual file list onto structural hunks, keeping each file's textual rendering when it
+/// cannot be represented structurally.
+pub fn structural_diff_files(
+    repo: str,
+    rev: str,
+    from: str,
+    files: Vec<DiffFile>,
+) -> StructuralRun needs { std.sys.Process, std.sys.Fs } {
+    let .Some(session) = structural_make_session() else { return StructuralRun.Failed }
+    defer structural_cleanup(session)
+
+    let left = "${session}/left"
+    let right = "${session}/right"
+    let script_path = "${session}/copy-trees.sh"
+    let script = "#!/bin/sh\ncp -R \"$$1\" \"${left}\"\ncp -R \"$$2\" \"${right}\"\n"
+    let wrote = try {
+        std.sys.write_text(script_path, script)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return StructuralRun.Failed }
+
+    let target_args: Vec<str> = if from.is_empty() {
+        ["-r", rev.clone()]
+    } else {
+        ["--from", from.clone(), "--to", rev.clone()]
+    }
+    let jj_args: Vec<str> = []
+    jj_args.push("diff")
+    for a in target_args { jj_args.push(a.clone()) }
+    jj_args.push("--ignore-working-copy")
+    jj_args.push("--config")
+    jj_args.push("merge-tools.kajji-structural.program=\"/bin/sh\"")
+    jj_args.push("--config")
+    jj_args.push("merge-tools.kajji-structural.diff-args=[${structural_quote(script_path)}, \"$$left\", \"$$right\"]")
+    jj_args.push("--tool")
+    jj_args.push("kajji-structural")
+
+    let materialized = jj_run(repo, jj_args, false)
+    if !materialized.ok { return StructuralRun.Failed }
+
+    let left_exists = try {
+        std.sys.Fs.exists(left)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let right_exists = try {
+        std.sys.Fs.exists(right)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !left_exists || !right_exists { return StructuralRun.Failed }
+
+    // Directory mode pairs files strictly by path, so move renamed old sides to the new path.
+    for f in files {
+        if !f.old_path.is_empty() && f.old_path != f.path {
+            let src = "${left}/${f.old_path}"
+            let dst = "${left}/${f.path}"
+            let parent = structural_parent(dst)
+            let made = if !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            } else {
+                true
+            }
+            if made {
+                let _ = try {
+                    std.sys.Fs.rename(src, dst)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+
+    // Run through `env` so DFT_UNSTABLE=yes is added while the rest of the environment is
+    // inherited; the worker cannot read `std.sys.Env` (it is not shareable across forks).
+    let cmd = std.sys.command("env")
+    cmd.args = ["DFT_UNSTABLE=yes", "difft", "--display", "json", left.clone(), right.clone()]
+    cmd.cwd = repo.clone()
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return StructuralRun.Failed,
+    }
+    if out.spawn is .Some(_) { return StructuralRun.Failed }
+    let exit_code: u8 = if out.status is std.sys.Exit.Code { code } { code } else { 255 }
+    if exit_code == 127 { return StructuralRun.Missing }
+    if exit_code != 0 { return StructuralRun.Failed }
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let .Some(results) = structural_parse_difft(stdout) else { return StructuralRun.Failed }
+
+    let upgraded: Vec<DiffFile> = []
+    for file in files {
+        if !structural_candidate(file) {
+            upgraded.push(file.clone())
+            continue
+        }
+        let found: Option<StructuralFile> = .None
+        for r in results {
+            if r.path == file.path { found = .Some(r.clone()) }
+        }
+        let .Some(result) = found else {
+            upgraded.push(file.clone())
+            continue
+        }
+        if result.status != StructuralStatus.Changed {
+            upgraded.push(file.clone())
+            continue
+        }
+        let old_path = "${left}/${file.path}"
+        let new_path = "${right}/${file.path}"
+        let old_content = structural_read_text(old_path)
+        let new_content = structural_read_text(new_path)
+        if old_content is .None || new_content is .None {
+            upgraded.push(file.clone())
+            continue
+        }
+        let .Some(oc) = old_content else {
+            upgraded.push(file.clone())
+            continue
+        }
+        let .Some(nc) = new_content else {
+            upgraded.push(file.clone())
+            continue
+        }
+        match structural_flatten_file(file, oc, nc, result) {
+            .Structural { file: flattened } => upgraded.push(flattened),
+            _ => upgraded.push(file.clone()),
+        }
+    }
+    StructuralRun.Ok { files: upgraded }
+}
+
+/// Loads the detail panel's data for `rev` (or a `from`..`rev` bookmark comparison) using
+/// `engine`. A structural failure falls back to the textual detail; a missing `difft` also
+/// answers `true` so the app can log it once.
+pub struct StructuralDetailArgs {
+    repo: str
+    rev: str
+    path: str
+    from: str
+}
+
+priv fn structural_load_detail(args: StructuralDetailArgs, engine: ConfigDiffEngine) -> (Detail, str, bool) needs { std.sys.Process, std.sys.Fs } {
+    let (detail, error) = if args.from.is_empty() {
+        jj_load_detail(args.repo, args.rev, args.path)
+    } else {
+        jj_load_detail_from(args.repo, args.from, args.rev)
+    }
+    if !error.is_empty() || engine != ConfigDiffEngine.Structural {
+        return (detail, error, false)
+    }
+    let outcome = structural_diff_files(args.repo, args.rev, args.from, detail.files)
+    match outcome {
+        .Ok { files } => {
+            detail.files = files
+            (detail, error, false)
+        }
+        .Missing => (detail, error, true),
+        .Failed => (detail, error, false),
+    }
+}
+
+/// The diff engine after cycling: textual -> structural -> jj-formatter -> textual.
+pub fn structural_next_engine(engine: ConfigDiffEngine) -> ConfigDiffEngine {
+    match engine {
+        .Textual => ConfigDiffEngine.Structural,
+        .Structural => ConfigDiffEngine.JjFormatter,
+        .JjFormatter => ConfigDiffEngine.Textual,
+    }
+}
+
+/// Cycles the active diff engine and asks the worker for the current detail again.
+pub fn structural_cycle_engine(mut s: State) {
+    let next = structural_next_engine(s.diff_engine)
+    if next == s.diff_engine { return }
+    s.diff_engine = next
+    s.request_detail(true)
+}
+
+/// Logs the missing-Difftastic failure in the command log once per session, with the same
+/// message the TypeScript app uses.
+pub fn structural_notify_difft_missing(mut s: State) {
+    if s.difft_missing_notified { return }
+    s.difft_missing_notified = true
+    let msg = "difft not found on PATH — structural diffs unavailable (install difftastic)"
+    let line = text_colored(msg, s.pal.error)
+    s.command_log.push(CmdEntry {
+        command: "difft",
+        ok: false,
+        output: [line],
+        running: false,
+        flash: false,
+        at_ms: s.anim_ms,
+    })
+    command_log_follow(mut s)
+}

@@ -1,0 +1,451 @@
+namespace kajji
+
+priv fn diff_test_join(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+test "a modified file with one hunk" {
+    let d = diff_test_join([
+        "diff --git a/src/a.ts b/src/a.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/a.ts",
+        "+++ b/src/a.ts",
+        "@@ -1,4 +1,4 @@",
+        " line one",
+        "-const a = 1",
+        "+const a = 2",
+        " line three",
+        " line four",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 1
+    let f = files[0].clone()
+    assert f.path == "src/a.ts"
+    assert f.old_path == ""
+    assert f.status == FileStatus.Modified
+    assert !f.binary
+    assert f.adds == 1
+    assert f.dels == 1
+    assert f.hunks.len() == 1
+    let h = f.hunks[0].clone()
+    assert h.old_start == 1
+    assert h.old_count == 4
+    assert h.new_start == 1
+    assert h.new_count == 4
+    assert h.header == ""
+    assert h.lines.len() == 5
+    assert h.lines[0].kind == LineKind.Context
+    assert h.lines[0].old_no == 1 && h.lines[0].new_no == 1
+    assert h.lines[0].text == "line one"
+    assert h.lines[1].kind == LineKind.Del
+    assert h.lines[1].old_no == 2 && h.lines[1].new_no == 0
+    assert h.lines[1].text == "const a = 1"
+    assert h.lines[2].kind == LineKind.Add
+    assert h.lines[2].old_no == 0 && h.lines[2].new_no == 2
+    assert h.lines[2].text == "const a = 2"
+    assert h.lines[3].kind == LineKind.Context
+    assert h.lines[3].old_no == 3 && h.lines[3].new_no == 3
+    assert h.lines[4].old_no == 4 && h.lines[4].new_no == 4
+    // The digit is the only changed part.
+    assert h.lines[1].emph_off == 10 && h.lines[1].emph_len == 1
+    assert h.lines[2].emph_off == 10 && h.lines[2].emph_len == 1
+}
+
+test "two files in one diff" {
+    let d = diff_test_join([
+        "diff --git a/a.txt b/a.txt",
+        "--- a/a.txt",
+        "+++ b/a.txt",
+        "@@ -1,1 +1,2 @@",
+        " one",
+        "+two",
+        "diff --git a/b.txt b/b.txt",
+        "--- a/b.txt",
+        "+++ b/b.txt",
+        "@@ -1,1 +1,1 @@",
+        "-old",
+        "+new",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 2
+    assert files[0].path == "a.txt"
+    assert files[0].adds == 1 && files[0].dels == 0
+    assert files[1].path == "b.txt"
+    assert files[1].adds == 1 && files[1].dels == 1
+}
+
+test "an added file and a deleted file" {
+    let d = diff_test_join([
+        "diff --git a/docs/notes.txt b/docs/notes.txt",
+        "new file mode 100644",
+        "index 0000000..bfa6551",
+        "--- /dev/null",
+        "+++ b/docs/notes.txt",
+        "@@ -0,0 +1,2 @@ notes",
+        "+hello",
+        "+world",
+        "diff --git a/old.txt b/old.txt",
+        "deleted file mode 100644",
+        "index 01c8073..0000000",
+        "--- a/old.txt",
+        "+++ /dev/null",
+        "@@ -1,2 +0,0 @@",
+        "-one",
+        "-two",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 2
+    let added = files[0].clone()
+    assert added.status == FileStatus.Added
+    assert added.path == "docs/notes.txt"
+    assert added.old_path == ""
+    assert added.adds == 2 && added.dels == 0
+    assert added.hunks[0].old_start == 0 && added.hunks[0].old_count == 0
+    assert added.hunks[0].new_start == 1 && added.hunks[0].new_count == 2
+    assert added.hunks[0].header == "notes"
+    let deleted = files[1].clone()
+    assert deleted.status == FileStatus.Deleted
+    assert deleted.path == "old.txt"
+    assert deleted.old_path == ""
+    assert deleted.adds == 0 && deleted.dels == 2
+}
+
+test "a rename with no hunks" {
+    let d = diff_test_join([
+        "diff --git a/old name.txt b/new name.txt",
+        "similarity index 100%",
+        "rename from old name.txt",
+        "rename to new name.txt",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 1
+    let f = files[0].clone()
+    assert f.status == FileStatus.Renamed
+    assert f.path == "new name.txt"
+    assert f.old_path == "old name.txt"
+    assert f.hunks.len() == 0
+}
+
+test "a binary file" {
+    let d = diff_test_join([
+        "diff --git a/img.png b/img.png",
+        "new file mode 100644",
+        "index 0000000..abcdef1",
+        "Binary files /dev/null and b/img.png differ",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 1
+    assert files[0].binary
+    assert files[0].status == FileStatus.Added
+    assert files[0].path == "img.png"
+
+    let d2 = diff_test_join([
+        "diff --git a/lib.bin b/lib.bin",
+        "index 1111111..2222222 100644",
+        "GIT binary patch",
+        "literal 5",
+        "Mc$@TbNez$",
+    ])
+    let files2 = diff_parse(d2)
+    assert files2.len() == 1
+    assert files2[0].binary
+    assert files2[0].status == FileStatus.Modified
+}
+
+test "hunk headers without counts and with a function name" {
+    let d = diff_test_join([
+        "diff --git a/f.rs b/f.rs",
+        "--- a/f.rs",
+        "+++ b/f.rs",
+        "@@ -1 +1 @@",
+        "-a",
+        "+b",
+        "@@ -5,2 +7,2 @@ fn thing() {",
+        " c",
+        "-d",
+        "+e",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 1
+    let f = files[0].clone()
+    assert f.hunks.len() == 2
+    assert f.hunks[0].old_start == 1 && f.hunks[0].old_count == 1
+    assert f.hunks[0].new_start == 1 && f.hunks[0].new_count == 1
+    assert f.hunks[0].header == ""
+    assert f.hunks[1].old_start == 5 && f.hunks[1].old_count == 2
+    assert f.hunks[1].new_start == 7 && f.hunks[1].new_count == 2
+    assert f.hunks[1].header == "fn thing() {"
+    assert f.hunks[1].lines[0].old_no == 5 && f.hunks[1].lines[0].new_no == 7
+    assert f.hunks[1].lines[1].old_no == 6 && f.hunks[1].lines[1].new_no == 0
+    assert f.hunks[1].lines[2].old_no == 0 && f.hunks[1].lines[2].new_no == 8
+}
+
+test "emphasis skips unequal and identical runs" {
+    let d = diff_test_join([
+        "diff --git a/x.txt b/x.txt",
+        "--- a/x.txt",
+        "+++ b/x.txt",
+        "@@ -1,2 +1,1 @@",
+        "-same",
+        "-other",
+        "+neat",
+        "@@ -5,2 +4,2 @@",
+        "-same",
+        "+same",
+        " tail",
+        "@@ -9,1 +8,1 @@",
+        "-",
+        "+something",
+    ])
+    let files = diff_parse(d)
+    let f = files[0].clone()
+    assert f.hunks.len() == 3
+    // Two dels and one add: nothing marked.
+    for l in f.hunks[0].lines {
+        assert l.emph_len == 0
+    }
+    // Identical lines mark nothing.
+    for l in f.hunks[1].lines {
+        assert l.emph_len == 0
+    }
+    // One empty line: nothing marked.
+    for l in f.hunks[2].lines {
+        assert l.emph_len == 0
+    }
+}
+
+test "emphasis stays on UTF-8 boundaries" {
+    let d = diff_test_join([
+        "diff --git a/u.txt b/u.txt",
+        "--- a/u.txt",
+        "+++ b/u.txt",
+        "@@ -1,1 +1,1 @@",
+        "-hello aé world",
+        "+hello aè world",
+    ])
+    let files = diff_parse(d)
+    let lines = files[0].hunks[0].lines
+    // "é" and "è" differ in their first byte, but the whole character is marked.
+    assert lines[0].emph_off == 7 && lines[0].emph_len == 2
+    assert lines[1].emph_off == 7 && lines[1].emph_len == 2
+}
+
+test "no newline marker is ignored" {
+    let d = diff_test_join([
+        "diff --git a/a.txt b/a.txt",
+        "--- a/a.txt",
+        "+++ b/a.txt",
+        "@@ -1,1 +1,1 @@",
+        "-old",
+        "\\ No newline at end of file",
+        "+new",
+        "\\ No newline at end of file",
+    ])
+    let files = diff_parse(d)
+    let h = files[0].hunks[0].clone()
+    assert h.lines.len() == 2
+    assert h.lines[0].kind == LineKind.Del && h.lines[0].text == "old"
+    assert h.lines[1].kind == LineKind.Add && h.lines[1].text == "new"
+    assert files[0].adds == 1 && files[0].dels == 1
+}
+
+test "quoted paths" {
+    let d = diff_test_join([
+        "diff --git \"a/with \\\"quote\\\"\" \"b/with \\\"quote\\\"\"",
+        "--- /dev/null",
+        "+++ \"b/with \\\"quote\\\"\"",
+        "@@ -0,0 +1,1 @@",
+        "+first",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 1
+    assert files[0].path == "with \\\"quote\\\""
+    assert files[0].status == FileStatus.Added
+}
+
+test "an empty line inside a hunk is an empty context line" {
+    let d = diff_test_join([
+        "diff --git a/e.txt b/e.txt",
+        "--- a/e.txt",
+        "+++ b/e.txt",
+        "@@ -1,3 +1,3 @@",
+        " one",
+        "",
+        " three",
+    ])
+    let files = diff_parse(d)
+    let h = files[0].hunks[0].clone()
+    assert h.lines.len() == 3
+    assert h.lines[1].kind == LineKind.Context
+    assert h.lines[1].text == ""
+    assert h.lines[1].old_no == 2 && h.lines[1].new_no == 2
+    assert h.lines[2].old_no == 3 && h.lines[2].new_no == 3
+}
+
+test "langs for extensions" {
+    assert diff_lang_for_path("src/main.rs") == "rust"
+    assert diff_lang_for_path("a.ts") == "typescript"
+    assert diff_lang_for_path("a.tsx") == "typescript"
+    assert diff_lang_for_path("a.js") == "typescript"
+    assert diff_lang_for_path("a.jsx") == "typescript"
+    assert diff_lang_for_path("a.mjs") == "typescript"
+    assert diff_lang_for_path("a.cjs") == "typescript"
+    assert diff_lang_for_path("a.py") == "python"
+    assert diff_lang_for_path("a.sh") == "shell"
+    assert diff_lang_for_path("a.bash") == "shell"
+    assert diff_lang_for_path("a.zsh") == "shell"
+    assert diff_lang_for_path("a.fish") == "shell"
+    assert diff_lang_for_path("a.json") == "json"
+    assert diff_lang_for_path("a.jsonc") == "json"
+    assert diff_lang_for_path("a.c") == "c"
+    assert diff_lang_for_path("a.h") == "c"
+    assert diff_lang_for_path("a.cc") == "c"
+    assert diff_lang_for_path("a.cpp") == "c"
+    assert diff_lang_for_path("a.hpp") == "c"
+    assert diff_lang_for_path("a.sql") == "sql"
+    assert diff_lang_for_path("a.blood") == "blood"
+    assert diff_lang_for_path("Makefile") == ""
+    assert diff_lang_for_path("a.txt") == ""
+    assert diff_lang_for_path("dir.rs/README") == ""
+}
+
+test "the fixture diff parses" {
+    let d = diff_test_join([
+        "diff --git a/README.md b/README.md",
+        "deleted file mode 100644",
+        "index 01c807324e..0000000000",
+        "--- a/README.md",
+        "+++ /dev/null",
+        "@@ -1,3 +0,0 @@ # Fixture",
+        "-# Fixture",
+        "-",
+        "-A repo for kajji screenshots.",
+        "diff --git a/docs/guide.md b/docs/guide.md",
+        "index 1db68a8498..d05afde065 100644",
+        "--- a/docs/guide.md",
+        "+++ b/docs/guide.md",
+        "@@ -2,7 +2,7 @@",
+        " line 2 of the guide",
+        " line 3 of the guide",
+        " line 4 of the guide",
+        "-line 5 of the guide",
+        "+line five of the guide",
+        " line 6 of the guide",
+        " line 7 of the guide",
+        " line 8 of the guide",
+        "@@ -27,7 +27,7 @@",
+        " line 27 of the guide",
+        " line 28 of the guide",
+        " line 29 of the guide",
+        "-line 30 of the guide",
+        "+line thirty of the guide",
+        " line 31 of the guide",
+        " line 32 of the guide",
+        " line 33 of the guide",
+        "diff --git a/docs/notes.txt b/docs/notes.txt",
+        "new file mode 100644",
+        "index 0000000000..bfa6551112",
+        "--- /dev/null",
+        "+++ b/docs/notes.txt",
+        "@@ -0,0 +1,1 @@ notes",
+        "+notes",
+        "diff --git a/src/main.rs b/src/main.rs",
+        "index 7527576062..2e6431cd53 100644",
+        "--- a/src/main.rs",
+        "+++ b/src/main.rs",
+        "@@ -1,3 +1,3 @@ fn main() {",
+        " fn main() {",
+        "-    println!(\"hello\");",
+        "+    println!(\"hello, world\");",
+        " }",
+        "diff --git a/src/ui/math.ts b/src/ui/math.ts",
+        "index a556cc2f41..d593a84906 100644",
+        "--- a/src/ui/math.ts",
+        "+++ b/src/ui/math.ts",
+        "@@ -1,3 +1,6 @@ export function add(a: number, b: number): number {",
+        " export function add(a: number, b: number): number {",
+        "     return a + b",
+        " }",
+        "+export function sub(a: number, b: number): number {",
+        "+    return a - b",
+        "+}",
+    ])
+    let files = diff_parse(d)
+    assert files.len() == 5
+    assert files[0].path == "README.md"
+    assert files[0].status == FileStatus.Deleted
+    assert files[0].dels == 3
+    assert files[1].path == "docs/guide.md"
+    assert files[1].status == FileStatus.Modified
+    assert files[1].hunks.len() == 2
+    assert files[1].adds == 2 && files[1].dels == 2
+    assert files[1].hunks[0].lines[3].emph_off == 5 && files[1].hunks[0].lines[3].emph_len == 1
+    assert files[1].hunks[0].lines[4].emph_off == 5 && files[1].hunks[0].lines[4].emph_len == 4
+    assert files[2].path == "docs/notes.txt"
+    assert files[2].status == FileStatus.Added
+    assert files[2].adds == 1 && files[2].dels == 0
+    assert files[3].path == "src/main.rs"
+    assert files[3].hunks[0].header == "fn main() {"
+    assert files[3].adds == 1 && files[3].dels == 1
+    assert files[4].path == "src/ui/math.ts"
+    assert files[4].adds == 3 && files[4].dels == 0
+}
+
+
+test "CRLF lines lose their carriage returns and keep the expected rows" {
+    let d = "diff --git a/c.txt b/c.txt\r\n--- a/c.txt\r\n+++ b/c.txt\r\n@@ -1,3 +1,3 @@\r\n one\r\n-old\r\n+new\r\n two\r\n"
+    let files = diff_parse(d)
+    assert files.len() == 1
+    assert files[0].path == "c.txt"
+    let h = files[0].hunks[0].clone()
+    assert h.lines.len() == 4
+    assert h.lines[0].kind == LineKind.Context && h.lines[0].text == "one"
+    assert h.lines[1].kind == LineKind.Del && h.lines[1].text == "old"
+    assert h.lines[2].kind == LineKind.Add && h.lines[2].text == "new"
+    assert h.lines[3].kind == LineKind.Context && h.lines[3].text == "two"
+}
+
+test "tabs expand to four-column stops" {
+    let d = diff_test_join([
+        "diff --git a/t.txt b/t.txt",
+        "--- a/t.txt",
+        "+++ b/t.txt",
+        "@@ -1,3 +1,3 @@",
+        " a\tb",
+        "-\tx",
+        "+ab\t\tc",
+    ])
+    let files = diff_parse(d)
+    let lines = files[0].hunks[0].lines
+    assert lines[0].text == "a   b"
+    assert lines[1].text == "    x"
+    assert lines[2].text == "ab      c"
+}
+
+test "word emphasis marks changed words without whitespace-only noise" {
+    let (old, new) = diff_word_emphasis("second", "second changed")
+    assert old.len() == 0
+    assert new.len() == 1
+    assert new[0].off == 7 && new[0].len == 7
+
+    let (old2, new2) = diff_word_emphasis("foo bar", "foo baz")
+    assert old2.len() == 1 && old2[0].off == 4 && old2[0].len == 3
+    assert new2.len() == 1 && new2[0].off == 4 && new2[0].len == 3
+
+    let (old3, new3) = diff_word_emphasis("a  b", "a b")
+    assert old3.len() == 0
+    assert new3.len() == 0
+
+    let (old4, new4) = diff_word_emphasis("line 50 of the long file", "line 50 modified differently")
+    assert old4.len() == 1 && old4[0].off == 8 && old4[0].len == 16
+    assert new4.len() == 1 && new4[0].off == 8 && new4[0].len == 20
+
+    let (old5, new5) = diff_word_emphasis("same", "same")
+    assert old5.len() == 0 && new5.len() == 0
+}
+
+test "word emphasis joins a single multi-byte unchanged character as a gap" {
+    let (old, new) = diff_word_emphasis("xéy", "péz")
+    assert old.len() == 1 && old[0].off == 0 && old[0].len == 4
+    assert new.len() == 1 && new[0].off == 0 && new[0].len == 4
+}

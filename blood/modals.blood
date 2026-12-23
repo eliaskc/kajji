@@ -1,0 +1,1977 @@
+/// Draws the open modal and handles its keys. What a modal does when submitted is in
+/// `actions.blood` (`modal_submit`).
+namespace kajji
+
+/// One styled run of a modal title or confirm message. Kinds follow the TypeScript `StyledText`:
+/// 0 plain, 1 action (highlight), 2 target (brand), 3 muted. Segmented titles in the
+/// TypeScript app render without bold weight (its span styles drop the attribute).
+priv struct modal_Seg {
+    kind: u8
+    text: str
+}
+
+/// One display row of the command palette.
+priv struct modal_Row {
+    /// 0 heading, 1 item, 2 blank spacer.
+    kind: u8
+    text: str = ""
+    match_pos: u64 = 0
+    item_index: u64 = 0
+}
+
+priv fn modal_seg(kind: u8, text: str) -> modal_Seg {
+    modal_Seg { kind, text: text.clone() }
+}
+
+priv fn modal_seg_push(mut out: Vec<modal_Seg>, kind: u8, text: str) {
+    if !text.is_empty() { out.push(modal_seg(kind, text)) }
+}
+
+priv fn modal_tail(s: str, n: u64) -> str {
+    if n >= s.len() { return "" }
+    let part: view str = s[n..]
+    part.to_owned()
+}
+
+priv fn modal_slice(s: str, a: u64, b: u64) -> str {
+    if a >= b || b > s.len() { return "" }
+    let part: view str = s[a..b]
+    part.to_owned()
+}
+
+priv fn modal_width(cols: u16, pct: u16, max_w: u16) -> u16 {
+    let p = (cols.to_u32() * pct.to_u32() / 100u32).to_u16()
+    std.num.min<u16>(p, max_w)
+}
+
+priv fn modal_capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(b - 32)
+        let rest: view str = s[1..]
+        bytes.push_str(rest)
+        std.text.from_utf8_lossy(bytes.view_of())
+    } else {
+        s.clone()
+    }
+}
+
+priv fn modal_blank(mut v: tui.View<Msg>, pal: Palette) {
+    v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+}
+
+priv fn modal_draw_segs(mut v: tui.View<Msg>, pal: Palette, segs: Vec<modal_Seg>) {
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background }) { mut v =>
+        for i in 0..segs.len() {
+            let text = segs[i].text.clone()
+            let kind = segs[i].kind
+            if kind == 1 {
+                v.span(text, tui.Style { foreground: pal.highlight })
+            } else if kind == 2 {
+                v.span(text, tui.Style { foreground: pal.brand })
+            } else if kind == 3 {
+                v.span(text, tui.Style { foreground: pal.text_muted })
+            } else {
+                v.span(text, tui.Style { foreground: pal.text })
+            }
+        }
+    }
+}
+
+/// Trims `t` to at most `max_cols` display cells, keeping the span offsets and styles.
+priv fn modal_clip_text(t: Text, max_cols: u64) -> Text {
+    if max_cols == 0 || t.s.str_width() <= max_cols {
+        return Text { s: t.s.clone(), spans: t.spans.clone() }
+    }
+    let n = t.s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let b = t.s.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+        let j = std.num.min<u64>(i + step, n)
+        let piece: view str = t.s[i..j]
+        let w = piece.str_width()
+        if col + w > max_cols { break }
+        let k = i
+        while k < j {
+            out.push_byte(t.s.byte(k))
+            k += 1
+        }
+        col += w
+        i = j
+    }
+    let cut = i
+    let spans: Vec<Span> = []
+    for sp in t.spans.clone() {
+        let a = sp.off.to_u64()
+        let b = a + sp.len.to_u64()
+        if a < cut {
+            let nb = std.num.min<u64>(b, cut)
+            if nb > a {
+                spans.push(Span { off: sp.off, len: (nb - a).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            }
+        }
+    }
+    Text { s: std.text.from_utf8_lossy(out.view_of()), spans }
+}
+
+/// Draws styled segments like `modal_draw_segs`, wrapping long text over several rows.
+priv fn modal_draw_segs_wrap(mut v: tui.View<Msg>, pal: Palette, segs: Vec<modal_Seg>) {
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, wrap: true }) { mut v =>
+        for i in 0..segs.len() {
+            let text = segs[i].text.clone()
+            let kind = segs[i].kind
+            if kind == 1 {
+                v.span(text, tui.Style { foreground: pal.highlight })
+            } else if kind == 2 {
+                v.span(text, tui.Style { foreground: pal.brand })
+            } else if kind == 3 {
+                v.span(text, tui.Style { foreground: pal.text_muted })
+            } else {
+                v.span(text, tui.Style { foreground: pal.text })
+            }
+        }
+    }
+}
+
+/// One line of styled segments as plain text, used to estimate wrapping.
+priv fn modal_segs_text(segs: Vec<modal_Seg>) -> str {
+    let out = ""
+    for i in 0..segs.len() { out.push(segs[i].text.clone()) }
+    out
+}
+
+/// A rough line count for `text` wrapped into `width` cells, counting explicit newlines.
+priv fn modal_wrap_rows(text: str, width: u64) -> u64 {
+    if text.is_empty() { return 1 }
+    let w: u64 = if width == 0 { 1 } else { width }
+    let rows: u64 = 0
+    for line in text.split("\n") {
+        let lw = line.str_width()
+        if lw <= w { rows += 1 } else { rows += (lw + w - 1) / w }
+    }
+    if rows == 0 { 1 } else { rows }
+}
+
+/// A title row indented by `indent` cells from the modal's inner edge.
+priv fn modal_draw_plain_title(mut v: tui.View<Msg>, pal: Palette, title: str, indent: u8) {
+    v.row(tui.Box {
+        width: .Fill,
+        height: .fixed(1),
+        background: pal.background,
+        padding: tui.Insets { left: indent, right: indent },
+    }) { mut v =>
+        v.text_untrusted(title, tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text,
+            background: pal.background,
+            bold: true,
+        })
+    }
+    modal_blank(mut v, pal)
+}
+
+/// Segments for a title whose first word (or words) is an action and whose target follows.
+priv fn modal_action_suffix_segs(title: str, action: str, suffix: str) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    if !title.starts_with(action) {
+        modal_seg_push(mut out, 0, title)
+        return out
+    }
+    modal_seg_push(mut out, 1, action)
+    let rest = modal_tail(title, action.len())
+    if !suffix.is_empty() && rest.ends_with(suffix) {
+        let core = modal_slice(rest, 0, rest.len() - suffix.len())
+        let suf = modal_slice(rest, rest.len() - suffix.len(), rest.len())
+        if core.starts_with(" ") {
+            modal_seg_push(mut out, 0, " ")
+            modal_seg_push(mut out, 2, modal_tail(core, 1))
+        } else {
+            modal_seg_push(mut out, 2, core)
+        }
+        modal_seg_push(mut out, 0, suf)
+    } else if rest.starts_with(" ") {
+        modal_seg_push(mut out, 0, " ")
+        modal_seg_push(mut out, 2, modal_tail(rest, 1))
+    } else {
+        modal_seg_push(mut out, 0, rest)
+    }
+    out
+}
+
+priv fn modal_title_segs(purpose: Purpose, title: str, subject: Vec<str>) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    match purpose {
+        .Palette => modal_seg_push(mut out, 0, title),
+        .RecentRepos => modal_seg_push(mut out, 0, title),
+        .Undo => modal_seg_push(mut out, 0, title),
+        .Redo => modal_seg_push(mut out, 0, title),
+        .OpRestore => modal_seg_push(mut out, 0, title),
+        .BookmarkCreate => modal_seg_push(mut out, 0, title),
+        .PrBookmark => modal_seg_push(mut out, 0, title),
+        .Revset => modal_seg_push(mut out, 0, title),
+        .BookmarkFilter => modal_seg_push(mut out, 0, title),
+        .NewMenu => {
+            if title.starts_with("New") {
+                modal_seg_push(mut out, 1, "New")
+                let rest = modal_tail(title, 3)
+                let marker = " options at "
+                if rest.starts_with(marker) {
+                    modal_seg_push(mut out, 0, marker)
+                    modal_seg_push(mut out, 2, modal_tail(rest, marker.len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .FetchMenu => {
+            if title.starts_with("Fetch") {
+                modal_seg_push(mut out, 1, "Fetch")
+                modal_seg_push(mut out, 0, modal_tail(title, 5))
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .PushMenu => {
+            if title.starts_with("Push") {
+                modal_seg_push(mut out, 1, "Push")
+                modal_seg_push(mut out, 0, modal_tail(title, 4))
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .Describe => {
+            if title.starts_with("Describe") {
+                modal_seg_push(mut out, 1, "Describe")
+                let rest = modal_tail(title, 8)
+                if rest.starts_with(" ") {
+                    modal_seg_push(mut out, 0, " ")
+                    modal_seg_push(mut out, 2, modal_tail(rest, 1))
+                } else {
+                    modal_seg_push(mut out, 2, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .Rebase => return modal_action_suffix_segs(title, "Rebase", " onto"),
+        .Squash => return modal_action_suffix_segs(title, "Squash", " into"),
+        .BookmarkMove => return modal_action_suffix_segs(title, "Move", " to"),
+        .BookmarkSet => {
+            if title.starts_with("Set bookmark") {
+                modal_seg_push(mut out, 1, "Set bookmark")
+                let rest = modal_tail(title, 12)
+                if rest.starts_with(" on ") {
+                    modal_seg_push(mut out, 0, " on ")
+                    modal_seg_push(mut out, 2, modal_tail(rest, 4))
+                } else {
+                    modal_seg_push(mut out, 2, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkRename => {
+            if title.starts_with("Rename") {
+                modal_seg_push(mut out, 1, "Rename")
+                let rest = modal_tail(title, 6)
+                if subject.len() > 0 {
+                    let target = subject[0].clone()
+                    if !target.is_empty() {
+                        let at = title.find(target) ?? 0
+                        if at > 0 {
+                            if at > 6 {
+                                modal_seg_push(mut out, 0, modal_slice(title, 6, at))
+                                modal_seg_push(mut out, 2, target)
+                                modal_seg_push(mut out, 0, modal_tail(title, at + subject[0].len()))
+                            } else {
+                                modal_seg_push(mut out, 0, rest)
+                            }
+                        } else {
+                            modal_seg_push(mut out, 0, rest)
+                        }
+                    } else {
+                        modal_seg_push(mut out, 0, rest)
+                    }
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        _ => modal_seg_push(mut out, 0, title),
+    }
+    out
+}
+
+priv fn modal_confirm_segs(purpose: Purpose, title: str, subject: Vec<str>) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    match purpose {
+        .Abandon => {
+            if title.starts_with("Abandon") {
+                modal_seg_push(mut out, 1, "Abandon")
+                let rest = modal_tail(title, 7)
+                let target = ""
+                if rest.ends_with("?") {
+                    target = modal_slice(rest, 1, rest.len() - 1)
+                }
+                if !target.is_empty() {
+                    if target.contains("revisions") {
+                        modal_seg_push(mut out, 0, " ")
+                    } else {
+                        modal_seg_push(mut out, 0, " change ")
+                    }
+                    modal_seg_push(mut out, 2, target)
+                    modal_seg_push(mut out, 0, "?")
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkDelete => {
+            if title.starts_with("Delete") {
+                modal_seg_push(mut out, 1, "Delete")
+                let rest = modal_tail(title, 6)
+                let name = if subject.len() > 0 { subject[0].clone() } else { "" }
+                let at = rest.find(name) ?? 0
+                if !name.is_empty() && at > 0 {
+                    modal_seg_push(mut out, 0, modal_slice(rest, 0, at))
+                    modal_seg_push(mut out, 2, name)
+                    modal_seg_push(mut out, 0, modal_tail(rest, at + subject[0].len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkForget => {
+            if title.starts_with("Forget") {
+                modal_seg_push(mut out, 1, "Forget")
+                let rest = modal_tail(title, 6)
+                let name = if subject.len() > 0 { subject[0].clone() } else { "" }
+                let at = rest.find(name) ?? 0
+                if !name.is_empty() && at > 0 {
+                    modal_seg_push(mut out, 0, modal_slice(rest, 0, at))
+                    modal_seg_push(mut out, 2, name)
+                    modal_seg_push(mut out, 0, modal_tail(rest, at + subject[0].len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+                modal_seg_push(mut out, 0, " ")
+                modal_seg_push(mut out, 3, "(local only)")
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkResetOrigin => {
+            if title.starts_with("Reset") {
+                modal_seg_push(mut out, 1, "Reset")
+                let rest = modal_tail(title, 5)
+                let suffix = " to origin?"
+                if rest.ends_with(suffix) {
+                    let core = modal_slice(rest, 0, rest.len() - suffix.len())
+                    if core.starts_with(" ") {
+                        modal_seg_push(mut out, 0, " ")
+                        modal_seg_push(mut out, 2, modal_tail(core, 1))
+                    } else {
+                        modal_seg_push(mut out, 2, core)
+                    }
+                    modal_seg_push(mut out, 0, suffix)
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .DiscardFile => {
+            if title.starts_with("Discard") {
+                modal_seg_push(mut out, 1, "Discard")
+                let rest = modal_tail(title, 7)
+                let prefix = " changes to "
+                if rest.starts_with(prefix) {
+                    modal_seg_push(mut out, 0, prefix)
+                    let body = modal_tail(rest, 12)
+                    if body.ends_with("?") {
+                        modal_seg_push(mut out, 2, modal_slice(body, 0, body.len() - 1))
+                        modal_seg_push(mut out, 0, "?")
+                    } else {
+                        modal_seg_push(mut out, 2, body)
+                    }
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        _ => modal_seg_push(mut out, 0, title),
+    }
+    out
+}
+
+/// Draws the open modal over the panels. Does nothing when none is open.
+pub fn modal_draw(mut s: State, mut v: tui.View<Msg>) {
+    if s.modal.kind == ModalKind.None { return }
+    let pal = s.pal.clone()
+    match s.modal.kind {
+        .Confirm => modal_draw_confirm(mut s, mut v, pal),
+        .Input => modal_draw_input(mut s, mut v, pal),
+        .Menu => modal_draw_menu(mut s, mut v, pal),
+        .Choose => modal_draw_choose(mut s, mut v, pal),
+        .Picker => modal_draw_picker(mut s, mut v, pal),
+        .None => {}
+    }
+}
+
+/// The placeholder shown in a modal's text field, from what the modal is for.
+priv fn modal_placeholder(purpose: Purpose) -> str {
+    match purpose {
+        .Describe => "Subject",
+        .Revset => "Revset",
+        .BookmarkCreate => "Name",
+        .BookmarkRename => "",
+        .BookmarkFilter => "Filter",
+        .Palette => "Search",
+        .PrBookmark => ""
+        .RecentRepos => "Search",
+        _ => "",
+    }
+}
+
+/// Whether the modal's input is multi-line. `TextInputState` keeps its multi-line flag private,
+/// so use the purpose commit descriptions use, or text that already has a line break.
+priv fn modal_input_multiline(s: State) -> bool {
+    if s.modal.purpose == Purpose.Describe { return true }
+    let text = s.modal.input.text()
+    text.contains("\n") || text.contains("\r")
+}
+
+priv fn modal_newline_key(ev: terminal.Event) -> bool {
+    if key_matches("ctrl+j,alt+enter", ev) { return true }
+    let terminal.Event.Key { code, mods, .. } = ev else { return false }
+    code == 10 && (mods & terminal.MOD_CTRL) != 0
+}
+
+/// The options for a modal text field: full width, panel background, visible cursor.
+priv fn modal_field_options(pal: Palette, height: u16) -> tui.TextInputOptions {
+    tui.TextInputOptions {
+        width: .Fill,
+        height: .fixed(height),
+        foreground: pal.text,
+        background: pal.background,
+        placeholder_color: pal.text_muted,
+    }
+}
+
+/// The same field options with an explicit placeholder color, for the OpenTUI default
+/// placeholder grey the Describe modal's plain textarea inherits.
+priv fn modal_field_options_ph(pal: Palette, height: u16, placeholder_color: tui.Color) -> tui.TextInputOptions {
+    tui.TextInputOptions {
+        width: .Fill,
+        height: .fixed(height),
+        foreground: pal.text,
+        background: pal.background,
+        placeholder_color,
+    }
+}
+
+/// Copies `t` with only the attributes the TypeScript `AnsiText` keeps (none), or all bold
+/// for a working-copy picker line, whose TypeScript renderer wraps the line in bold.
+priv fn modal_text_attrs(t: Text, all_bold: bool) -> Text {
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let attrs: u16 = if all_bold { ui.tokens.ATTR_BOLD } else { 0u16 }
+        spans.push(Span { off: sp.off, len: sp.len, fg: sp.fg, bg: sp.bg, attrs })
+    }
+    Text { s: t.s.clone(), spans }
+}
+
+/// A note above a modal's field or list.
+priv fn modal_draw_body(pal: Palette, body: str, mut v: tui.View<Msg>) {
+    if !body.is_empty() {
+        v.text_untrusted(body, tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text_muted,
+            background: pal.background,
+            wrap: true,
+        })
+    }
+}
+
+priv fn modal_draw_confirm(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let hints: Vec<Hint> = [hint("y", "confirm"), hint("n", "cancel")]
+    if purpose == Purpose.Undo || purpose == Purpose.Redo || purpose == Purpose.OpRestore {
+        let w = modal_width(cols, 90, 90)
+        let lines: Vec<Text> = []
+        if purpose == Purpose.OpRestore {
+            let want_id = if subject.len() > 0 { subject[0].clone() } else { "" }
+            for i in 0..s.ops.len() {
+                if s.ops[i].id == want_id {
+                    lines = s.ops[i].lines.clone()
+                    break
+                }
+            }
+            if lines.len() == 0 && s.op_sel < s.ops.len() { lines = s.ops[s.op_sel].lines.clone() }
+        } else if s.ops.len() > 0 {
+            lines = s.ops[0].lines.clone()
+        }
+        let trailing_blank = purpose == Purpose.Undo || purpose == Purpose.Redo
+        let body_rows: u64 = if lines.len() > 0 {
+            if trailing_blank { lines.len() + 1 } else { lines.len() }
+        } else {
+            1
+        }
+        let height = (body_rows + 6).to_u16()
+        let clip_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+        kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+            for i in 0..lines.len() {
+                let shown = modal_clip_text(modal_text_attrs(lines[i].clone(), false), clip_w)
+                kit_text_row(mut v, shown, tui.TextOptions {
+                    width: .Fill,
+                    foreground: pal.text,
+                    background: pal.background,
+                })
+            }
+            if trailing_blank || lines.len() == 0 { modal_blank(mut v, pal) }
+        }
+        return
+    }
+    let max_w: u16 = if purpose == Purpose.BookmarkResetOrigin {
+        64
+    } else if purpose == Purpose.DiscardFile {
+        80
+    } else {
+        48
+    }
+    let w = modal_width(cols, 90, max_w)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let segs = modal_confirm_segs(purpose, title, subject)
+    let show_body = !body.is_empty() && purpose != Purpose.BookmarkForget
+    let seg_text = modal_segs_text(segs)
+    let seg_rows: u64 = if purpose == Purpose.BookmarkForget { 2 } else { modal_wrap_rows(seg_text, inner_w) }
+    let body_rows: u64 = if show_body { modal_wrap_rows(body, inner_w) } else { 0 }
+    let height = (seg_rows + body_rows + 4).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        if purpose == Purpose.BookmarkForget {
+            modal_draw_segs_wrap(mut v, pal, segs)
+        } else {
+            modal_draw_segs(mut v, pal, segs)
+        }
+        if show_body {
+            v.text_untrusted(body, tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+                wrap: true,
+            })
+        }
+    }
+}
+
+priv fn modal_describe_placeholder(purpose: Purpose, s: State) -> str {
+    if purpose == Purpose.BookmarkCreate {
+        if s.commits.len() == 0 { return "Name" }
+        if s.modal.sel < s.commits.len() {
+            let rev = s.commits[s.modal.sel].rev()
+            if rev.len() >= 8 { return "push-${rev[0..8]}" }
+            if !rev.is_empty() { return "push-${rev}" }
+        }
+        return "push-bookmark"
+    }
+    if purpose == Purpose.BookmarkRename { return "" }
+    modal_placeholder(purpose)
+}
+
+priv fn modal_draw_input(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    if purpose == Purpose.Describe {
+        let w = modal_width(cols, 90, 64)
+        let hints: Vec<Hint> = [hint("tab", "next field"), hint("enter", "save")]
+        let placeholder = tui.Color.hex(0x666666)
+        let subject_opts = modal_field_options_ph(pal, 1, placeholder)
+        let body_opts = modal_field_options_ph(pal, 8, placeholder)
+        let count = s.modal.input.text().len()
+        let segs = modal_title_segs(purpose, title, subject)
+        kit_modal(mut v, pal, "modal", "", w, 16u16, hints) { mut v =>
+            modal_draw_segs(mut v, pal, segs)
+            modal_blank(mut v, pal)
+            v.row(tui.Box { width: .Fill, height: .fixed(1), background: pal.background }) { mut v =>
+                tui.text_input(mut v, "modal-input", mut s.modal.input, "Subject", subject_opts)
+                v.text(" ${count}", tui.TextOptions {
+                    width: .fixed(5),
+                    foreground: pal.text_muted,
+                    background: pal.background,
+                })
+            }
+            modal_blank(mut v, pal)
+            tui.text_input(mut v, "modal-input-body", mut s.modal.input2, "Body", body_opts)
+        }
+        return
+    }
+    let w = modal_width(cols, 90, 90)
+    let hints: Vec<Hint> = if purpose == Purpose.BookmarkCreate {
+        [hint("tab", "next field"), hint("enter", "save")]
+    } else if purpose == Purpose.BookmarkRename {
+        [hint("enter", "save")]
+    } else if purpose == Purpose.PrBookmark {
+        [hint("enter", "continue")]
+    } else {
+        [hint("enter", "save"), hint("esc", "cancel")]
+    }
+    let field_opts = modal_field_options(pal, 1)
+    let placeholder = modal_describe_placeholder(purpose, s)
+    let segs = modal_title_segs(purpose, title, subject)
+    let has_title_action = purpose == Purpose.BookmarkRename
+    let title_plain = if has_title_action { "" } else { title.clone() }
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let body_rows: u64 = if !body.is_empty() && purpose != Purpose.BookmarkCreate {
+        modal_wrap_rows(body, inner_w)
+    } else {
+        0
+    }
+    let title_rows: u64 = if title_plain.is_empty() { 0 } else { 2 }
+    let error_rows: u64 = if !s.modal.error.is_empty() { 2 } else { 0 }
+    let content_rows: u64 = (if has_title_action { 2 } else { 0 })
+        + (if body_rows > 0 { body_rows + 1 } else { 0 })
+        + 1
+        + error_rows
+        + (if purpose == Purpose.BookmarkCreate { 11 } else { 0 })
+    let hint_rows: u64 = if hints.len() > 0 { 2 } else { 0 }
+    let height = (2 + title_rows + content_rows + hint_rows).to_u16()
+    kit_modal(mut v, pal, "modal", title_plain, w, height, hints) { mut v =>
+        if has_title_action {
+            modal_draw_segs(mut v, pal, segs)
+            modal_blank(mut v, pal)
+        }
+        if !body.is_empty() && purpose != Purpose.BookmarkCreate {
+            modal_draw_body(pal, body, mut v)
+            modal_blank(mut v, pal)
+        }
+        if purpose == Purpose.BookmarkCreate && s.modal.field == 1 {
+            // The picker has focus: the name field is blurred, so no cursor is drawn.
+            let typed = s.modal.input.text()
+            if typed.is_empty() {
+                v.text_untrusted(placeholder.clone(), tui.TextOptions {
+                    width: .Fill,
+                    foreground: pal.text_muted,
+                    background: pal.background,
+                })
+            } else {
+                v.text_untrusted(typed, tui.TextOptions {
+                    width: .Fill,
+                    foreground: pal.text,
+                    background: pal.background,
+                })
+            }
+        } else {
+            tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, field_opts)
+        }
+        if !s.modal.error.is_empty() {
+            modal_blank(mut v, pal)
+            v.text_untrusted(s.modal.error.clone(), tui.TextOptions {
+                width: .Fill,
+                foreground: pal.error,
+                background: pal.background,
+            })
+        }
+        if purpose == Purpose.BookmarkCreate {
+            modal_blank(mut v, pal)
+            modal_draw_commit_picker(mut v, s, pal, 10)
+        }
+    }
+}
+
+/// Draws a menu row's left command text, split into the muted command name and its argument.
+priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, pal: Palette, bg: tui.Color) {
+    let prefix = ""
+    let suffix = ""
+    if purpose == Purpose.NewMenu {
+        prefix = "jj new"
+        let d = item.detail.clone()
+        if d.starts_with("jj new -A") {
+            suffix = " --after"
+        } else if d.starts_with("jj new -B") {
+            suffix = " --before"
+        } else if d.starts_with("jj new ") {
+            let tail = modal_tail(d, 7)
+            if tail == "trunk()" {
+                suffix = " trunk()"
+            } else {
+                suffix = tail
+            }
+        }
+    } else if purpose == Purpose.FetchMenu {
+        prefix = "jj git fetch "
+        suffix = item.detail.clone()
+    } else if purpose == Purpose.PushMenu {
+        prefix = "jj git push "
+        let d = item.detail.clone()
+        if d.starts_with("-c ") {
+            suffix = "--change ${modal_tail(d, 3)}"
+        } else {
+            suffix = d
+        }
+    } else {
+        suffix = item.label.clone()
+    }
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: bg }) { mut v =>
+        if !prefix.is_empty() { v.span(prefix, tui.Style { foreground: pal.text_muted, background: bg }) }
+        if !suffix.is_empty() { v.span(suffix, tui.Style { foreground: pal.text, background: bg }) }
+    }
+}
+
+priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 48)
+    let hints: Vec<Hint> = if purpose == Purpose.NewMenu {
+        [hint("enter", "run"), hint("enter", "select")]
+    } else {
+        [hint("enter", "select")]
+    }
+    let segs = modal_title_segs(purpose, title, subject)
+    let item_count = s.modal.items.len()
+    let body_rows = if item_count > 8 { item_count } else { 8 }
+    let height = (body_rows + 6).to_u16()
+    let sel = s.modal.sel
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        for i in 0..body_rows {
+            if i < item_count {
+                let selected = i == sel
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let item = s.modal.items[i].clone()
+                let key = item.key.clone()
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: bg,
+                }) { mut v =>
+                    modal_menu_left(purpose, item, mut v, pal, bg)
+                    if !key.is_empty() {
+                        v.text_untrusted(key, tui.TextOptions {
+                            foreground: pal.brand,
+                            background: bg,
+                        })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: i })
+            } else {
+                modal_blank(mut v, pal)
+            }
+        }
+    }
+}
+
+priv fn modal_palette_group(ctx: Ctx, act: Act) -> u64 {
+    match act {
+        .NextTab => 5,
+        .PrevTab => 5,
+        _ => match ctx {
+            .Revisions => 0,
+            .Files => 1,
+            .Bookmarks => 2,
+            .Oplog => 3,
+            .Detail => 4,
+            .CommandLog => 4,
+            .Global => match act {
+                .FocusNext => 5,
+                .FocusPrev => 5,
+                .FocusLog => 5,
+                .FocusBookmarks => 5,
+                .FocusDetail => 5,
+                .FocusCommandLog => 5,
+                .GitFetch => 6,
+                .GitFetchMenu => 6,
+                .GitPush => 6,
+                .GitPushMenu => 6,
+                _ => 7,
+            },
+        },
+    }
+}
+
+priv fn modal_palette_group_label(g: u64) -> str {
+    if g == 0 { "Revisions" }
+    else if g == 1 { "Files" }
+    else if g == 2 { "Bookmarks" }
+    else if g == 3 { "Oplog" }
+    else if g == 4 { "Detail" }
+    else if g == 5 { "Navigation" }
+    else if g == 6 { "Repository" }
+    else if g == 7 { "Application" }
+    else { "Unavailable" }
+}
+
+priv fn modal_palette_nav_rank(act: Act) -> u64 {
+    match act {
+        .FocusNext => 0,
+        .FocusPrev => 1,
+        .FocusLog => 2,
+        .FocusBookmarks => 3,
+        .FocusDetail => 4,
+        .FocusCommandLog => 5,
+        .NextTab => 6,
+        .PrevTab => 7,
+        _ => 8,
+    }
+}
+
+/// The palette's item indices in display order: active groups in group order with commands in
+/// table order, then every command whose context is inactive under Unavailable.
+/// Navigation entries follow the TypeScript palette's order (panel focus, then tabs).
+priv fn modal_palette_match_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all = s.commands()
+    for g in 0..8 {
+        let group: Vec<u64> = []
+        for i in 0..s.modal.items.len() {
+            if s.modal.items[i].unavailable { continue }
+            let code = s.modal.items[i].code.to_u64()
+            if code < all.len() {
+                let c = all[code]
+                if modal_palette_group(c.ctx, c.act) == g { group.push(i) }
+            } else if g == 7 {
+                group.push(i)
+            }
+        }
+        if g == 5 && group.len() > 1 {
+            let used: Vec<u64> = []
+            while used.len() < group.len() {
+                let best_pos: u64 = 0
+                let best_rank: u64 = 999
+                for j in 0..group.len() {
+                    if used.contains(j) { continue }
+                    let item_idx = group[j]
+                    let code = s.modal.items[item_idx].code.to_u64()
+                    let rank = if code < all.len() { modal_palette_nav_rank(all[code].act) } else { 8 }
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_pos = j
+                    }
+                }
+                used.push(best_pos)
+                out.push(group[best_pos])
+            }
+        } else {
+            for idx in group { out.push(idx) }
+        }
+    }
+    for og in 0..8 {
+        for i in 0..s.modal.items.len() {
+            if !s.modal.items[i].unavailable { continue }
+            let code = s.modal.items[i].code.to_u64()
+            let group = if code < all.len() {
+                let c = all[code]
+                modal_palette_group(c.ctx, c.act)
+            } else {
+                7
+            }
+            if group == og { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The display rows of the palette for the current filter.
+priv fn modal_palette_rows(s: State) -> Vec<modal_Row> {
+    let rows: Vec<modal_Row> = []
+    let all = s.commands()
+    let matches = s.modal.matches.clone()
+    let last_group: i64 = -1
+    for pos in 0..matches.len() {
+        let idx = matches[pos]
+        if idx >= s.modal.items.len() { continue }
+        let item = s.modal.items[idx].clone()
+        let code = item.code.to_u64()
+        let g: u64 = if item.unavailable {
+            8
+        } else if code < all.len() {
+            let c = all[code]
+            modal_palette_group(c.ctx, c.act)
+        } else {
+            7
+        }
+        if g.to_i64() != last_group {
+            if last_group >= 0 {
+                rows.push(modal_Row { kind: 2, text: "", match_pos: 0, item_index: 0 })
+            }
+            rows.push(modal_Row {
+                kind: 0,
+                text: modal_palette_group_label(g),
+                match_pos: 0,
+                item_index: 0,
+            })
+            last_group = g.to_i64()
+        }
+        rows.push(modal_Row {
+            kind: 1,
+            text: modal_capitalize(item.label),
+            match_pos: pos,
+            item_index: idx,
+        })
+    }
+    if matches.len() > 0 {
+        rows.push(modal_Row { kind: 2, text: "", match_pos: 0, item_index: 0 })
+    }
+    rows
+}
+
+priv fn modal_palette_height(rows_screen: u16) -> u16 {
+    let r = if rows_screen > 6 { rows_screen - 6 } else { 0 }
+    let m = if r < 12 { 12 } else if r > 30 { 30 } else { r }
+    m
+}
+
+priv fn modal_palette_list_height(s: State) -> u64 {
+    let rows = if s.layout.rows > 0 { s.layout.rows } else { 36 }
+    let ph = modal_palette_height(rows)
+    if ph > 2 { (ph - 2).to_u64() } else { 0 }
+}
+
+priv fn modal_palette_fix_scroll(mut s: State, list_h: u64) {
+    if list_h == 0 { return }
+    let rows = modal_palette_rows(s)
+    let row_pos: u64 = 0
+    let found = for i in 0..rows.len() {
+        if rows[i].kind == 1 && rows[i].match_pos == s.modal.sel {
+            row_pos = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found { return }
+    let top = s.modal.top
+    let margin: u64 = 2
+    if row_pos < top + margin {
+        s.modal.top = if row_pos > margin { row_pos - margin } else { 0 }
+    } else if row_pos + margin >= top + list_h {
+        let want = row_pos + margin + 1
+        s.modal.top = if want > list_h { want - list_h } else { 0 }
+    }
+}
+
+priv fn modal_draw_palette(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let cols = v.width()
+    let w = std.num.min<u16>(56, cols)
+    let rows_screen = v.height()
+    let palette_h = modal_palette_height(rows_screen)
+    let list_h: u64 = if palette_h > 2 { (palette_h - 2).to_u64() } else { 0 }
+    let input_opts = modal_field_options(pal, 1)
+    let rows = modal_palette_rows(s)
+    let top = s.modal.top
+    let hints: Vec<Hint> = []
+    let height = palette_h + 4u16
+    kit_modal_padded(mut v, pal, "modal", "", w, height, 1u8, hints) { mut v =>
+        modal_draw_plain_title(mut v, pal, title, 2)
+        v.row(tui.Box {
+            width: .Fill,
+            height: .fixed(1),
+            background: pal.background,
+            padding: tui.Insets { left: 2, right: 2 },
+        }) { mut v =>
+            tui.text_input(mut v, "modal-input", mut s.modal.input, "Search", input_opts)
+        }
+        modal_blank(mut v, pal)
+        let end = std.num.min<u64>(rows.len(), top + list_h)
+        for r in top..end {
+            let row = rows[r]
+            if row.kind == 0 {
+                v.row(tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: pal.background,
+                    padding: tui.Insets { left: 2, right: 2 },
+                }) { mut v =>
+                    v.text(row.text, tui.TextOptions {
+                        width: .Fill,
+                        foreground: pal.brand,
+                        background: pal.background,
+                    })
+                }
+            } else if row.kind == 1 {
+                let item = s.modal.items[row.item_index].clone()
+                let unavailable = item.unavailable
+                let selected = row.match_pos == s.modal.sel && !unavailable
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let fg = if selected { pal.selection_text } else if unavailable { pal.text_muted } else { pal.text }
+                let key_fg = if selected { pal.selection_text } else { pal.text_muted }
+                let key = item.key.clone()
+                let pos = row.match_pos
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: bg,
+                    padding: tui.Insets { left: 2, right: 2 },
+                }) { mut v =>
+                    v.text_untrusted(row.text, tui.TextOptions {
+                        width: .Fill,
+                        foreground: fg,
+                        background: bg,
+                    })
+                    if !key.is_empty() {
+                        v.text_untrusted(key, tui.TextOptions {
+                            foreground: key_fg,
+                            background: bg,
+                        })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: pos })
+            } else {
+                modal_blank(mut v, pal)
+            }
+        }
+        let row_count = end - top
+        for _ in row_count..list_h { modal_blank(mut v, pal) }
+    }
+}
+
+priv fn modal_recent_body_height(items: u64) -> u64 {
+    let n = if items == 0 { 2 } else { items + 2 }
+    if n > 12 { 12 } else { n }
+}
+
+priv fn modal_draw_recent(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let hints: Vec<Hint> = [hint("1-9 / enter", "open")]
+    let item_count = s.modal.items.len()
+    let body_h = modal_recent_body_height(item_count)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let sel = s.modal.sel
+    let top = s.modal.top
+    let matches = s.modal.matches.clone()
+    let height = (body_h + 6).to_u16()
+    kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+        if matches.len() == 0 {
+            v.text("No recent repositories", tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+            })
+            let used: u64 = 1
+            for _ in used..body_h { modal_blank(mut v, pal) }
+        } else {
+            let used: u64 = 0
+            let k = top
+            while k < matches.len() && used < body_h {
+                let idx = matches[k]
+                if idx >= s.modal.items.len() { break }
+                let item = s.modal.items[idx].clone()
+                let selected = k == sel
+                let num = "${k + 1}. "
+                let label = item.label.clone()
+                let detail = item.detail.clone()
+                let num_w = num.str_width()
+                let label_w = label.str_width()
+                let left_w = num_w + label_w
+                let detail_w = detail.str_width()
+                let want_h: u64 = if left_w + detail_w > inner_w { 2 } else { 1 }
+                let room = body_h - used
+                let h = if want_h > room { room } else { want_h }
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let num_fg = if selected { pal.brand } else { pal.text_muted }
+                let path_fg = if selected { pal.text } else { pal.text_muted }
+                let detail_start: u64 = if detail_w < inner_w { inner_w - detail_w } else { 0 }
+                let left = "${num}${label}"
+                let kk = k
+                v.col_keyed("modal-recent", tui.Box {
+                    width: .Fill,
+                    height: .fixed(h.to_u16()),
+                    background: bg,
+                }) { mut v =>
+                    v.rich(tui.TextOptions { width: .Fill, foreground: path_fg, background: bg }) { mut v =>
+                        if detail_w >= inner_w && detail_w > 0 {
+                            v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                        } else if left_w <= detail_start {
+                            v.span(num.clone(), tui.Style { foreground: num_fg, background: bg })
+                            v.span(label.clone(), tui.Style { foreground: path_fg, background: bg })
+                            let gap = detail_start - left_w
+                            if gap > 0 {
+                                let pad = ""
+                                for _ in 0..gap { pad.push(" ") }
+                                v.span(pad, tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                            if !detail.is_empty() {
+                                v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                        } else {
+                            let shown: str = if detail_start >= left.len() {
+                                left.clone()
+                            } else {
+                                let cut: view str = left[0..detail_start]
+                                cut.to_owned()
+                            }
+                            if detail_start <= num_w {
+                                v.span(shown.clone(), tui.Style { foreground: num_fg, background: bg })
+                            } else {
+                                v.span(num.clone(), tui.Style { foreground: num_fg, background: bg })
+                                let rest_start: u64 = num_w
+                                let cut: view str = shown[rest_start..]
+                                v.span(cut.to_owned(), tui.Style { foreground: path_fg, background: bg })
+                            }
+                            if !detail.is_empty() {
+                                v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                        }
+                    }
+                    if h > 1 {
+                        v.text(" ", tui.TextOptions { width: .Fill, background: bg })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: kk })
+                used += h
+                k += 1
+            }
+            for _ in used..body_h { modal_blank(mut v, pal) }
+        }
+    }
+}
+
+priv fn modal_bookmark_default_name(s: State) -> str {
+    if s.modal.subject.len() > 0 {
+        let rev = s.modal.subject[0].clone()
+        if rev.len() >= 8 { return "push-${rev[0..8]}" }
+        if !rev.is_empty() { return "push-${rev}" }
+    }
+    "push-bookmark"
+}
+
+priv fn modal_bookmark_selected(s: State) -> Option<MenuItem> {
+    if s.modal.sel < s.modal.matches.len() {
+        let idx = s.modal.matches[s.modal.sel]
+        if idx < s.modal.items.len() {
+            let item = s.modal.items[idx].clone()
+            if item.code == 0 { return .Some(item) }
+        }
+    }
+    .None
+}
+
+priv fn modal_bookmark_placeholder(s: State) -> str {
+    match modal_bookmark_selected(s) {
+        .Some(item) => item.label.clone(),
+        .None => modal_bookmark_default_name(s),
+    }
+}
+
+priv fn modal_draw_set_bookmark(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let hints: Vec<Hint> = [hint("enter", "confirm")]
+    let segs = modal_title_segs(Purpose.BookmarkSet, title, subject)
+    let input_opts = modal_field_options(pal, 1)
+    let placeholder = modal_bookmark_placeholder(s)
+    let query = s.modal.input.text().trim().clone()
+    let create_name = if query.is_empty() { modal_bookmark_default_name(s) } else { query.clone() }
+    let matches = s.modal.matches.clone()
+    let items_len = s.modal.items.len()
+    let sel = s.modal.sel
+    let top = s.modal.top
+    let list_h: u64 = 10
+    let error_rows: u64 = if !s.modal.error.is_empty() { 2 } else { 0 }
+    let height = (18 + error_rows).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, input_opts)
+        modal_blank(mut v, pal)
+        if matches.len() == 0 && query.is_empty() && items_len == 0 {
+            v.text("Type to create a bookmark", tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+            })
+            for _ in 1..list_h { modal_blank(mut v, pal) }
+        } else {
+            let end = std.num.min<u64>(matches.len(), top + list_h)
+            for k in top..end {
+                let idx = matches[k]
+                let selected = k == sel
+                if idx >= items_len {
+                    let bg = if selected { pal.selection_background } else { pal.background }
+                    let text = "+ Create \"${create_name}\""
+                    let kk = k
+                    v.row_keyed("modal-item", tui.Box {
+                        width: .Fill,
+                        height: .fixed(1),
+                        background: bg,
+                    }) { mut v =>
+                        v.text_untrusted(text.clone(), tui.TextOptions {
+                            width: .Fill,
+                            foreground: pal.text_muted,
+                            background: bg,
+                        })
+                    }
+                    v.on_click(Msg.PickModalItem { index: kk })
+                } else {
+                    let item = s.modal.items[idx].clone()
+                    let name = item.label.clone()
+                    let short = item.key.clone()
+                    let desc = item.detail.clone()
+                    let bg = if selected { pal.selection_background } else { pal.background }
+                    let kk = k
+                    if item.code == 1 {
+                        let text = "${name} ${short}"
+                        v.row_keyed("modal-item", tui.Box {
+                            width: .Fill,
+                            height: .fixed(1),
+                            background: pal.background,
+                        }) { mut v =>
+                            v.text_untrusted(text.clone(), tui.TextOptions {
+                                width: .Fill,
+                                foreground: pal.text_muted,
+                                background: pal.background,
+                            })
+                        }
+                    } else {
+                        v.row_keyed("modal-item", tui.Box {
+                            width: .Fill,
+                            height: .fixed(1),
+                            background: bg,
+                        }) { mut v =>
+                            v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: bg }) { mut v =>
+                                v.span(name, tui.Style { foreground: pal.brand, background: bg })
+                                if !short.is_empty() {
+                                    v.span(" ", tui.Style { foreground: pal.text, background: bg })
+                                    v.span(short, tui.Style { foreground: pal.text_muted, background: bg })
+                                }
+                                if !desc.is_empty() {
+                                    v.span(" ", tui.Style { foreground: pal.text, background: bg })
+                                    v.span(desc, tui.Style { foreground: pal.text, background: bg })
+                                }
+                            }
+                        }
+                        v.on_click(Msg.PickModalItem { index: kk })
+                    }
+                }
+            }
+            let row_count = end - top
+            for _ in row_count..list_h { modal_blank(mut v, pal) }
+        }
+        if !s.modal.error.is_empty() {
+            modal_blank(mut v, pal)
+            v.text_untrusted(s.modal.error.clone(), tui.TextOptions {
+                width: .Fill,
+                foreground: pal.error,
+                background: pal.background,
+            })
+        }
+    }
+}
+
+priv fn modal_draw_choose(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let purpose = s.modal.purpose
+    if purpose == Purpose.Palette {
+        modal_draw_palette(mut s, mut v, pal)
+        return
+    }
+    if purpose == Purpose.RecentRepos {
+        modal_draw_recent(mut s, mut v, pal)
+        return
+    }
+    if purpose == Purpose.BookmarkSet {
+        modal_draw_set_bookmark(mut s, mut v, pal)
+        return
+    }
+    // Generic chooser, used by tests and unassigned callers.
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let placeholder = modal_placeholder(purpose)
+    let hints: Vec<Hint> = [hint("enter", "select"), hint("esc", "cancel")]
+    let options = modal_field_options(pal, 1)
+    let sel = s.modal.sel
+    let total = s.modal.matches.len()
+    let top = kit_window(sel, s.modal.top, total, 12)
+    let selection_bg = pal.selection_background
+    let selection_fg = pal.selection_text
+    let text_fg = pal.text
+    let muted = pal.text_muted
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let body_rows: u64 = if !body.is_empty() { 1 + modal_wrap_rows(body, inner_w) } else { 0 }
+    let shown_rows: u64 = if total == 0 { 1 } else if total > 12 { 12 } else { total }
+    let title_rows: u64 = if title.is_empty() { 0 } else { 2 }
+    let height = (2 + title_rows + body_rows + 1 + 1 + shown_rows + 2).to_u16()
+    kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        if !body.is_empty() { modal_blank(mut v, pal) }
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, options)
+        if total == 0 {
+            modal_blank(mut v, pal)
+            v.text("No matches", tui.TextOptions {
+                width: .Fill,
+                foreground: muted,
+                background: pal.background,
+            })
+        } else {
+            modal_blank(mut v, pal)
+            let end = std.num.min<u64>(total, top + 12)
+            for k in top..end {
+                let item_index = s.modal.matches[k]
+                if item_index >= s.modal.items.len() { continue }
+                let selected = k == sel
+                let bg = if selected { selection_bg } else { pal.background }
+                let fg = if selected { selection_fg } else { text_fg }
+                let label = s.modal.items[item_index].label.clone()
+                let detail = s.modal.items[item_index].detail.clone()
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    gap: 1,
+                    background: bg,
+                }) { mut v =>
+                    v.text_untrusted(label, tui.TextOptions { width: .Fill, foreground: fg, background: bg })
+                    if !detail.is_empty() {
+                        v.text_untrusted(detail, tui.TextOptions { foreground: muted, background: bg, dim: true })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: k })
+            }
+        }
+    }
+}
+
+priv fn modal_commit_line_count(commits: Vec<Commit>) -> u64 {
+    let total: u64 = 0
+    for c in commits {
+        if c.lines.len() == 0 { total += 1 } else { total += c.lines.len() }
+    }
+    total
+}
+
+/// Scrolls the revision picker to keep the selected commit visible with the two-row margin,
+/// like the TypeScript selectable list.
+priv fn modal_picker_scrolled(mut s: State, height: u64) {
+    if s.modal.sel >= s.commits.len() { return }
+    let offset: u64 = 0
+    for i in 0..s.modal.sel {
+        let n = s.commits[i].lines.len()
+        offset += if n == 0 { 1 } else { n }
+    }
+    let n = s.commits[s.modal.sel].lines.len()
+    let size = if n == 0 { 1 } else { n }
+    let item_end = offset + size - 1
+    let cur = s.modal.top
+    let margin: u64 = 2
+    let visible_end = cur + height - 1
+    let safe_start = cur + margin
+    let safe_end = visible_end - margin
+    let mut_next = cur
+    if offset < safe_start {
+        mut_next = if offset > margin { offset - margin } else { 0 }
+    } else if item_end > safe_end {
+        let want = item_end + margin + 1
+        mut_next = if want > height { want - height } else { 0 }
+    }
+    let total = modal_commit_line_count(s.commits)
+    let max_top = if total > height { total - height } else { 0 }
+    if mut_next > max_top { mut_next = max_top }
+    s.modal.top = mut_next
+}
+
+/// Draws `height` rows of the revision picker, keeping the selected commit in view.
+priv fn modal_draw_commit_picker(mut v: tui.View<Msg>, s: State, pal: Palette, height: u64) {
+    let total_commits = s.commits.len()
+    if total_commits == 0 {
+        v.text("No commits", tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text_muted,
+            background: pal.background,
+        })
+        for _ in 1..height { modal_blank(mut v, pal) }
+        return
+    }
+    let sel = if s.modal.sel < total_commits { s.modal.sel } else { total_commits - 1 }
+    let sel_start: u64 = 0
+    for i in 0..sel {
+        let n = s.commits[i].lines.len()
+        sel_start += if n == 0 { 1 } else { n }
+    }
+    let total_lines = modal_commit_line_count(s.commits)
+    let max_top = if total_lines > height { total_lines - height } else { 0 }
+    let view_start = if s.modal.top > max_top { max_top } else { s.modal.top }
+    let used: u64 = 0
+    // Compute the global line offset of each commit and draw the visible window.
+    let base: u64 = 0
+    for i in 0..total_commits {
+        let commit = s.commits[i].clone()
+        let n = if commit.lines.len() == 0 { 1 } else { commit.lines.len() }
+        let start = base
+        let end = base + n
+        base = end
+        if end <= view_start { continue }
+        if start >= view_start + height { break }
+        let first_local = if view_start > start { view_start - start } else { 0 }
+        let last_local = std.num.min<u64>(n, view_start + height - start)
+        if first_local >= last_local { continue }
+        let selected = i == sel
+        let opts = if selected {
+            tui.TextOptions { width: .Fill, foreground: pal.selection_text, background: pal.selection_background }
+        } else {
+            tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background }
+        }
+        let count = last_local - first_local
+        v.indexed(i) { mut v =>
+            v.col_keyed("modal-commit", tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                if commit.lines.len() == 0 {
+                    modal_blank(mut v, pal)
+                } else {
+                    let wc = commit.is_working_copy
+                    for l in first_local..last_local {
+                        kit_text_row(mut v, modal_text_attrs(commit.lines[l].clone(), wc), opts)
+                    }
+                }
+            }
+            v.on_click(Msg.PickModalItem { index: i })
+        }
+        used += count
+    }
+    if used < height {
+        for _ in used..height { modal_blank(mut v, pal) }
+    }
+}
+
+priv fn modal_picker_hints(s: State) -> Vec<Hint> {
+    let hints: Vec<Hint> = []
+    let purpose = s.modal.purpose
+    for j in 0..s.modal.items.len() {
+        let key = s.modal.items[j].key.clone()
+        let label = s.modal.items[j].label.clone()
+        let mapped = if purpose == Purpose.Squash {
+            if key == "u" { "destination message" }
+            else if key == "K" { "keep emptied" }
+            else if key == "i" { "interactive" }
+            else { label }
+        } else if purpose == Purpose.Rebase {
+            if key == "s" { "descendants" }
+            else if key == "b" { "branch" }
+            else if key == "e" { "skip emptied" }
+            else if key == "A" { "insert after" }
+            else if key == "B" { "insert before" }
+            else { label }
+        } else {
+            label
+        }
+        hints.push(hint(key, mapped))
+    }
+    let action = if purpose == Purpose.Squash {
+        "squash"
+    } else if purpose == Purpose.Rebase {
+        "rebase"
+    } else if purpose == Purpose.BookmarkMove {
+        "select"
+    } else {
+        "confirm"
+    }
+    hints.push(hint("enter", action))
+    hints
+}
+
+priv fn modal_draw_picker(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let picker_h: u64 = if purpose == Purpose.BookmarkMove { 12 } else { 18 }
+    let max_w: u16 = if purpose == Purpose.BookmarkMove { 90 } else { 100 }
+    let w = modal_width(cols, 90, max_w)
+    let hints = modal_picker_hints(s)
+    let segs = modal_title_segs(purpose, title, subject)
+    let height = (picker_h + 6).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        modal_draw_commit_picker(mut v, s, pal, picker_h)
+    }
+}
+
+/// Handles an event while a modal is open. True when the screen should be drawn again.
+/// `bytes` is the raw input the event came from, for pasted text.
+pub fn modal_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> bool {
+    if s.modal.kind == ModalKind.None { return false }
+    if key_matches("escape", ev) {
+        s.close_modal()
+        return true
+    }
+    if ev is terminal.Event.Paste { span } {
+        return modal_paste_event(mut s, span, bytes)
+    }
+    let .Key { kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    match s.modal.kind {
+        .Confirm => modal_event_confirm(mut s, ev),
+        .Input => modal_event_input(mut s, ev),
+        .Menu => modal_event_menu(mut s, ev),
+        .Choose => modal_event_choose(mut s, ev),
+        .Picker => modal_event_picker(mut s, ev),
+        .None => false,
+    }
+}
+
+priv fn modal_event_confirm(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("y,enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    if key_matches("n", ev) {
+        s.close_modal()
+        return true
+    }
+    false
+}
+
+priv fn modal_event_input(mut s: State, ev: terminal.Event) -> bool {
+    if s.modal.purpose == Purpose.Describe {
+        if key_matches("tab", ev) {
+            s.modal.field = if s.modal.field == 0 { 1 } else { 0 }
+            return true
+        }
+        if key_matches("enter", ev) {
+            modal_submit(mut s)
+            return true
+        }
+        if modal_newline_key(ev) {
+            if s.modal.field == 1 { return s.modal.input2.insert("\n") }
+            return false
+        }
+        let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+        let action = if s.modal.field == 1 {
+            s.modal.input2.handle_key(tui.KeyEvent { code, mods, kind })
+        } else {
+            s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+        }
+        match action {
+            .Submit => {
+                modal_submit(mut s)
+                true
+            }
+            .Cancel => {
+                s.close_modal()
+                true
+            }
+            .Changed => {
+                s.modal.error = ""
+                true
+            },
+            .None => true,
+        }
+    } else if s.modal.purpose == Purpose.BookmarkCreate {
+        if key_matches("tab", ev) {
+            s.modal.field = if s.modal.field == 0 { 1 } else { 0 }
+            return true
+        }
+        if s.modal.field == 1 {
+            if key_matches("j,down", ev) {
+                if s.modal.sel + 1 < s.commits.len() { s.modal.sel += 1 }
+                modal_picker_scrolled(mut s, 10)
+                return true
+            }
+            if key_matches("k,up", ev) {
+                if s.modal.sel > 0 { s.modal.sel -= 1 }
+                modal_picker_scrolled(mut s, 10)
+                return true
+            }
+            if key_matches("enter", ev) {
+                modal_submit(mut s)
+                return true
+            }
+            return true
+        }
+        let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+        let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+        match action {
+            .Submit => {
+                modal_submit(mut s)
+                true
+            }
+            .Cancel => {
+                s.close_modal()
+                true
+            }
+            .Changed => {
+                s.modal.error = ""
+                true
+            },
+            .None => true,
+        }
+    } else {
+        if modal_input_multiline(s) && modal_newline_key(ev) {
+            return s.modal.input.insert("\n")
+        }
+        let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+        let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+        match action {
+            .Submit => {
+                modal_submit(mut s)
+                true
+            }
+            .Cancel => {
+                s.close_modal()
+                true
+            }
+            .Changed => {
+                s.modal.error = ""
+                true
+            },
+            .None => true,
+        }
+    }
+}
+
+priv fn modal_event_menu(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("j,down", ev) {
+        if s.modal.sel + 1 < s.modal.items.len() { s.modal.sel += 1 }
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            s.modal.sel = i
+            modal_submit(mut s)
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        if s.modal.sel < s.modal.items.len() { modal_submit(mut s) }
+        return true
+    }
+    false
+}
+
+priv fn modal_event_choose(mut s: State, ev: terminal.Event) -> bool {
+    let purpose = s.modal.purpose
+    if purpose == Purpose.RecentRepos {
+        if key_matches("down,ctrl+n", ev) {
+            if s.modal.sel + 1 < s.modal.matches.len() { s.modal.sel += 1 }
+            return true
+        }
+        if key_matches("up,ctrl+p", ev) {
+            if s.modal.sel > 0 { s.modal.sel -= 1 }
+            return true
+        }
+        if ev is terminal.Event.Key { code, mods, .. } {
+            if mods == 0 && code >= '1' && code <= '9' {
+                let idx = (code - '1').to_u64()
+                if idx < s.modal.matches.len() {
+                    s.modal.sel = idx
+                    modal_submit(mut s)
+                }
+                return true
+            }
+        }
+        if key_matches("enter", ev) {
+            modal_submit(mut s)
+            return true
+        }
+        return false
+    }
+    if key_matches("down,ctrl+n", ev) {
+        if purpose == Purpose.BookmarkSet {
+            let n = s.modal.sel + 1
+            while n < s.modal.matches.len() {
+                let idx = s.modal.matches[n]
+                let selectable = idx >= s.modal.items.len() || s.modal.items[idx].code == 0
+                if selectable {
+                    s.modal.sel = n
+                    let list_h: u64 = 10
+                    s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+                    break
+                }
+                n += 1
+            }
+            return true
+        }
+        if s.modal.matches.len() > 0 {
+            if purpose == Purpose.Palette {
+                let active = modal_palette_active_count(s)
+                if active > 0 {
+                    if s.modal.sel + 1 >= active { s.modal.sel = 0 } else { s.modal.sel += 1 }
+                }
+            } else {
+                if s.modal.sel + 1 < s.modal.matches.len() { s.modal.sel += 1 }
+            }
+        }
+        if purpose == Purpose.Palette {
+            let list_h = modal_palette_list_height(s)
+            modal_palette_fix_scroll(mut s, list_h)
+        } else if purpose != Purpose.BookmarkSet {
+            let list_h: u64 = 12
+            s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+        }
+        return true
+    }
+    if key_matches("up,ctrl+p", ev) {
+        if purpose == Purpose.BookmarkSet {
+            if s.modal.sel > 0 {
+                let n = s.modal.sel
+                while n > 0 {
+                    n -= 1
+                    let idx = s.modal.matches[n]
+                    let selectable = idx >= s.modal.items.len() || s.modal.items[idx].code == 0
+                    if selectable {
+                        s.modal.sel = n
+                        let list_h: u64 = 10
+                        s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+                        break
+                    }
+                }
+            }
+            return true
+        }
+        if s.modal.matches.len() > 0 {
+            if purpose == Purpose.Palette {
+                let active = modal_palette_active_count(s)
+                if active > 0 {
+                    if s.modal.sel == 0 { s.modal.sel = active - 1 } else { s.modal.sel -= 1 }
+                }
+            } else if s.modal.sel > 0 {
+                s.modal.sel -= 1
+            }
+        }
+        if purpose == Purpose.Palette {
+            let list_h = modal_palette_list_height(s)
+            modal_palette_fix_scroll(mut s, list_h)
+        } else if purpose != Purpose.BookmarkSet {
+            let list_h: u64 = 12
+            s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+        }
+        return true
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+    match action {
+        .Submit => {
+            modal_submit(mut s)
+            true
+        }
+        .Cancel => {
+            s.close_modal()
+            true
+        }
+        .Changed => {
+            modal_refilter(mut s)
+            true
+        }
+        .None => true,
+    }
+}
+
+priv fn modal_event_picker(mut s: State, ev: terminal.Event) -> bool {
+    if s.modal.purpose == Purpose.BookmarkMove {
+        if key_matches("j,down", ev) {
+            let total = s.commits.len()
+            if s.modal.sel + 1 < total { s.modal.sel += 1 }
+            modal_picker_scrolled(mut s, 12)
+            return true
+        }
+        if key_matches("k,up", ev) {
+            if s.modal.sel > 0 { s.modal.sel -= 1 }
+            modal_picker_scrolled(mut s, 12)
+            return true
+        }
+        if key_matches("enter", ev) {
+            modal_submit(mut s)
+            return true
+        }
+        return false
+    }
+    if key_matches("j,down", ev) {
+        let total = s.commits.len()
+        if s.modal.sel + 1 < total { s.modal.sel += 1 }
+        modal_picker_scrolled(mut s, 18)
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        modal_picker_scrolled(mut s, 18)
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            let code = s.modal.items[i].code
+            s.modal.flags = s.modal.flags ^ code
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    false
+}
+
+/// Pastes the bytes `span` points at into the active filter or input.
+priv fn modal_paste_event(mut s: State, span: std.bytes.Span, bytes: [u8]) -> bool {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > bytes.len() || len > bytes.len() - off { return false }
+    let text = std.text.from_utf8_lossy(bytes[off..off + len])
+    match s.modal.kind {
+        .Input => {
+            if s.modal.purpose == Purpose.Describe && s.modal.field == 1 {
+                s.modal.input2.paste(text)
+            } else {
+                let changed = s.modal.input.paste(text)
+                if changed { s.modal.error = "" }
+                changed
+            }
+        },
+        .Choose => {
+            let changed = s.modal.input.paste(text)
+            if changed { s.modal.error = ""; modal_refilter(mut s) }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Number of selectable palette matches at the front of `matches`.
+priv fn modal_palette_active_count(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.modal.matches.len() {
+        let idx = s.modal.matches[i]
+        if idx < s.modal.items.len() && !s.modal.items[idx].unavailable { n += 1 }
+    }
+    n
+}
+
+/// Recomputes a `Choose` modal's matching item indices from its filter text, best score first,
+/// and puts the selection back at the top. The command palette keeps its group order instead.
+pub fn modal_refilter(mut s: State) {
+    let query = s.modal.input.text()
+    s.modal.error = ""
+    s.modal.matches.clear()
+    s.modal.sel = 0
+    s.modal.top = 0
+    if s.modal.purpose == Purpose.Palette {
+        let order = modal_palette_match_order(s)
+        let q = query.trim()
+        if q.is_empty() {
+            for idx in order { s.modal.matches.push(idx) }
+            return
+        }
+        for idx in order {
+            if idx < s.modal.items.len() {
+                let score = tui.fuzzy_score(q, s.modal.items[idx].label)
+                if score is .Some(v) { let _ = v; s.modal.matches.push(idx) }
+            }
+        }
+        return
+    }
+    if s.modal.purpose == Purpose.BookmarkSet {
+        let q = query.trim()
+        let items_len = s.modal.items.len()
+        // Bookmarks already on the target revision are shown first and cannot be picked.
+        for i in 0..items_len {
+            if s.modal.items[i].code == 1 { s.modal.matches.push(i) }
+        }
+        let bookmarks = false
+        let exact = false
+        if q.is_empty() {
+            for i in 0..items_len {
+                if s.modal.items[i].code == 0 {
+                    s.modal.matches.push(i)
+                    bookmarks = true
+                }
+            }
+        } else {
+            let ranked = Vec.with_capacity(items_len)
+            for i in 0..items_len {
+                if s.modal.items[i].code != 0 { continue }
+                if s.modal.items[i].label == q { exact = true }
+                let score = tui.fuzzy_score(q, s.modal.items[i].label)
+                if score is .Some(v) { ranked.push((v, i)) }
+            }
+            ranked.sort_by { a, b => b.0.cmp(a.0) }
+            for p in ranked { s.modal.matches.push(p.1) }
+        }
+        let show_create = if q.is_empty() { !bookmarks } else { !exact }
+        if show_create { s.modal.matches.push(items_len) }
+        let first: i64 = -1
+        for p in 0..s.modal.matches.len() {
+            let idx = s.modal.matches[p]
+            let selectable = idx >= items_len || s.modal.items[idx].code == 0
+            if selectable { first = p.to_i64(); break }
+        }
+        s.modal.sel = if first >= 0 { first.to_u64() } else { 0 }
+        return
+    }
+    if query.is_empty() {
+        for i in 0..s.modal.items.len() {
+            s.modal.matches.push(i)
+        }
+        return
+    }
+    let ranked = Vec.with_capacity(s.modal.items.len())
+    for i in 0..s.modal.items.len() {
+        let score = tui.fuzzy_score(query, s.modal.items[i].label)
+        if score is .Some(v) {
+            ranked.push((v, i))
+        }
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    for p in ranked {
+        s.modal.matches.push(p.1)
+    }
+}
+
+/// A click on row `index` of the open modal's list.
+pub fn modal_pick(mut s: State, index: u64) {
+    match s.modal.kind {
+        .Menu => {
+            if index < s.modal.items.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Choose => {
+            if index < s.modal.matches.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Picker => {
+            if index < s.commits.len() { s.modal.sel = index }
+        }
+        _ => {}
+    }
+}

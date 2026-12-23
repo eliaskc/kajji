@@ -1,0 +1,165 @@
+namespace kajji
+
+priv fn filter_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn filter_test_type(mut s: State, text: str) {
+    for i in 0..text.len() {
+        let ev = filter_test_key(text.byte(i).to_u32(), 0)
+        let _ = app_event(mut s, ev, b"")
+    }
+}
+
+priv fn filter_test_last_revset(s: State) -> str {
+    if s.outbox.len() == 0 { return "" }
+    let last = s.outbox[s.outbox.len() - 1]
+    match last {
+        .Log { revset, .. } => revset.clone(),
+        _ => "",
+    }
+}
+
+test "the revisions bar previews while typing, applies on enter and restores on escape" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    s.revset = "old"
+    perform(mut s, Act.Search)
+    assert filter_bar_is_open(s, Focus.Log)
+    assert s.modal.kind == ModalKind.None
+    assert s.filter_input.text() == "old"
+    assert s.outbox.len() == 0
+
+    // Clearing the field previews the intermediate revsets and then the previous one.
+    for _i in 0..3 {
+        let _ = app_event(mut s, filter_test_key(terminal.KEY_BACKSPACE, 0), b"")
+    }
+    assert s.filter_input.text().is_empty()
+    assert s.revset == "old"
+    assert filter_test_last_revset(s) == "old"
+    s.outbox.clear()
+
+    // Typing previews each revset through the log request.
+    filter_test_type(mut s, "mine()")
+    assert s.filter_input.text() == "mine()"
+    assert s.revset == "mine()"
+    assert s.outbox.len() == 6
+    assert filter_test_last_revset(s) == "mine()"
+    assert s.log_loading
+
+    // Escape closes the bar and asks for the previous revset again.
+    s.outbox.clear()
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert !filter_bar_is_open(s, Focus.Log)
+    assert s.filter_input.text().is_empty()
+    assert s.revset == "old"
+    assert s.outbox.len() == 1
+    assert filter_test_last_revset(s) == "old"
+
+    // Enter trims and commits the typed revset.
+    perform(mut s, Act.Search)
+    s.filter_input.set_text(" main ")
+    s.outbox.clear()
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_ENTER, 0), b"")
+    assert !filter_bar_is_open(s, Focus.Log)
+    assert s.revset == "main"
+    assert s.outbox.len() == 1
+    assert filter_test_last_revset(s) == "main"
+
+    // Enter on an empty field clears the filter.
+    perform(mut s, Act.Search)
+    assert s.filter_input.text() == "main"
+    s.filter_input.set_text("  ")
+    s.outbox.clear()
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.revset.is_empty()
+    assert filter_test_last_revset(s) == ""
+}
+
+test "a paste goes into the revisions bar" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    perform(mut s, Act.Search)
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 6 } }
+    let _ = app_event(mut s, ev, b"mine()")
+    assert s.filter_input.text() == "mine()"
+    assert s.revset == "mine()"
+    assert filter_test_last_revset(s) == "mine()"
+}
+
+test "the bookmarks bar filters live, applies on enter, clears on escape and takes pastes" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    s.bookmarks_loading = false
+    s.focus = Focus.Bookmarks
+    s.bookmarks = [
+        Bookmark { name: "main", change_id: "aaaa" },
+        Bookmark { name: "feature/greeting", change_id: "bbbb" },
+        Bookmark { name: "other", change_id: "cccc" },
+    ]
+    perform(mut s, Act.Search)
+    assert filter_bar_is_open(s, Focus.Bookmarks)
+    assert s.filter_input.text().is_empty()
+    assert s.bookmark_filter.is_empty()
+
+    filter_test_type(mut s, "feat")
+    assert s.bookmark_filter == "feat"
+    let vis = bookmarks_visible(s)
+    assert vis.len() == 1
+    assert vis[0] == 1
+    assert s.bookmark_sel == 1
+
+    // Enter keeps the applied filter and closes the bar.
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_ENTER, 0), b"")
+    assert !filter_bar_is_open(s, Focus.Bookmarks)
+    assert s.bookmark_filter == "feat"
+    assert s.filter_input.text().is_empty()
+
+    // Reopening prefills the applied filter; a paste replaces it after clearing.
+    perform(mut s, Act.Search)
+    assert s.filter_input.text() == "feat"
+    s.filter_input.set_text("")
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 5 } }
+    let _ = app_event(mut s, ev, b"other")
+    assert s.filter_input.text() == "other"
+    assert s.bookmark_filter == "other"
+    assert bookmarks_visible(s).len() == 1
+    assert bookmarks_visible(s)[0] == 2
+
+    // Escape clears the filter, as in the TypeScript panel.
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_ESCAPE, 0), b"")
+    assert !filter_bar_is_open(s, Focus.Bookmarks)
+    assert s.bookmark_filter.is_empty()
+    assert bookmarks_visible(s).len() == 3
+}
+
+test "arrow keys move the list selection while a bar is open" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    s.bookmarks_loading = false
+    s.focus = Focus.Bookmarks
+    s.bookmarks = [
+        Bookmark { name: "main", change_id: "aaaa" },
+        Bookmark { name: "other", change_id: "bbbb" },
+        Bookmark { name: "third", change_id: "cccc" },
+    ]
+    perform(mut s, Act.Search)
+    assert s.bookmark_sel == 0
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_DOWN, 0), b"")
+    assert s.bookmark_sel == 1
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_UP, 0), b"")
+    assert s.bookmark_sel == 0
+
+    s.focus = Focus.Log
+    s.commits = [
+        Commit { change_id: "a", commit_id: "1", description: "one", lines: [text_plain("one")] },
+        Commit { change_id: "b", commit_id: "2", description: "two", lines: [text_plain("two")] },
+    ]
+    s.log_sel = 0
+    s.filter_panel = .None
+    perform(mut s, Act.Search)
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_DOWN, 0), b"")
+    assert s.log_sel == 1
+    let _ = app_event(mut s, filter_test_key(terminal.KEY_UP, 0), b"")
+    assert s.log_sel == 0
+}

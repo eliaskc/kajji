@@ -1,0 +1,191 @@
+/// Data shared by the jj layer, the parsers and the panels.
+namespace kajji
+
+/// One styled run of a `Text`: bytes `off..off + len` of `Text.s`. An unset color is `tui.Color {}`.
+/// `attrs` holds `ui.tokens.ATTR_*` bits.
+@derive(Copy)
+pub struct Span {
+    off: u32
+    len: u32
+    fg: tui.Color = tui.Color {}
+    bg: tui.Color = tui.Color {}
+    attrs: u16 = 0
+}
+
+/// One line of styled text. `spans` are in order, don't overlap and cover all of `s`.
+pub struct Text {
+    s: str = ""
+    spans: Vec<Span> = []
+}
+
+/// A screen rectangle in cells.
+@derive(Copy, Eq)
+pub struct Rect {
+    x: u16 = 0
+    y: u16 = 0
+    w: u16 = 0
+    h: u16 = 0
+}
+
+/// One revision from `jj log`.
+pub struct Commit {
+    /// Width in cells of the graph in front of each of its lines. It stays put when the list
+    /// is scrolled sideways.
+    gutter: u64 = 0
+    change_id: str = ""
+    commit_id: str = ""
+    parents: Vec<str> = []
+    /// First line of the description, or "" when there is none.
+    description: str = ""
+    author: str = ""
+    email: str = ""
+    timestamp: str = ""
+    bookmarks: Vec<str> = []
+    working_copies: Vec<str> = []
+    immutable: bool = false
+    in_trunk: bool = false
+    empty: bool = false
+    divergent: bool = false
+    conflict: bool = false
+    is_working_copy: bool = false
+    /// The lines jj drew for this revision, graph included, with jj's own colors.
+    lines: Vec<Text> = []
+}
+
+/// The id to pass to jj for this revision: the change id, or the commit id when divergent.
+pub fn Commit.rev(c: Commit) -> str {
+    if c.divergent { c.commit_id.clone() } else { c.change_id.clone() }
+}
+
+/// One bookmark from `jj bookmark list`. `remote` is "" for a local bookmark.
+pub struct Bookmark {
+    name: str = ""
+    /// The bookmark name as jj styles it (ANSI included).
+    name_display: str = ""
+    remote: str = ""
+    change_id: str = ""
+    commit_id: str = ""
+    /// The short change id jj would print.
+    change_short: str = ""
+    /// The short change id as jj styles it (ANSI included).
+    change_display: str = ""
+    description: str = ""
+    /// The description as jj styles it (ANSI included), with its `(empty) ` and placeholders.
+    description_display: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileStatus {
+    Added
+    Modified
+    Deleted
+    Renamed
+    Copied
+}
+
+/// One changed file of a revision. `old_path` is set for renames and copies, else "".
+pub struct FileChange {
+    path: str = ""
+    status: FileStatus = FileStatus.Modified
+    old_path: str = ""
+}
+
+/// One operation from `jj op log`.
+pub struct OpEntry {
+    id: str = ""
+    current: bool = false
+    lines: Vec<Text> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Context
+    Add
+    Del
+}
+
+/// One line of a hunk. `old_no` and `new_no` are 1-based line numbers, 0 on the side the line
+/// isn't on. `emph_len > 0` marks bytes `emph_off..emph_off + emph_len` of `text` as the part
+/// that changed within the line. `emph` holds the structural engine's emphasis spans when set.
+pub struct DiffLine {
+    kind: LineKind = LineKind.Context
+    old_no: u32 = 0
+    new_no: u32 = 0
+    text: str = ""
+    emph_off: u32 = 0
+    emph_len: u32 = 0
+    emph: Vec<DiffEmph> = []
+    /// Structural engine: a left-side context line kept for split view only, skipped in unified.
+    hidden: bool = false
+}
+
+/// One pre-aligned split-view row of a structural hunk: indices into `Hunk.lines`, -1 for a
+/// missing side.
+@derive(Copy, Eq, Show)
+pub struct HunkRow {
+    left: i64 = -1
+    right: i64 = -1
+}
+
+pub struct Hunk {
+    old_start: u32 = 0
+    old_count: u32 = 0
+    new_start: u32 = 0
+    new_count: u32 = 0
+    /// The text after the second `@@`, often the enclosing function.
+    header: str = ""
+    lines: Vec<DiffLine> = []
+    /// True when the hunk came from the structural (Difftastic) engine.
+    structural: bool = false
+    /// Split-view alignment precomputed by the structural engine; empty for textual hunks.
+    aligned: Vec<HunkRow> = []
+}
+
+/// One file of a diff.
+pub struct DiffFile {
+    path: str = ""
+    old_path: str = ""
+    status: FileStatus = FileStatus.Modified
+    binary: bool = false
+    adds: u32 = 0
+    dels: u32 = 0
+    hunks: Vec<Hunk> = []
+}
+
+/// Everything the detail panel shows for one revision.
+pub struct Detail {
+    /// The revision this was loaded for.
+    rev: str = ""
+    change_id: str = ""
+    commit_id: str = ""
+    author: str = ""
+    email: str = ""
+    timestamp: str = ""
+    bookmarks: Vec<str> = []
+    /// The full description, all lines.
+    description: str = ""
+    /// `jj diff --stat`, with jj's colors.
+    stat: Vec<Text> = []
+    files: Vec<DiffFile> = []
+    /// jj's colored commit summary line (builtin_log_compact), already without the author email.
+    ref_line: Text = Text {}
+    /// jj's colored subject line, including the "(empty) " prefix when the revision is empty.
+    subject: Text = Text {}
+    /// Trimmed body of the description, without the subject line.
+    body: str = ""
+}
+
+/// One command kajji ran, for the command log panel.
+pub struct CmdEntry {
+    /// The command line, such as `jj new abc`.
+    command: str = ""
+    ok: bool = true
+    /// stdout then stderr, with jj's colors.
+    output: Vec<Text> = []
+    /// True from the moment the command is queued until it answers.
+    running: bool = false
+    /// True for a moment after a command succeeded, while its line is lit.
+    flash: bool = false
+    /// When it started (while `running`) or finished (while `flash`), on the animation clock.
+    at_ms: u64 = 0
+}

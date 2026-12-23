@@ -1,0 +1,513 @@
+namespace kajji
+
+priv fn act_test_last_cmd(s: State) -> str {
+    if s.outbox.len() == 0 { return "" }
+    let i = s.outbox.len() - 1
+    if s.outbox[i] is Req.Op { command, .. } { return command.clone() }
+    ""
+}
+
+priv fn act_test_last_args(s: State) -> Vec<str> {
+    if s.outbox.len() == 0 { return [] }
+    let i = s.outbox.len() - 1
+    if s.outbox[i] is Req.Op { args, .. } { return args.clone() }
+    []
+}
+
+priv fn act_test_args_eq(s: State, want: Vec<str>) {
+    let args = act_test_last_args(s)
+    assert args.len() == want.len()
+    for i in 0..want.len() {
+        assert args[i] == want[i]
+    }
+}
+
+priv fn act_test_is_nav(a: Act) -> bool {
+    match a {
+        .NavDown => true,
+        .NavUp => true,
+        .PageDown => true,
+        .PageUp => true,
+        .NavTop => true,
+        .NavBottom => true,
+        .ScrollLeft => true,
+        .ScrollRight => true,
+        .Escape => true,
+        _ => false,
+    }
+}
+
+priv fn act_test_has_log(s: State) -> bool {
+    for i in 0..s.outbox.len() {
+        if s.outbox[i] is Req.Log { .. } { return true }
+    }
+    false
+}
+
+test "JjNew queues jj new for the cursor or every marked revision" {
+    let s = test_state()
+    perform(mut s, Act.JjNew)
+    assert act_test_last_cmd(s) == "jj new aaaa"
+    act_test_args_eq(s, ["new", "aaaa"])
+
+    let m = test_state()
+    m.marked = ["aaaa", "bbbb"]
+    perform(mut m, Act.JjNew)
+    assert act_test_last_cmd(m) == "jj new aaaa bbbb"
+    act_test_args_eq(m, ["new", "aaaa", "bbbb"])
+}
+
+test "JjAbandon confirms then abandons, with ignore-immutable when needed" {
+    let s = test_state()
+    perform(mut s, Act.JjAbandon)
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.purpose == Purpose.Abandon
+    assert s.modal.title == "Abandon aaaa?"
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    assert act_test_last_cmd(s) == "jj abandon aaaa"
+
+    let held = test_state()
+    held.commits[0].immutable = true
+    perform(mut held, Act.JjAbandon)
+    assert !held.modal.body.is_empty()
+    modal_submit(mut held)
+    act_test_args_eq(held, ["abandon", "aaaa", "--ignore-immutable"])
+}
+
+test "JjDescribe opens an input prefilled with the description and submits its text" {
+    let s = test_state()
+    perform(mut s, Act.JjDescribe)
+    assert s.modal.kind == ModalKind.Input
+    assert s.modal.purpose == Purpose.Describe
+    assert s.modal.title == "Describe aaaa"
+    assert s.modal.input.text() == "first"
+    assert s.modal.input2.text() == ""
+    s.modal.input.set_text("new message")
+    s.modal.input2.set_text("body  ")
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    act_test_args_eq(s, ["describe", "aaaa", "-m", "new message\n\nbody"])
+}
+
+test "JjRebase picks a target and applies its flags" {
+    let s = test_state()
+    perform(mut s, Act.JjRebase)
+    assert s.modal.kind == ModalKind.Picker
+    assert s.modal.purpose == Purpose.Rebase
+    assert s.modal.title == "Rebase aaaa onto"
+    s.modal.sel = 1
+    s.modal.flags = 1
+    modal_submit(mut s)
+    assert act_test_last_cmd(s) == "jj rebase -s aaaa -d bbbb"
+
+    let b = test_state()
+    perform(mut b, Act.JjRebase)
+    b.modal.sel = 1
+    b.modal.flags = 1 | 2 | 4 | 8 | 16
+    modal_submit(mut b)
+    act_test_args_eq(b, ["rebase", "-b", "aaaa", "-B", "bbbb", "--skip-emptied"])
+}
+
+test "JjSquash opens on the parent and passes flags" {
+    let s = test_state()
+    perform(mut s, Act.JjSquash)
+    assert s.modal.kind == ModalKind.Picker
+    assert s.modal.purpose == Purpose.Squash
+    assert s.modal.title == "Squash aaaa into"
+    assert s.modal.sel == 1
+    modal_submit(mut s)
+    act_test_args_eq(s, ["squash", "--from", "aaaa", "--into", "bbbb"])
+
+    let f = test_state()
+    perform(mut f, Act.JjSquash)
+    f.modal.flags = 1 | 2
+    modal_submit(mut f)
+    act_test_args_eq(f, ["squash", "--from", "aaaa", "--into", "bbbb", "--use-destination-message", "--keep-emptied"])
+}
+
+test "the new menu has its three choices" {
+    let s = test_state()
+    perform(mut s, Act.JjNewMenu)
+    assert s.modal.kind == ModalKind.Menu
+    assert s.modal.purpose == Purpose.NewMenu
+    assert s.modal.title == "New options at aaaa"
+    assert s.modal.items.len() == 3
+    modal_submit(mut s)
+    assert act_test_last_cmd(s) == "jj new aaaa"
+
+    let after = test_state()
+    perform(mut after, Act.JjNewMenu)
+    after.modal.sel = 1
+    modal_submit(mut after)
+    assert act_test_last_cmd(after) == "jj new -A aaaa"
+
+    let before = test_state()
+    perform(mut before, Act.JjNewMenu)
+    before.modal.sel = 2
+    modal_submit(mut before)
+    assert act_test_last_cmd(before) == "jj new -B aaaa"
+}
+
+test "the fetch and push menus run the picked option" {
+    let f = test_state()
+    perform(mut f, Act.GitFetchMenu)
+    assert f.modal.kind == ModalKind.Menu
+    assert f.modal.purpose == Purpose.FetchMenu
+    assert f.modal.title == "Fetch options"
+    assert f.modal.items.len() == 3
+    modal_submit(mut f)
+    assert act_test_last_cmd(f) == "jj git fetch --all-remotes"
+
+    let t = test_state()
+    perform(mut t, Act.GitFetchMenu)
+    t.modal.sel = 1
+    modal_submit(mut t)
+    assert act_test_last_cmd(t) == "jj git fetch --tracked"
+
+    let d = test_state()
+    perform(mut d, Act.GitFetchMenu)
+    d.modal.sel = 2
+    modal_submit(mut d)
+    assert act_test_last_cmd(d) == "jj git fetch --branch glob:push-*"
+
+    let pc = test_state()
+    perform(mut pc, Act.GitPushMenu)
+    assert pc.modal.kind == ModalKind.Menu
+    assert pc.modal.purpose == Purpose.PushMenu
+    assert pc.modal.title == "Push options"
+    assert pc.modal.items.len() == 5
+    modal_submit(mut pc)
+    act_test_args_eq(pc, ["git", "push", "--change", "aaaa"])
+
+    let pa = test_state()
+    perform(mut pa, Act.GitPushMenu)
+    pa.modal.sel = 1
+    modal_submit(mut pa)
+    assert act_test_last_cmd(pa) == "jj git push --all"
+
+    let pt = test_state()
+    perform(mut pt, Act.GitPushMenu)
+    pt.modal.sel = 2
+    modal_submit(mut pt)
+    assert act_test_last_cmd(pt) == "jj git push --tracked"
+
+    let pd = test_state()
+    perform(mut pd, Act.GitPushMenu)
+    pd.modal.sel = 3
+    modal_submit(mut pd)
+    assert act_test_last_cmd(pd) == "jj git push --deleted"
+
+    let pn = test_state()
+    perform(mut pn, Act.GitPushMenu)
+    pn.modal.sel = 4
+    modal_submit(mut pn)
+    assert act_test_last_cmd(pn) == "jj git push --dry-run"
+}
+
+test "bookmarks: create, rename, delete, move and forget" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+
+    perform(mut s, Act.BookmarkCreate)
+    assert s.modal.kind == ModalKind.Input
+    assert s.modal.purpose == Purpose.BookmarkCreate
+    assert s.modal.title == "Create Bookmark"
+    s.modal.input.set_text("feature")
+    modal_submit(mut s)
+    act_test_args_eq(s, ["bookmark", "create", "feature", "-r", "aaaa"])
+
+    perform(mut s, Act.BookmarkRename)
+    assert s.modal.kind == ModalKind.Input
+    assert s.modal.purpose == Purpose.BookmarkRename
+    assert s.modal.input.text() == "main"
+    s.modal.input.set_text("trunk")
+    modal_submit(mut s)
+    act_test_args_eq(s, ["bookmark", "rename", "main", "trunk"])
+
+    perform(mut s, Act.BookmarkDelete)
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.title == "Delete bookmark main?"
+    modal_submit(mut s)
+    act_test_args_eq(s, ["bookmark", "delete", "main"])
+
+    perform(mut s, Act.BookmarkForget)
+    assert s.modal.kind == ModalKind.Confirm
+    assert s.modal.title == "Forget bookmark main?"
+    assert !s.modal.body.is_empty()
+    modal_submit(mut s)
+    act_test_args_eq(s, ["bookmark", "forget", "main"])
+
+    perform(mut s, Act.BookmarkMove)
+    assert s.modal.kind == ModalKind.Picker
+    assert s.modal.title == "Move main to"
+    s.modal.sel = 1
+    modal_submit(mut s)
+    act_test_args_eq(s, ["bookmark", "set", "main", "-r", "bbbb", "--allow-backwards"])
+}
+
+test "bookmark dialogs keep invalid names open with an error" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.outbox.clear()
+
+    perform(mut s, Act.BookmarkCreate)
+    s.modal.input.set_text("bad name")
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.Input
+    assert s.modal.error == "Name cannot contain spaces"
+    assert s.outbox.len() == 0
+    s.modal.input.set_text("good")
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    act_test_args_eq(s, ["bookmark", "create", "good", "-r", "aaaa"])
+
+    let r = test_state()
+    r.focus = Focus.Bookmarks
+    r.outbox.clear()
+    perform(mut r, Act.BookmarkRename)
+    r.modal.input.set_text("")
+    modal_submit(mut r)
+    assert r.modal.kind == ModalKind.Input
+    assert r.modal.error == "Name cannot be empty"
+    r.modal.input.set_text("two words")
+    modal_submit(mut r)
+    assert r.modal.kind == ModalKind.Input
+    assert r.modal.error == "Name cannot contain spaces"
+    assert r.outbox.len() == 0
+
+    let b = test_state()
+    b.outbox.clear()
+    perform(mut b, Act.BookmarkSet)
+    assert b.modal.purpose == Purpose.BookmarkSet
+    b.modal.input.set_text("bad name")
+    modal_refilter(mut b)
+    modal_submit(mut b)
+    assert b.modal.kind == ModalKind.Choose
+    assert b.modal.error == "Name cannot contain spaces"
+    assert b.outbox.len() == 0
+    b.modal.input.set_text("good")
+    modal_refilter(mut b)
+    assert b.modal.error == ""
+    modal_submit(mut b)
+    assert b.modal.kind == ModalKind.None
+    act_test_args_eq(b, ["bookmark", "create", "good", "-r", "aaaa"])
+}
+
+test "a remote bookmark cannot be renamed" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks[0].remote = "origin"
+    perform(mut s, Act.BookmarkRename)
+    assert s.modal.kind == ModalKind.None
+    assert !s.notice.is_empty()
+    assert s.outbox.len() == 0
+}
+
+test "the palette lists commands and submitting one runs it" {
+    let s = test_state()
+    perform(mut s, Act.Palette)
+    assert s.modal.kind == ModalKind.Choose
+    assert s.modal.purpose == Purpose.Palette
+    assert s.modal.title == "Commands"
+    assert s.modal.items.len() > 0
+    let all = commands()
+    let found = false
+    for i in 0..s.modal.items.len() {
+        let code = s.modal.items[i].code.to_u64()
+        assert code < all.len()
+        if !s.modal.items[i].unavailable {
+            assert !act_test_is_nav(all[code].act)
+            if all[code].act == Act.JjNew {
+                found = true
+            }
+        }
+    }
+    assert found
+    let new_pos: u64 = 0
+    for p in 0..s.modal.matches.len() {
+        let idx = s.modal.matches[p]
+        let code = s.modal.items[idx].code.to_u64()
+        if !s.modal.items[idx].unavailable && all[code].act == Act.JjNew { new_pos = p }
+    }
+    s.modal.sel = new_pos
+    modal_submit(mut s)
+    assert s.modal.kind == ModalKind.None
+    assert act_test_last_cmd(s) == "jj new aaaa"
+}
+
+test "op_done notices errors and still refreshes" {
+    let s = test_state()
+    s.busy = 1
+    let entry = CmdEntry {
+        command: "jj abandon aaaa",
+        ok: false,
+        output: [text_plain(""), text_plain("error: cannot abandon immutable commit"), text_plain("detail")],
+    }
+    op_done(mut s, move entry)
+    assert s.busy == 0
+    assert s.notice == "error: cannot abandon immutable commit"
+    assert s.notice_error
+    assert act_test_has_log(s)
+    assert s.command_log.len() == 1
+
+    let ok = test_state()
+    let good = CmdEntry { command: "jj new aaaa", ok: true, output: [] }
+    op_done(mut ok, move good)
+    assert ok.notice == ""
+    assert !ok.notice_error
+    assert act_test_has_log(ok)
+}
+
+test "op_done keeps only the last 200 commands" {
+    let s = test_state()
+    for i in 0..200 {
+        let e = CmdEntry { command: "jj op ${i}", ok: true, output: [] }
+        op_done(mut s, move e)
+    }
+    assert s.command_log.len() == 200
+    let extra = CmdEntry { command: "jj op extra", ok: true, output: [] }
+    op_done(mut s, move extra)
+    assert s.command_log.len() == 200
+    assert s.command_log[0].command == "jj op 1"
+    assert s.command_log[199].command == "jj op extra"
+}
+
+test "focus cycling skips hidden panels in focus mode" {
+    let s = test_state()
+    s.focus_mode = true
+    s.focus = Focus.Log
+    perform(mut s, Act.FocusNext)
+    assert s.focus == Focus.Detail
+    perform(mut s, Act.FocusNext)
+    assert s.focus == Focus.Log
+    perform(mut s, Act.FocusPrev)
+    assert s.focus == Focus.Detail
+    perform(mut s, Act.FocusPrev)
+    assert s.focus == Focus.Log
+
+    let files = test_state()
+    files.files_open = true
+    files.focus = Focus.Log
+    perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Bookmarks
+    perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Detail
+    perform(mut files, Act.FocusNext)
+    assert files.focus == Focus.Log
+    perform(mut files, Act.FocusPrev)
+    assert files.focus == Focus.Detail
+
+    let off = test_state()
+    off.focus_mode = true
+    off.focus = Focus.Bookmarks
+    perform(mut off, Act.FocusBookmarks)
+    assert !off.focus_mode
+    assert off.focus == Focus.Bookmarks
+
+    let on = test_state()
+    on.focus = Focus.Bookmarks
+    perform(mut on, Act.ToggleFocusMode)
+    assert on.files_open
+    assert !on.focus_mode
+    assert on.focus == Focus.Log
+    perform(mut on, Act.ToggleFocusMode)
+    assert !on.files_open
+    assert on.focus == Focus.Log
+}
+
+test "search opens the inline bar for the revset or the bookmark filter" {
+    let s = test_state()
+    s.revset = "old"
+    perform(mut s, Act.Search)
+    assert s.modal.kind == ModalKind.None
+    assert filter_bar_is_open(s, Focus.Log)
+    assert s.filter_input.text() == "old"
+    s.filter_input.set_text(" mine() ")
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let _ = app_event(mut s, enter, b"")
+    assert s.revset == "mine()"
+    assert !filter_bar_is_open(s, Focus.Log)
+    assert act_test_has_log(s)
+
+    let b = test_state()
+    b.focus = Focus.Bookmarks
+    b.bookmark_filter = "ma"
+    perform(mut b, Act.Search)
+    assert filter_bar_is_open(b, Focus.Bookmarks)
+    assert b.filter_input.text() == "ma"
+    b.filter_input.set_text(" main ")
+    let _ = app_event(mut b, enter, b"")
+    assert b.bookmark_filter == "main"
+    assert !filter_bar_is_open(b, Focus.Bookmarks)
+}
+
+test "file and operation restore confirm first" {
+    let f = test_state()
+    f.files_rev = "bbbb"
+    f.files_open = true
+    f.files = [FileChange { path: "src/a.blood" }]
+    f.file_sel = 0
+    perform(mut f, Act.JjRestore)
+    assert f.modal.kind == ModalKind.Confirm
+    assert f.modal.purpose == Purpose.DiscardFile
+    assert f.modal.title == "Discard changes to src/a.blood?"
+    modal_submit(mut f)
+    act_test_args_eq(f, ["restore", "--changes-in", "bbbb", "src/a.blood"])
+
+    let o = test_state()
+    o.log_tab = LogTab.Oplog
+    o.ops = [OpEntry { id: "op123", lines: [text_plain("first op line"), text_plain("more")] }]
+    o.op_sel = 0
+    perform(mut o, Act.JjRestore)
+    assert o.modal.kind == ModalKind.Confirm
+    assert o.modal.purpose == Purpose.OpRestore
+    assert o.modal.title == "Restore to this operation?"
+    assert o.modal.body == "first op line"
+    modal_submit(mut o)
+    act_test_args_eq(o, ["op", "restore", "op123"])
+}
+
+test "bookmark new and edit use the bookmark's jj name" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    perform(mut s, Act.JjNew)
+    act_test_args_eq(s, ["new", "main"])
+    perform(mut s, Act.JjEdit)
+    act_test_args_eq(s, ["edit", "main"])
+
+    s.bookmarks[0].remote = "origin"
+    perform(mut s, Act.JjNew)
+    act_test_args_eq(s, ["new", "main@origin"])
+    perform(mut s, Act.JjEdit)
+    act_test_args_eq(s, ["edit", "main@origin"])
+}
+
+test "undo, redo, duplicate and edit" {
+    let u = test_state()
+    perform(mut u, Act.JjUndo)
+    assert u.modal.kind == ModalKind.Confirm
+    assert u.modal.title == "Undo last operation?"
+    modal_submit(mut u)
+    act_test_args_eq(u, ["undo"])
+
+    let r = test_state()
+    perform(mut r, Act.JjRedo)
+    assert r.modal.kind == ModalKind.Confirm
+    assert r.modal.title == "Redo last operation?"
+    modal_submit(mut r)
+    act_test_args_eq(r, ["redo"])
+
+    let d = test_state()
+    perform(mut d, Act.JjDuplicate)
+    act_test_args_eq(d, ["duplicate", "aaaa"])
+
+    let e = test_state()
+    perform(mut e, Act.JjEdit)
+    act_test_args_eq(e, ["edit", "aaaa"])
+
+    let m = test_state()
+    m.marked = ["aaaa", "bbbb"]
+    perform(mut m, Act.JjEdit)
+    assert m.outbox.len() == 0
+}

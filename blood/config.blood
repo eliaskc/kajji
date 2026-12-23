@@ -1,0 +1,434 @@
+/// User configuration: reads `~/.config/kajji/config.json` (JSON with comments), the same file
+/// and keys as the TypeScript app, and falls back to defaults on any missing or broken input.
+namespace kajji
+
+/// What `ui.themeMode` asks for. `System` follows the terminal's reported background and falls
+/// back to dark until (or unless) the terminal reports one.
+@derive(Copy, Eq, Show)
+pub enum ConfigThemeMode {
+    System
+    Dark
+    Light
+}
+
+/// What `diff.layout` asks for.
+@derive(Copy, Eq, Show)
+pub enum ConfigDiffLayout {
+    Auto
+    Unified
+    Split
+}
+
+/// Which engine produces the diff: `textual` (jj's git diff), `structural` (Difftastic, falls
+/// back to textual), or `jj-formatter` (accepted for config parity; renders textual here).
+@derive(Copy, Eq, Show)
+pub enum ConfigDiffEngine {
+    Textual
+    Structural
+    JjFormatter
+}
+
+/// One `keybinds` entry: a `DEFAULT_KEYBINDS` name and its comma-separated key tokens.
+pub struct ConfigKeybind {
+    name: str
+    keys: str
+}
+
+/// The user's keybind overrides, keyed by the TypeScript app's `DEFAULT_KEYBINDS` names.
+pub struct ConfigKeybinds {
+    entries: Vec<ConfigKeybind> = []
+}
+
+/// A parsed configuration. Every field has the schema default, so `Config {}` is defaults.
+pub struct Config {
+    theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    show_file_tree: bool = true
+    diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
+    diff_auto_switch_width: u64 = 120
+    diff_wrap: bool = true
+    diff_engine: ConfigDiffEngine = ConfigDiffEngine.Textual
+    keybinds: ConfigKeybinds = ConfigKeybinds {}
+    /// `whatsNewDisabled`: never show the what's-new screen.
+    whats_new_disabled: bool = false
+    /// `autoUpdatesDisabled`: the what's-new screen's "u" choice writes this.
+    auto_updates_disabled: bool = false
+    /// Non-empty when the file could not be parsed or validated; `main` shows it as a notice.
+    notice: str = ""
+}
+
+pub fn ConfigKeybinds.is_empty(k: ConfigKeybinds) -> bool {
+    k.entries.len() == 0
+}
+
+/// The override for keybind `name`, or `None` to keep the default.
+pub fn ConfigKeybinds.get(k: ConfigKeybinds, name: str) -> Option<str> {
+    for e in k.entries {
+        if e.name == name { return .Some(e.keys.clone()) }
+    }
+    .None
+}
+
+pub fn ConfigKeybinds.set(mut k: ConfigKeybinds, name: str, keys: str) {
+    for i in 0..k.entries.len() {
+        if k.entries[i].name == name {
+            k.entries[i].keys = keys.clone()
+            return
+        }
+    }
+    k.entries.push(ConfigKeybind { name: name.clone(), keys: keys.clone() })
+}
+
+/// The config file path: `$HOME/.config/kajji/config.json`, as the TypeScript app's
+/// `getConfigPath()` builds it (it does not use `XDG_CONFIG_HOME`). "" when HOME is unset.
+pub fn config_path() -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { return "" }
+    "${home}/.config/kajji/config.json"
+}
+
+/// Loads the user's config from `$HOME/.config/kajji/config.json`. A missing file is defaults
+/// with no notice; an unreadable or malformed file is defaults with `notice` set.
+pub fn config_load() -> Config needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    if path.is_empty() { return Config {} }
+    config_load_from(path)
+}
+
+/// Loads a config from `path`. Never fails: errors become defaults plus `notice`.
+pub fn config_load_from(path: str) -> Config needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return Config {} }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let cfg = Config {}
+            cfg.notice = "config: could not read ${path}"
+            return cfg
+        }
+        std.Malformed { .. } => {
+            let cfg = Config {}
+            cfg.notice = "config: ${path} is not valid UTF-8"
+            return cfg
+        }
+    }
+    config_parse(text)
+}
+
+/// Parses config JSON text (JSONC comments and trailing commas accepted). Never fails: malformed
+/// input answers the defaults with `notice` set.
+pub fn config_parse(text: str) -> Config {
+    let stripped = config_strip_jsonc(text)
+    if stripped.trim().is_empty() { return Config {} }
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(stripped, 128)?
+    } catch {
+        bad => {
+            let cfg = Config {}
+            cfg.notice = "config: invalid JSON (${bad.format()})"
+            return cfg
+        }
+    }
+    if !config_is_object(root) {
+        let cfg = Config {}
+        cfg.notice = "config: expected a JSON object"
+        return cfg
+    }
+    let cfg = Config {}
+    config_read_ui(mut cfg, root)
+    config_read_diff(mut cfg, root)
+    config_read_keybinds(mut cfg, root)
+    config_read_general(mut cfg, root)
+    cfg
+}
+
+/// Removes `//` and `/* */` comments outside strings and trailing commas before `}`/`]`, so the
+/// strict JSON reader accepts the JSONC the TypeScript app's `jsonc-parser` accepts.
+priv fn config_strip_jsonc(text: str) -> str {
+    let no_comments = config_strip_comments(text)
+    let out = std.bytes.Bytes.with_capacity(no_comments.len())
+    let n = no_comments.len()
+    let i: u64 = 0
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = no_comments.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == ',' {
+            let j = i + 1
+            while j < n {
+                let c = no_comments.byte(j)
+                if c == ' ' || c == '\t' || c == '\r' || c == '\n' { j += 1 } else { break }
+            }
+            if j < n {
+                let c = no_comments.byte(j)
+                if c == '}' || c == ']' {
+                    i += 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn config_strip_comments(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = text.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn config_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn config_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                if ks[i] == key { return .Some(vs[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn config_note(mut cfg: Config, msg: str) {
+    if cfg.notice.is_empty() { cfg.notice = msg.clone() }
+}
+
+priv fn config_field_str(mut cfg: Config, v: std.json.Value, field: str) -> Option<str> {
+    if v is std.json.Value.Str { value } { return .Some(value.clone()) }
+    config_note(mut cfg, "config: \"${field}\" must be a string")
+    .None
+}
+
+priv fn config_field_bool(mut cfg: Config, v: std.json.Value, field: str) -> Option<bool> {
+    if v is std.json.Value.Bool { value } { return .Some(value) }
+    config_note(mut cfg, "config: \"${field}\" must be a boolean")
+    .None
+}
+
+priv fn config_field_u64(mut cfg: Config, v: std.json.Value, field: str) -> Option<u64> {
+    if v is std.json.Value.Number { value } {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) { return .Some(n) }
+    }
+    config_note(mut cfg, "config: \"${field}\" must be a non-negative integer")
+    .None
+}
+
+priv fn config_read_ui(mut cfg: Config, root: std.json.Value) {
+    let .Some(ui) = config_get(root, "ui") else { return }
+    if !config_is_object(ui) {
+        config_note(mut cfg, "config: \"ui\" must be an object")
+        return
+    }
+    if config_get(ui, "theme") is .Some(v) {
+        if config_field_str(mut cfg, v, "ui.theme") is .Some(name) {
+            if name != "kajji" && name != "lazygit" && name != "opencode" {
+                config_note(mut cfg, "config: unknown ui.theme \"${name}\"")
+            }
+        }
+    }
+    if config_get(ui, "themeMode") is .Some(v) {
+        if config_field_str(mut cfg, v, "ui.themeMode") is .Some(mode) {
+            if mode == "dark" { cfg.theme_mode = ConfigThemeMode.Dark }
+            else if mode == "light" { cfg.theme_mode = ConfigThemeMode.Light }
+            else if mode == "system" { cfg.theme_mode = ConfigThemeMode.System }
+            else { config_note(mut cfg, "config: invalid ui.themeMode \"${mode}\"") }
+        }
+    }
+    if config_get(ui, "showFileTree") is .Some(v) {
+        if config_field_bool(mut cfg, v, "ui.showFileTree") is .Some(on) {
+            cfg.show_file_tree = on
+        }
+    }
+}
+
+priv fn config_read_diff(mut cfg: Config, root: std.json.Value) {
+    let .Some(diff) = config_get(root, "diff") else { return }
+    if !config_is_object(diff) {
+        config_note(mut cfg, "config: \"diff\" must be an object")
+        return
+    }
+    if config_get(diff, "layout") is .Some(v) {
+        if config_field_str(mut cfg, v, "diff.layout") is .Some(layout) {
+            if layout == "auto" { cfg.diff_layout = ConfigDiffLayout.Auto }
+            else if layout == "unified" { cfg.diff_layout = ConfigDiffLayout.Unified }
+            else if layout == "split" { cfg.diff_layout = ConfigDiffLayout.Split }
+            else { config_note(mut cfg, "config: invalid diff.layout \"${layout}\"") }
+        }
+    }
+    if config_get(diff, "autoSwitchWidth") is .Some(v) {
+        if config_field_u64(mut cfg, v, "diff.autoSwitchWidth") is .Some(width) {
+            cfg.diff_auto_switch_width = width
+        }
+    }
+    if config_get(diff, "wrap") is .Some(v) {
+        if config_field_bool(mut cfg, v, "diff.wrap") is .Some(on) {
+            cfg.diff_wrap = on
+        }
+    }
+    if config_get(diff, "engine") is .Some(v) {
+        if config_field_str(mut cfg, v, "diff.engine") is .Some(engine) {
+            if engine == "textual" { cfg.diff_engine = ConfigDiffEngine.Textual }
+            else if engine == "structural" { cfg.diff_engine = ConfigDiffEngine.Structural }
+            else if engine == "jj-formatter" { cfg.diff_engine = ConfigDiffEngine.JjFormatter }
+            else { config_note(mut cfg, "config: invalid diff.engine \"${engine}\"") }
+        }
+    }
+}
+
+priv fn config_read_keybinds(mut cfg: Config, root: std.json.Value) {
+    let .Some(kb) = config_get(root, "keybinds") else { return }
+    if !config_is_object(kb) {
+        config_note(mut cfg, "config: \"keybinds\" must be an object")
+        return
+    }
+    match kb {
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                let name = ks[i].clone()
+                let value = vs[i].clone()
+                if name.is_empty() {
+                    config_note(mut cfg, "config: keybinds names must not be empty")
+                    continue
+                }
+                if config_field_str(mut cfg, value, "keybinds.${name}") is .Some(keys_text) {
+                    cfg.keybinds.set(name, keys_text)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn config_read_general(mut cfg: Config, root: std.json.Value) {
+    if config_get(root, "whatsNewDisabled") is .Some(v) {
+        if config_field_bool(mut cfg, v, "whatsNewDisabled") is .Some(on) {
+            cfg.whats_new_disabled = on
+        }
+    }
+    if config_get(root, "autoUpdatesDisabled") is .Some(v) {
+        if config_field_bool(mut cfg, v, "autoUpdatesDisabled") is .Some(on) {
+            cfg.auto_updates_disabled = on
+        }
+    }
+}
+
+/// `text` with the JSONC config's boolean `name` set to `on`, every other field kept in order.
+pub fn config_set_bool_text(text: str, name: str, on: bool) -> str {
+    let stripped = config_strip_jsonc(text)
+    let out = std.json.object()
+    let wrote = false
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(stripped)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key = keys.get(i)
+                    if key == name {
+                        if !wrote {
+                            out.push(name, std.json.Value.Bool { value: on })
+                            wrote = true
+                        }
+                    } else {
+                        out.push(key, values.get(i).clone())
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    if !wrote { out.push(name, std.json.Value.Bool { value: on }) }
+    let compact = std.json.encode(out.finish())
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// Applies a loaded config to `state`: theme palette, file tree, diff defaults and keybind
+/// overrides, plus the parse notice when there was one.
+pub fn config_apply(mut s: State, c: Config) {
+    s.theme_mode = c.theme_mode
+    s.pal = Palette.resolve(c.theme_mode, s.term_light, s.term_bg)
+    s.file_tree = c.show_file_tree
+    s.diff_wrap = c.diff_wrap
+    s.diff_layout = c.diff_layout
+    s.diff_auto_switch_width = c.diff_auto_switch_width
+    s.diff_engine = c.diff_engine
+    s.keybinds = c.keybinds.clone()
+    s.whats.disabled = c.whats_new_disabled
+    match c.diff_layout {
+        .Split => s.diff_split = true,
+        .Unified => s.diff_split = false,
+        .Auto => {},
+    }
+    if !c.notice.is_empty() { s.set_notice(c.notice, true) }
+}

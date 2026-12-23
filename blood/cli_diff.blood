@@ -1,0 +1,422 @@
+/// The CLI's view of a parsed git diff, matching the `@pierre/diffs` shapes the TypeScript
+/// command line prints. It reuses `diff_parse` for files, statuses and hunk headers, and reads
+/// raw hunk body lines so tabs and spacing are kept exactly.
+namespace kajji
+
+@derive(Copy, Eq, Show)
+pub enum CliContentKind {
+    Context
+    Change
+}
+
+/// One context or change group of a hunk, with indices into the file's side line arrays.
+@derive(Copy)
+pub struct CliContent {
+    kind: CliContentKind = CliContentKind.Context
+    lines: u64 = 0
+    deletions: u64 = 0
+    additions: u64 = 0
+    deletion_index: u64 = 0
+    addition_index: u64 = 0
+}
+
+/// One hunk in the shape the CLI reads. `old_count`/`new_count` are the header side counts
+/// (`deletionCount`/`additionCount` in TypeScript); `deleted`/`added` are the numbers of `-`/`+`
+/// lines (`deletionLines`/`additionLines` there).
+pub struct CliHunk {
+    old_start: u64 = 0
+    old_count: u64 = 0
+    new_start: u64 = 0
+    new_count: u64 = 0
+    deleted: u64 = 0
+    added: u64 = 0
+    header: str = ""
+    content: Vec<CliContent> = []
+}
+
+/// One file of a diff, with its side line arrays and realigned hunk content.
+pub struct CliDiffFile {
+    path: str = ""
+    old_path: str = ""
+    status: FileStatus = FileStatus.Modified
+    binary: bool = false
+    hunks: Vec<CliHunk> = []
+    addition_lines: Vec<str> = []
+    deletion_lines: Vec<str> = []
+}
+
+/// A hunk addressable as `h1`, `h2`, ... across the files of a diff.
+pub struct CliHunkIndexEntry {
+    id: str = ""
+    file_path: str = ""
+    old_start: u64 = 0
+    old_count: u64 = 0
+    new_start: u64 = 0
+    new_count: u64 = 0
+    context_lines: Vec<str> = []
+    file_index: u64 = 0
+    hunk_index: u64 = 0
+}
+
+/// `s` without a trailing carriage return.
+priv fn cli_diff_strip_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == 13 {
+        let part: view str = s[0..n - 1]
+        return part.to_owned()
+    }
+    s.clone()
+}
+
+/// The text after the closing `@@` of a hunk header when there is a space after it, else "".
+priv fn cli_hunk_header_context(line: str) -> str {
+    let l = cli_diff_strip_cr(line)
+    if !l.starts_with("@@") { return "" }
+    let close = std.text.find_from(l, "@@", 2) ?? l.len()
+    if close + 2 < l.len() && l.byte(close + 2) == ' ' {
+        let rest: view str = l[close + 3..]
+        return rest.to_owned()
+    }
+    ""
+}
+
+/// The raw hunk header lines and their body lines (prefix included), in diff order.
+priv fn cli_diff_raw_hunks(raw: str) -> (Vec<str>, Vec<Vec<str>>) {
+    let headers: Vec<str> = []
+    let bodies: Vec<Vec<str>> = []
+    let lines = raw.lines()
+    let n = lines.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let line = cli_diff_strip_cr(lines[mut_i].clone())
+        if line.starts_with("@@ ") {
+            headers.push(line.clone())
+            let body: Vec<str> = []
+            mut_i += 1
+            while mut_i < n {
+                let l2 = cli_diff_strip_cr(lines[mut_i].clone())
+                if l2.starts_with("diff --git ") || l2.starts_with("@@ ") { break }
+                if l2.starts_with("\\") {
+                    mut_i += 1
+                    continue
+                }
+                if l2.len() == 0 {
+                    // Keep a bare empty line as an empty body line; valid git diffs prefix it.
+                    body.push("")
+                    mut_i += 1
+                    continue
+                }
+                let b = l2.byte(0)
+                if b == ' ' || b == '+' || b == '-' {
+                    body.push(l2.clone())
+                    mut_i += 1
+                    continue
+                }
+                break
+            }
+            bodies.push(body)
+        } else {
+            mut_i += 1
+        }
+    }
+    (headers, bodies)
+}
+
+/// Appends one hunk to `cf`, extending the file's side line arrays in place.
+priv fn cli_build_hunk(mut cf: CliDiffFile, parsed: Hunk, header: str, body: Vec<str>) -> CliHunk {
+    let h = CliHunk {
+        old_start: parsed.old_start.to_u64(),
+        old_count: parsed.old_count.to_u64(),
+        new_start: parsed.new_start.to_u64(),
+        new_count: parsed.new_count.to_u64(),
+        deleted: 0,
+        added: 0,
+        header: header.clone(),
+        content: [],
+    }
+    for raw in body {
+        let kind: u8 = ' '
+        let text = ""
+        if raw.len() == 0 {
+            kind = ' '
+        } else {
+            kind = raw.byte(0)
+            if raw.len() > 1 {
+                let part: view str = raw[1..]
+                text = part.to_owned()
+            }
+        }
+        if kind == ' ' {
+            if h.content.len() == 0 || h.content[h.content.len() - 1].kind != CliContentKind.Context {
+                h.content.push(CliContent {
+                    kind: CliContentKind.Context,
+                    lines: 0,
+                    deletions: 0,
+                    additions: 0,
+                    deletion_index: cf.deletion_lines.len(),
+                    addition_index: cf.addition_lines.len(),
+                })
+            }
+            let last = h.content.len() - 1
+            h.content[last].lines += 1
+            cf.addition_lines.push(text.clone())
+            cf.deletion_lines.push(text.clone())
+        } else if kind == '+' {
+            if h.content.len() == 0 || h.content[h.content.len() - 1].kind != CliContentKind.Change {
+                h.content.push(CliContent {
+                    kind: CliContentKind.Change,
+                    lines: 0,
+                    deletions: 0,
+                    additions: 0,
+                    deletion_index: cf.deletion_lines.len(),
+                    addition_index: cf.addition_lines.len(),
+                })
+            }
+            let last = h.content.len() - 1
+            h.content[last].additions += 1
+            h.added += 1
+            cf.addition_lines.push(text.clone())
+        } else if kind == '-' {
+            if h.content.len() == 0 || h.content[h.content.len() - 1].kind != CliContentKind.Change {
+                h.content.push(CliContent {
+                    kind: CliContentKind.Change,
+                    lines: 0,
+                    deletions: 0,
+                    additions: 0,
+                    deletion_index: cf.deletion_lines.len(),
+                    addition_index: cf.addition_lines.len(),
+                })
+            }
+            let last = h.content.len() - 1
+            h.content[last].deletions += 1
+            h.deleted += 1
+            cf.deletion_lines.push(text.clone())
+        }
+    }
+    h
+}
+
+/// `s` with all ASCII whitespace removed, like JavaScript's `replace(/\s+/g, "")`.
+priv fn cli_strip_whitespace(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let b = s.byte(mut_i)
+        if !(b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12) {
+            out.push_byte(b)
+        }
+        mut_i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Similarity of two stripped lines: matching prefix and suffix over the longer length.
+priv fn cli_line_similarity(a: str, b: str) -> f64 {
+    if a == b { return 1.0 }
+    let la = a.len()
+    let lb = b.len()
+    let max_len = if la > lb { la } else { lb }
+    let min_len = if la < lb { la } else { lb }
+    if min_len == 0 { return 0.0 }
+    let prefix: u64 = 0
+    while prefix < min_len && a.byte(prefix) == b.byte(prefix) { prefix += 1 }
+    let suffix: u64 = 0
+    while suffix < min_len - prefix && a.byte(la - 1 - suffix) == b.byte(lb - 1 - suffix) { suffix += 1 }
+    (prefix + suffix).to_f64() / max_len.to_f64()
+}
+
+priv fn cli_change_block(deletions: u64, additions: u64, deletion_index: u64, addition_index: u64) -> CliContent {
+    CliContent {
+        kind: CliContentKind.Change,
+        lines: 0,
+        deletions,
+        additions,
+        deletion_index,
+        addition_index,
+    }
+}
+
+/// `@pierre/diffs`' `realignChangeBlock`: re-splits a mismatched change block when pairing
+/// lines by similarity beats positional pairing by the minimum improvement.
+priv fn cli_realign_block(f: CliDiffFile, c: CliContent) -> Option<Vec<CliContent>> {
+    let pair_count = if c.deletions < c.additions { c.deletions } else { c.additions }
+    let surplus = if c.additions > c.deletions { c.additions - c.deletions } else { c.deletions - c.additions }
+    if pair_count == 0 || surplus == 0 || pair_count * (surplus + 1) > 4096 { return .None }
+    let stripped_del: Vec<str> = []
+    for l in 0..c.deletions {
+        let idx = c.deletion_index + l
+        let raw = if idx < f.deletion_lines.len() { f.deletion_lines[idx].clone() } else { "" }
+        stripped_del.push(cli_strip_whitespace(raw))
+    }
+    let stripped_add: Vec<str> = []
+    for l in 0..c.additions {
+        let idx = c.addition_index + l
+        let raw = if idx < f.addition_lines.len() { f.addition_lines[idx].clone() } else { "" }
+        stripped_add.push(cli_strip_whitespace(raw))
+    }
+    let additions_are_longer = c.additions > c.deletions
+    let best_offset: u64 = 0
+    let best_score: f64 = -1.0
+    for offset in 0..=surplus {
+        let score: f64 = 0.0
+        for pair in 0..pair_count {
+            if additions_are_longer {
+                let di = pair
+                let ai = pair + offset
+                let da = if di < stripped_del.len() { stripped_del[di].clone() } else { "" }
+                let aa = if ai < stripped_add.len() { stripped_add[ai].clone() } else { "" }
+                score += cli_line_similarity(da, aa)
+            } else {
+                let di = pair + offset
+                let ai = pair
+                let da = if di < stripped_del.len() { stripped_del[di].clone() } else { "" }
+                let aa = if ai < stripped_add.len() { stripped_add[ai].clone() } else { "" }
+                score += cli_line_similarity(da, aa)
+            }
+        }
+        if offset == 0 {
+            best_score = score + pair_count.to_f64() * 0.5
+        } else if score > best_score {
+            best_score = score
+            best_offset = offset
+        }
+    }
+    if best_offset == 0 { return .None }
+    let blocks: Vec<CliContent> = []
+    if additions_are_longer {
+        if best_offset > 0 {
+            blocks.push(cli_change_block(0, best_offset, c.deletion_index, c.addition_index))
+        }
+        blocks.push(cli_change_block(pair_count, pair_count, c.deletion_index, c.addition_index + best_offset))
+        let rest_add = c.additions - pair_count - best_offset
+        if rest_add > 0 {
+            blocks.push(cli_change_block(
+                0,
+                rest_add,
+                c.deletion_index + pair_count,
+                c.addition_index + best_offset + pair_count,
+            ))
+        }
+    } else {
+        blocks.push(cli_change_block(best_offset, 0, c.deletion_index, c.addition_index))
+        blocks.push(cli_change_block(pair_count, pair_count, c.deletion_index + best_offset, c.addition_index))
+        let rest_del = c.deletions - pair_count - best_offset
+        if rest_del > 0 {
+            blocks.push(cli_change_block(
+                rest_del,
+                0,
+                c.deletion_index + best_offset + pair_count,
+                c.addition_index + pair_count,
+            ))
+        }
+    }
+    .Some(blocks)
+}
+
+/// Re-aligns every mismatched change block in the file's hunks, in place.
+priv fn cli_realign_file(mut f: CliDiffFile) {
+    for hi in 0..f.hunks.len() {
+        let old_content = f.hunks[hi].content.clone()
+        let next: Vec<CliContent> = []
+        for c in old_content {
+            if c.kind == CliContentKind.Change {
+                let blocks = cli_realign_block(f, c)
+                if blocks is .Some(bs) {
+                    for b in bs { next.push(b) }
+                } else {
+                    next.push(c)
+                }
+            } else {
+                next.push(c)
+            }
+        }
+        f.hunks[hi].content = next
+    }
+}
+
+/// Parses a git diff into the CLI's diff model.
+pub fn cli_diff_parse(raw: str) -> Vec<CliDiffFile> {
+    let parsed = diff_parse(raw)
+    let (headers, bodies) = cli_diff_raw_hunks(raw)
+    let files: Vec<CliDiffFile> = []
+    let raw_idx: u64 = 0
+    for pf in parsed {
+        let cf = CliDiffFile {
+            path: pf.path.clone(),
+            old_path: pf.old_path.clone(),
+            status: pf.status,
+            binary: pf.binary,
+            hunks: [],
+            addition_lines: [],
+            deletion_lines: [],
+        }
+        for ph in pf.hunks {
+            let header: str = if raw_idx < headers.len() {
+                cli_hunk_header_context(headers[raw_idx].clone())
+            } else {
+                ph.header.clone()
+            }
+            let body: Vec<str> = if raw_idx < bodies.len() {
+                bodies[raw_idx].clone()
+            } else {
+                let b: Vec<str> = []
+                for ln in ph.lines {
+                    let prefix = match ln.kind {
+                        LineKind.Context => " ",
+                        LineKind.Add => "+",
+                        LineKind.Del => "-",
+                    }
+                    b.push("${prefix}${ln.text}")
+                }
+                b
+            }
+            let hk = cli_build_hunk(mut cf, ph.clone(), header, body)
+            cf.hunks.push(hk)
+            raw_idx += 1
+        }
+        cli_realign_file(mut cf)
+        files.push(cf)
+    }
+    files
+}
+
+/// The context lines of a hunk (trimmed, at most `max_lines`), as comment anchors store them.
+pub fn cli_hunk_context_lines(f: CliDiffFile, h: CliHunk, max_lines: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for c in h.content {
+        if c.kind != CliContentKind.Context { continue }
+        for i in 0..c.lines {
+            if lines.len() >= max_lines { return lines }
+            let idx = c.addition_index + i
+            let raw = if idx < f.addition_lines.len() { f.addition_lines[idx].clone() } else { "" }
+            lines.push(raw.trim())
+        }
+    }
+    lines
+}
+
+/// The addressable hunks across all files of a diff (`h1`, `h2`, ...).
+pub fn cli_build_hunk_index(files: Vec<CliDiffFile>) -> Vec<CliHunkIndexEntry> {
+    let entries: Vec<CliHunkIndexEntry> = []
+    let counter: u64 = 0
+    for fi in 0..files.len() {
+        let file = files[fi]
+        for hi in 0..file.hunks.len() {
+            counter += 1
+            let h = file.hunks[hi]
+            entries.push(CliHunkIndexEntry {
+                id: "h${counter}",
+                file_path: file.path.clone(),
+                old_start: h.old_start,
+                old_count: h.deleted,
+                new_start: h.new_start,
+                new_count: h.added,
+                context_lines: cli_hunk_context_lines(file, h.clone(), 5),
+                file_index: fi,
+                hunk_index: hi,
+            })
+        }
+    }
+    entries
+}

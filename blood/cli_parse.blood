@@ -1,0 +1,345 @@
+/// A small port of the `node:util` `parseArgs` and citty argument parsing the TypeScript CLI
+/// uses. Options keep their command-line definitions; values distinguish absent, boolean and
+/// string the way the JavaScript code observes them.
+namespace kajji
+
+pub const cli_val_absent: u8 = 0
+pub const cli_val_bool: u8 = 1
+pub const cli_val_str: u8 = 2
+
+pub struct CliValue {
+    kind: u8 = 0
+    bool_val: bool = false
+    str_val: str = ""
+}
+
+pub struct CliOptionDef {
+    name: str = ""
+    short: str = ""
+    is_bool: bool = false
+    has_default: bool = false
+    default_bool: bool = false
+    default_str: str = ""
+}
+
+pub struct CliParsedArgs {
+    defs: Vec<CliOptionDef> = []
+    values: Vec<CliValue> = []
+    positionals: Vec<str> = []
+}
+
+pub fn cli_option_string(name: str, short: str, default_value: Option<str>) -> CliOptionDef {
+    match default_value {
+        .Some(v) => CliOptionDef {
+            name: name.clone(),
+            short: short.clone(),
+            is_bool: false,
+            has_default: true,
+            default_bool: false,
+            default_str: v.clone(),
+        },
+        .None => CliOptionDef {
+            name: name.clone(),
+            short: short.clone(),
+            is_bool: false,
+            has_default: false,
+            default_bool: false,
+            default_str: "",
+        },
+    }
+}
+
+pub fn cli_option_bool(name: str, short: str, default_value: bool) -> CliOptionDef {
+    CliOptionDef {
+        name: name.clone(),
+        short: short.clone(),
+        is_bool: true,
+        has_default: true,
+        default_bool: default_value,
+        default_str: "",
+    }
+}
+
+pub fn cli_option_bool_absent(name: str, short: str) -> CliOptionDef {
+    CliOptionDef {
+        name: name.clone(),
+        short: short.clone(),
+        is_bool: true,
+        has_default: false,
+        default_bool: false,
+        default_str: "",
+    }
+}
+
+/// `keep-config` -> `keepConfig`, the camelCase alias citty adds for hyphenated option names.
+pub fn cli_camel_name(name: str) -> str {
+    if !name.contains("-") { return name.clone() }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let n = name.len()
+    let mut_i: u64 = 0
+    let upper = false
+    while mut_i < n {
+        let b = name.byte(mut_i)
+        if b == '-' && mut_i + 1 < n {
+            upper = true
+            mut_i += 1
+            continue
+        }
+        if upper {
+            if b >= 'a' && b <= 'z' {
+                out.push_byte(b - 32)
+            } else {
+                out.push_byte(b)
+            }
+            upper = false
+        } else {
+            out.push_byte(b)
+        }
+        mut_i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cli_def_index_canonical(defs: Vec<CliOptionDef>, name: str) -> Option<u64> {
+    for i in 0..defs.len() {
+        if defs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// A long-form alias citty exposes for an option: its single-letter alias or its camelCase
+/// name. `--r` and `--m` are alias keys in citty, separate from `revisions` and `message`.
+priv fn cli_def_index_alias(defs: Vec<CliOptionDef>, name: str) -> Option<u64> {
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if d.name == name { continue }
+        if !d.short.is_empty() && d.short == name { return .Some(i) }
+        if cli_camel_name(d.name) == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cli_def_index_short(defs: Vec<CliOptionDef>, short: str) -> Option<u64> {
+    if short.is_empty() { return .None }
+    for i in 0..defs.len() {
+        if defs[i].short == short { return .Some(i) }
+    }
+    .None
+}
+
+pub fn cli_value_truthy(v: CliValue) -> bool {
+    if v.kind == cli_val_bool { return v.bool_val }
+    if v.kind == cli_val_str { return v.str_val.len() > 0 }
+    false
+}
+
+pub fn cli_value_is_undefined(v: CliValue) -> bool {
+    v.kind == cli_val_absent
+}
+
+/// The value as JavaScript's string coercion would pass it as a child-process argument.
+pub fn cli_value_to_str(v: CliValue) -> str {
+    if v.kind == cli_val_bool {
+        if v.bool_val { "true" } else { "false" }
+    } else if v.kind == cli_val_str {
+        v.str_val.clone()
+    } else {
+        "undefined"
+    }
+}
+
+/// `v || fallback`, converted to the string the child process receives.
+pub fn cli_value_or(v: CliValue, fallback: str) -> str {
+    if cli_value_truthy(v) {
+        cli_value_to_str(v)
+    } else {
+        fallback
+    }
+}
+
+/// `v ?? fallback`, converted to the string the child process receives.
+pub fn cli_value_coalesce(v: CliValue, fallback: str) -> str {
+    if cli_value_is_undefined(v) {
+        fallback
+    } else {
+        cli_value_to_str(v)
+    }
+}
+
+priv fn cli_long_option_value(
+    d: CliOptionDef,
+    has_val: bool,
+    val_str: str,
+    has_next: bool,
+    next_val: str,
+) -> (CliValue, bool) {
+    if has_val {
+        return (CliValue { kind: cli_val_str, bool_val: false, str_val: val_str.clone() }, false)
+    }
+    if !d.is_bool {
+        if has_next {
+            return (CliValue { kind: cli_val_str, bool_val: false, str_val: next_val.clone() }, true)
+        }
+        return (CliValue { kind: cli_val_bool, bool_val: true, str_val: "" }, false)
+    }
+    (CliValue { kind: cli_val_bool, bool_val: true, str_val: "" }, false)
+}
+
+pub fn cli_parse_args(args: Vec<str>, defs: Vec<CliOptionDef>) -> CliParsedArgs {
+    let values: Vec<CliValue> = []
+    for d in defs {
+        if d.has_default {
+            if d.is_bool {
+                values.push(CliValue { kind: cli_val_bool, bool_val: d.default_bool, str_val: "" })
+            } else {
+                values.push(CliValue { kind: cli_val_str, bool_val: false, str_val: d.default_str.clone() })
+            }
+        } else {
+            values.push(CliValue { kind: cli_val_absent, bool_val: false, str_val: "" })
+        }
+    }
+    // citty parses long alias keys (`--m`, `--r`, `--keepConfig`) into separate entries and
+    // copies them to the canonical option only when the canonical option is still undefined.
+    let alias_values: Vec<CliValue> = []
+    let alias_set: Vec<bool> = []
+    for _ in 0..defs.len() {
+        alias_values.push(CliValue { kind: cli_val_absent, bool_val: false, str_val: "" })
+        alias_set.push(false)
+    }
+    let positionals: Vec<str> = []
+    let negated: Vec<str> = []
+    let n = args.len()
+    let i: u64 = 0
+    while i < n {
+        let a = args[i].clone()
+        if a == "--" {
+            let j = i + 1
+            while j < n {
+                positionals.push(args[j].clone())
+                j += 1
+            }
+            i = n
+            continue
+        }
+        if a.starts_with("--no-") && a.len() > 5 {
+            let part: view str = a[5..]
+            negated.push(part.to_owned())
+            i += 1
+            continue
+        }
+        if a.starts_with("--") && a.len() > 2 {
+            let rest: view str = a[2..]
+            let eq: Option<u64> = try { .Some(std.text.find_from(rest, "=", 0)?) } catch { std.NotFound { .. } => .None }
+            let name = match eq {
+                .Some(at) => {
+                    let nv: view str = rest[0..at]
+                    nv.to_owned()
+                }
+                .None => rest.to_owned(),
+            }
+            let has_val = eq is .Some(_)
+            let val_str = match eq {
+                .Some(at) => {
+                    let tail: view str = rest[at + 1..]
+                    tail.to_owned()
+                }
+                .None => "",
+            }
+            let canonical = cli_def_index_canonical(defs, name)
+            if canonical is .Some(idx) {
+                let d = defs[idx]
+                let has_next = i + 1 < n
+                let next_val = if has_next { args[i + 1].clone() } else { "" }
+                let parsed = cli_long_option_value(d, has_val, val_str, has_next, next_val)
+                let consumed = match parsed {
+                    (v, c) => {
+                        values.items.set(idx, v)
+                        c
+                    }
+                }
+                if consumed { i += 1 }
+            } else if cli_def_index_alias(defs, name) is .Some(idx) {
+                let d = defs[idx]
+                let has_next = i + 1 < n
+                let next_val = if has_next { args[i + 1].clone() } else { "" }
+                let parsed = cli_long_option_value(d, has_val, val_str, has_next, next_val)
+                let consumed = match parsed {
+                    (v, c) => {
+                        alias_values.items.set(idx, v)
+                        alias_set.items.set(idx, true)
+                        c
+                    }
+                }
+                if consumed { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let mut_pos: u64 = 1
+            while mut_pos < a.len() {
+                let c_view: view str = a[mut_pos..mut_pos + 1]
+                let c = c_view.to_owned()
+                let found = cli_def_index_short(defs, c)
+                match found {
+                    .Some(idx) => {
+                        let d = defs[idx]
+                        if d.is_bool {
+                            values.items.set(idx, CliValue { kind: cli_val_bool, bool_val: true, str_val: "" })
+                            mut_pos += 1
+                        } else {
+                            if mut_pos + 1 < a.len() {
+                                let tail: view str = a[mut_pos + 1..]
+                                values.items.set(idx, CliValue { kind: cli_val_str, bool_val: false, str_val: tail.to_owned() })
+                            } else if i + 1 < n {
+                                i += 1
+                                let next = args[i].clone()
+                                values.items.set(idx, CliValue { kind: cli_val_str, bool_val: false, str_val: next })
+                            } else {
+                                values.items.set(idx, CliValue { kind: cli_val_bool, bool_val: true, str_val: "" })
+                            }
+                            mut_pos = a.len()
+                        }
+                    }
+                    .None => {
+                        mut_pos += 1
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        positionals.push(a)
+        i += 1
+    }
+    // `--no-x` flags are applied after parsing. A canonical name overrides the canonical
+    // option; an alias name only overrides that alias (and copies to the canonical option if
+    // that option is undefined).
+    for raw_name in negated {
+        if cli_def_index_canonical(defs, raw_name) is .Some(idx) {
+            values.items.set(idx, CliValue { kind: cli_val_bool, bool_val: false, str_val: "" })
+        } else if cli_def_index_alias(defs, raw_name) is .Some(idx) {
+            alias_values.items.set(idx, CliValue { kind: cli_val_bool, bool_val: false, str_val: "" })
+            alias_set.items.set(idx, true)
+        }
+    }
+    for idx in 0..defs.len() {
+        if alias_set[idx] && values[idx].kind == cli_val_absent {
+            values.items.set(idx, alias_values[idx].clone())
+        }
+    }
+    CliParsedArgs { defs: defs.clone(), values, positionals }
+}
+
+pub fn cli_parsed_get(p: CliParsedArgs, name: str) -> CliValue {
+    for i in 0..p.defs.len() {
+        if p.defs[i].name == name {
+            if i < p.values.len() { return p.values[i].clone() }
+        }
+    }
+    CliValue { kind: cli_val_absent, bool_val: false, str_val: "" }
+}
+
+pub fn cli_parsed_flag(p: CliParsedArgs, name: str) -> bool {
+    cli_value_truthy(cli_parsed_get(p, name))
+}

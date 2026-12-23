@@ -1,0 +1,580 @@
+namespace kajji
+
+priv struct GithubTestRun {
+    tag: str = ""
+    program: str = ""
+    args: Vec<str> = []
+}
+
+priv fn github_test_bm(name: str, remote: str, change: str, commit: str) -> str {
+    "__BJ__${name}__BJ__${name}__BJ__${remote}__BJ__cshort__BJ__kshort__BJ__${change}__BJ__${commit}__BJ__desc"
+}
+
+priv fn github_test_last_run(s: State) -> GithubTestRun {
+    let i = s.outbox.len()
+    while i > 0 {
+        let idx = i - 1
+        if s.outbox[idx] is Req.Run { tag, program, args } {
+            return GithubTestRun { tag: tag.clone(), program: program.clone(), args: args.clone() }
+        }
+        i = idx
+    }
+    GithubTestRun {}
+}
+
+priv fn github_test_run_count(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.outbox.len() {
+        if s.outbox[i] is Req.Run { .. } { n += 1 }
+    }
+    n
+}
+
+priv fn github_test_args_are(actual: Vec<str>, want: Vec<str>) {
+    assert actual.len() == want.len()
+    for i in 0..want.len() {
+        assert actual[i] == want[i]
+    }
+}
+
+priv fn github_test_expect(s: State, tag: str, program: str, want: Vec<str>) {
+    let r = github_test_last_run(s)
+    assert r.tag == tag
+    assert r.program == program
+    github_test_args_are(r.args, want)
+}
+
+priv fn github_test_state() -> State {
+    let s = State.new("/repo", "repo")
+    s.log_loading = false
+    s.commits = [
+        Commit {
+            change_id: "aaaa1111bbbb",
+            commit_id: "11111111",
+            description: "feat",
+            bookmarks: ["feature"],
+            lines: [text_plain("@  aaaa1111 feat")],
+        },
+    ]
+    s.bookmarks = [
+        Bookmark { name: "feature", remote: "", change_id: "aaaa1111bbbb", commit_id: "11111111" },
+    ]
+    s
+}
+
+test "github parses GitHub remote URLs only" {
+    assert github_parse_remote_url("https://github.com/acme/repo.git") == .Some("acme/repo")
+    assert github_parse_remote_url("https://github.com/acme/repo") == .Some("acme/repo")
+    assert github_parse_remote_url("http://github.com/acme/repo") == .Some("acme/repo")
+    assert github_parse_remote_url("git@github.com:acme/repo.git") == .Some("acme/repo")
+    assert github_parse_remote_url("git@github.com:acme/repo") == .Some("acme/repo")
+    assert github_parse_remote_url(" ssh://git@github.com/acme/repo.git\n") == .Some("acme/repo")
+    assert github_parse_remote_url("/tmp/local-bare.git") == .None
+    assert github_parse_remote_url("https://gitlab.com/acme/repo") == .None
+    assert github_parse_remote_url("https://github.com/acme") == .None
+    assert github_parse_remote_url("https://github.com/acme/repo/extra") == .None
+    assert github_parse_remote_url("https://github.com/acme/") == .None
+}
+
+test "github parses gh repo view and the trunk query" {
+    assert github_parse_repo_view(true, "acme/repo\n") == .Some("acme/repo")
+    assert github_parse_repo_view(false, "acme/repo") == .None
+    assert github_parse_repo_view(true, "") == .None
+    assert github_parse_repo_view(true, "acme") == .None
+    assert github_parse_repo_view(true, "acme/repo/extra") == .None
+    assert github_in_trunk(true, "abc123\n")
+    assert !github_in_trunk(true, "  \n")
+    assert !github_in_trunk(false, "abc123")
+}
+
+test "github decides whether a bookmark needs a push" {
+    let local = Bookmark { name: "feature", remote: "", change_id: "c1", commit_id: "k1" }
+    assert github_needs_push(local, [])
+    assert github_needs_push(local, [Bookmark { name: "feature", remote: "origin", change_id: "c1", commit_id: "k0" }])
+    assert github_needs_push(local, [Bookmark { name: "feature", remote: "origin", change_id: "c1", commit_id: "" }])
+    assert !github_needs_push(local, [Bookmark { name: "feature", remote: "origin", change_id: "c1", commit_id: "k1" }])
+    assert !github_needs_push(Bookmark { name: "feature", remote: "origin", change_id: "c1", commit_id: "k1" }, [])
+    assert !github_needs_push(Bookmark { name: "feature", remote: "", change_id: "", commit_id: "k1" }, [])
+}
+
+test "github finds bookmarks by name and by change id" {
+    let all: Vec<Bookmark> = [
+        Bookmark { name: "feature", remote: "origin", change_id: "c1", commit_id: "k1" },
+        Bookmark { name: "feature", remote: "", change_id: "c1", commit_id: "k2" },
+        Bookmark { name: "other", remote: "", change_id: "c2, c3", commit_id: "k3" },
+    ]
+    let local = github_find_bookmark(all, "feature", false)
+    assert local is .Some(b) && b.commit_id == "k2"
+    assert github_find_bookmark(all, "feature", true) is .Some(_)
+    let remote_only: Vec<Bookmark> = [Bookmark { name: "only", remote: "origin", change_id: "c1", commit_id: "k1" }]
+    assert github_find_bookmark(remote_only, "only", false) is .Some(_)
+    assert github_find_bookmark(remote_only, "only", true) is .None
+    assert github_find_bookmark(all, "missing", false) is .None
+    assert github_change_ids_contain("c2, c3", "c3")
+    assert github_change_ids_contain("c1", "c1")
+    assert !github_change_ids_contain("c2, c3", "c1")
+    assert !github_change_ids_contain("c1", "")
+    assert github_bookmark_for_change(all, "c3", false) is .Some(b) && b.name == "other"
+    assert github_bookmark_for_change(all, "c1", true) is .Some(b) && b.commit_id == "k2"
+    let remote_only_change: Vec<Bookmark> = [Bookmark { name: "only", remote: "origin", change_id: "c1", commit_id: "k1" }]
+    assert github_bookmark_for_change(remote_only_change, "c1", true) is .None
+    assert github_bookmark_for_change(remote_only_change, "c1", false) is .Some(_)
+}
+
+test "github resolves a bookmark after a direct push" {
+    let out = "${github_test_bm("push-aaaa", "origin", "aaaa1111bbbb", "11111111")}\n"
+    let found = github_resolve_bookmark(true, out, "aaaa1111bbbb")
+    assert found is .Some(b) && b.name == "push-aaaa"
+    assert github_resolve_bookmark(false, out, "aaaa1111bbbb") is .None
+    assert github_resolve_bookmark(true, out, "other") is .None
+}
+
+test "github parses PR numbers, errors, names and missing programs" {
+    assert github_parse_pr_number(true, "42\n") == "42"
+    assert github_parse_pr_number(true, "\n  7\n8\n") == "7"
+    assert github_parse_pr_number(true, "") == ""
+    assert github_parse_pr_number(true, "null\n") == ""
+    assert github_parse_pr_number(false, "42") == ""
+    assert github_error_line("first line\nsecond", "", "fallback") == "first line"
+    assert github_error_line("", "out line\nmore", "fallback") == "out line"
+    assert github_error_line("", "  \n", "fallback") == "fallback"
+    assert github_error_line("\u{1b}[31mbad\u{1b}[0m\nmore", "", "fallback") == "bad"
+    assert github_valid_bookmark_name("feature/x-1")
+    assert !github_valid_bookmark_name("")
+    assert !github_valid_bookmark_name("has space")
+    assert !github_valid_bookmark_name("tab\tname")
+    assert github_program_missing("could not run gh", "gh")
+    assert !github_program_missing("could not run jj", "gh")
+}
+
+test "github pure decision helpers cover every branch" {
+    assert github_after_trunk(true, "abc\n", GithubTarget.Bookmark) == .Browse
+    assert github_after_trunk(false, "", GithubTarget.Bookmark) == .CheckPush
+    assert github_after_trunk(false, "", GithubTarget.Direct) == .PushChange
+    assert github_after_trunk(false, "", GithubTarget.Prompt) == .PromptBookmark
+
+    let bookmark = Bookmark { name: "feature", remote: "", change_id: "c1", commit_id: "k1" }
+    assert github_after_check_push(false, "", bookmark) == .FindPr
+    let same = "${github_test_bm("feature", "origin", "c1", "k1")}\n"
+    assert github_after_check_push(true, same, bookmark) == .FindPr
+    let behind = "${github_test_bm("feature", "origin", "c1", "k0")}\n"
+    assert github_after_check_push(true, behind, bookmark) == .PushBookmark
+    assert github_after_check_push(true, "", bookmark) == .PushBookmark
+
+    assert github_after_find_pr(false, "") == .Stop
+    assert github_after_find_pr(true, "42\n") == .ViewPr
+    assert github_after_find_pr(true, "") == .CreatePr
+    assert github_after_find_pr(true, "null\n") == .CreatePr
+}
+
+test "opening a bookmark PR resolves the repo, pushes when behind and creates the PR" {
+    let s = github_test_state()
+    perform(mut s, Act.OpenPr)
+    github_test_expect(s, "github.remote", "git", ["remote", "get-url", "origin"])
+
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo.git\n", "")
+    assert s.github_flow.repo == "acme/repo"
+    github_test_expect(s, "github.trunk", "jj", [
+        "--no-pager", "--color", "never", "log", "-r", "11111111 & ::trunk()", "--no-graph", "-T", "change_id",
+    ])
+
+    github_ran(mut s, "github.trunk", false, "", "")
+    let run = github_test_last_run(s)
+    assert run.tag == "github.bookmarks"
+    assert run.program == "jj"
+    assert run.args.contains("--all-remotes")
+
+    let behind = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "00000000")}\n"
+    github_ran(mut s, "github.bookmarks", true, behind, "")
+    github_test_expect(s, "github.push", "jj", [
+        "--no-pager", "--color", "never", "git", "push", "--bookmark", "feature",
+    ])
+
+    github_ran(mut s, "github.push", true, "", "")
+    github_test_expect(s, "github.find_pr", "gh", [
+        "pr", "list", "--head", "feature", "--state", "open", "--json", "number", "--jq", ".[].number", "--repo", "acme/repo",
+    ])
+
+    github_ran(mut s, "github.find_pr", true, "", "")
+    github_test_expect(s, "github.create_pr", "gh", [
+        "pr", "create", "--web", "--head", "feature",
+    ])
+
+    github_ran(mut s, "github.create_pr", true, "", "")
+    assert !s.github_flow.active
+    assert !s.notice_error
+    assert s.notice == "Opened PR for feature"
+}
+
+test "opening an existing PR uses gh pr view and skips the push when origin matches" {
+    let s = github_test_state()
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "git@github.com:acme/repo.git\n", "")
+    github_ran(mut s, "github.trunk", true, "", "")
+    let same = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "11111111")}\n"
+    github_ran(mut s, "github.bookmarks", true, same, "")
+    github_test_expect(s, "github.find_pr", "gh", [
+        "pr", "list", "--head", "feature", "--state", "open", "--json", "number", "--jq", ".[].number", "--repo", "acme/repo",
+    ])
+
+    github_ran(mut s, "github.find_pr", true, "42\n", "")
+    github_test_expect(s, "github.view_pr", "gh", [
+        "pr", "view", "42", "--web", "--repo", "acme/repo",
+    ])
+
+    github_ran(mut s, "github.view_pr", true, "", "")
+    assert !s.github_flow.active
+    assert s.notice == "Opened PR #42"
+}
+
+test "opening a trunk revision browses the commit instead of a PR" {
+    let s = github_test_state()
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut s, "github.trunk", true, "aaaa1111bbbb\n", "")
+    github_test_expect(s, "github.browse", "gh", ["browse", "11111111"])
+    github_ran(mut s, "github.browse", true, "", "")
+    assert !s.github_flow.active
+    assert !s.notice_error
+    assert s.notice == "Opened commit 11111111"
+}
+
+test "a non-GitHub origin falls back to gh repo view and reports missing gh or no repo" {
+    let s = github_test_state()
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "/tmp/local-bare.git\n", "")
+    github_test_expect(s, "github.repo", "gh", [
+        "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner",
+    ])
+    github_ran(mut s, "github.repo", true, "acme/repo\n", "")
+    assert s.github_flow.repo == "acme/repo"
+    assert github_test_last_run(s).tag == "github.trunk"
+
+    let missing = github_test_state()
+    perform(mut missing, Act.OpenPr)
+    github_ran(mut missing, "github.remote", false, "", "could not run git")
+    let before = github_test_run_count(missing)
+    github_ran(mut missing, "github.repo", false, "", "could not run gh")
+    assert !missing.github_flow.active
+    assert missing.notice_error && missing.notice == "gh is not installed"
+    assert github_test_run_count(missing) == before
+
+    let not_gh = github_test_state()
+    perform(mut not_gh, Act.OpenPr)
+    github_ran(mut not_gh, "github.remote", true, "/tmp/remote", "")
+    github_ran(mut not_gh, "github.repo", false, "", "none of the git remotes point to a GitHub repo")
+    assert !not_gh.github_flow.active
+    assert not_gh.notice_error && not_gh.notice == "Not a GitHub repository"
+}
+
+test "a revision without a bookmark asks for a name, creates the bookmark and pushes it" {
+    let s = github_test_state()
+    s.commits[0].bookmarks = []
+    s.commits[0].change_id = "aaaa1111bbbb"
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo", "")
+    let before = github_test_run_count(s)
+    github_ran(mut s, "github.trunk", false, "", "")
+    assert github_test_run_count(s) == before
+    assert s.modal.kind == ModalKind.Input
+    assert s.modal.purpose == Purpose.PrBookmark
+    assert s.modal.title == "Create bookmark to open PR"
+    assert s.modal.input.text() == "push-aaaa1111"
+    assert s.modal.subject[0] == "aaaa1111bbbb"
+
+    github_submit(mut s, "  my-pr  ", s.modal.subject.clone())
+    github_test_expect(s, "github.create", "jj", [
+        "--no-pager", "--color", "never", "bookmark", "create", "my-pr", "-r", "aaaa1111bbbb",
+    ])
+    assert s.github_flow.bookmark == "my-pr"
+
+    github_ran(mut s, "github.create", true, "", "")
+    github_test_expect(s, "github.push", "jj", [
+        "--no-pager", "--color", "never", "git", "push", "--bookmark", "my-pr",
+    ])
+    github_ran(mut s, "github.push", true, "", "")
+    assert github_test_last_run(s).tag == "github.find_pr"
+}
+
+test "the bookmark name modal rejects empty names and names with spaces" {
+    let s = github_test_state()
+    s.github_flow.active = true
+    let subject: Vec<str> = ["aaaa1111bbbb", "aaaa1111bbbb", "11111111"]
+    github_submit(mut s, "   ", subject)
+    assert !s.github_flow.active
+    assert s.notice_error && s.notice == "Bookmark name cannot be empty"
+    assert github_test_run_count(s) == 0
+
+    let s2 = github_test_state()
+    s2.github_flow.active = true
+    github_submit(mut s2, "bad name", subject)
+    assert !s2.github_flow.active
+    assert s2.notice_error && s2.notice == "Bookmark name cannot contain spaces"
+    assert github_test_run_count(s2) == 0
+}
+
+test "the direct variant pushes the change and finds the bookmark for it" {
+    let s = github_test_state()
+    s.commits[0].bookmarks = []
+    perform(mut s, Act.OpenPrDirect)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut s, "github.trunk", false, "", "")
+    github_test_expect(s, "github.push_change", "jj", [
+        "--no-pager", "--color", "never", "git", "push", "--change", "aaaa1111bbbb",
+    ])
+
+    github_ran(mut s, "github.push_change", true, "", "")
+    let run = github_test_last_run(s)
+    assert run.tag == "github.resolve" && run.program == "jj"
+
+    let out = "${github_test_bm("push-aaaa1111", "origin", "aaaa1111bbbb", "11111111")}\n"
+    github_ran(mut s, "github.resolve", true, out, "")
+    assert s.github_flow.bookmark == "push-aaaa1111"
+    assert github_test_last_run(s).tag == "github.find_pr"
+
+    let none = github_test_state()
+    none.commits[0].bookmarks = []
+    perform(mut none, Act.OpenPrDirect)
+    github_ran(mut none, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut none, "github.trunk", false, "", "")
+    github_ran(mut none, "github.push_change", true, "", "")
+    github_ran(mut none, "github.resolve", true, "", "")
+    assert !none.github_flow.active
+    assert none.notice_error
+    assert none.notice == "Pushed the change, but couldn't resolve its bookmark yet. Try 'O' again."
+}
+
+test "a deleted or remote bookmark in the bookmarks panel is refused" {
+    let s = github_test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks = [Bookmark { name: "gone", remote: "", change_id: "" }]
+    let before = github_test_run_count(s)
+    perform(mut s, Act.OpenPr)
+    assert s.notice_error && s.notice == "Bookmark has no target change"
+    assert github_test_run_count(s) == before
+
+    let r = github_test_state()
+    r.focus = Focus.Bookmarks
+    r.bookmarks = [Bookmark { name: "main", remote: "origin", change_id: "c1", commit_id: "k1" }]
+    perform(mut r, Act.OpenPr)
+    assert r.notice_error && r.notice == "Only local bookmarks can be opened"
+    assert github_test_run_count(r) == 0
+}
+
+test "push and gh failures stop the flow and show the first error line" {
+    let s = github_test_state()
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut s, "github.trunk", false, "", "")
+    github_ran(mut s, "github.bookmarks", true, "", "")
+    github_ran(mut s, "github.push", false, "", "error: bookmark is conflicted\nmore")
+    assert !s.github_flow.active
+    assert s.notice_error && s.notice == "error: bookmark is conflicted"
+
+    let same = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "11111111")}\n"
+    let f = github_test_state()
+    perform(mut f, Act.OpenPr)
+    github_ran(mut f, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut f, "github.trunk", false, "", "")
+    github_ran(mut f, "github.bookmarks", true, same, "")
+    assert github_test_last_run(f).tag == "github.find_pr"
+    github_ran(mut f, "github.find_pr", false, "", "HTTP 401: authentication failed\nrun gh auth login")
+    assert !f.github_flow.active
+    assert f.notice_error && f.notice == "HTTP 401: authentication failed"
+
+    let missing = github_test_state()
+    perform(mut missing, Act.OpenPr)
+    github_ran(mut missing, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut missing, "github.trunk", false, "", "")
+    github_ran(mut missing, "github.bookmarks", true, same, "")
+    github_ran(mut missing, "github.find_pr", false, "", "could not run gh")
+    assert !missing.github_flow.active
+    assert missing.notice_error && missing.notice == "gh is not installed"
+}
+
+test "a direct push bookmark is resolved to a remote bookmark without another push" {
+    let s = github_test_state()
+    s.bookmarks = [Bookmark { name: "feature", remote: "origin", change_id: "aaaa1111bbbb", commit_id: "11111111" }]
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo", "")
+    github_ran(mut s, "github.trunk", false, "", "")
+    let out = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "11111111")}\n"
+    github_ran(mut s, "github.bookmarks", true, out, "")
+    assert github_test_last_run(s).tag == "github.find_pr"
+    assert github_test_last_run(s).program == "gh"
+}
+
+priv fn github_test_pr_json(number: u64, head: str) -> str {
+    "{\"data\":{\"repository\":{\"h0\":{\"associatedPullRequests\":{\"nodes\":[{\"number\":${number},\"headRefName\":\"${head}\",\"baseRefName\":\"main\",\"state\":\"OPEN\",\"merged\":false,\"updatedAt\":\"2026-01-02T00:00:00Z\",\"createdAt\":\"2026-01-01T00:00:00Z\"}]}}}}}"
+}
+
+test "github parses the GraphQL pull request answer by branch" {
+    let json = "{\"data\":{\"repository\":{\"h0\":{\"associatedPullRequests\":{\"nodes\":[{\"number\":42,\"headRefName\":\"feature\",\"baseRefName\":\"main\",\"state\":\"OPEN\",\"merged\":false,\"updatedAt\":\"2026-01-02T00:00:00Z\",\"createdAt\":\"2026-01-01T00:00:00Z\"}]}},\"p0\":{\"nodes\":[{\"number\":41,\"headRefName\":\"feature\",\"state\":\"OPEN\",\"updatedAt\":\"2026-01-01T00:00:00Z\"},{\"number\":99,\"headRefName\":\"feature\",\"state\":\"MERGED\"},{\"number\":7,\"headRefName\":\"main\",\"state\":\"OPEN\"}]},\"p1\":{\"nodes\":[{\"number\":43,\"headRefName\":\"main\",\"updatedAt\":\"2026-01-03T00:00:00Z\"}]}}}}"
+    let prs = github_parse_prs(true, json)
+    assert prs.len() == 2
+    let feature = github_pr_for_branch(prs, "feature")
+    assert feature is .Some(p) && p.number == 42 && p.base == "main" && p.state == "OPEN" && !p.merged
+    assert feature is .Some(p) && p.created_at == "2026-01-01T00:00:00Z" && p.updated_at == "2026-01-02T00:00:00Z"
+    let main = github_pr_for_branch(prs, "main")
+    assert main is .Some(p) && p.number == 43
+    assert github_pr_number(prs, "feature") == .Some(42)
+    assert github_pr_number(prs, "missing") == .None
+    assert github_pr_for_branch(prs, "missing") is .None
+}
+
+test "github PR parser prefers newer or larger numbers and rejects invalid answers" {
+    let numbered = "{\"data\":{\"repository\":{\"p0\":{\"nodes\":[{\"number\":5,\"headRefName\":\"b\"},{\"number\":8,\"headRefName\":\"b\"}]}}}}"
+    let prs = github_parse_prs(true, numbered)
+    assert prs.len() == 1 && prs[0].number == 8
+    let older = "{\"data\":{\"repository\":{\"p0\":{\"nodes\":[{\"number\":9,\"headRefName\":\"b\",\"updatedAt\":\"2026-01-05T00:00:00Z\"},{\"number\":4,\"headRefName\":\"b\",\"updatedAt\":\"2026-01-04T00:00:00Z\"}]}}}}"
+    assert github_pr_number(github_parse_prs(true, older), "b") == .Some(9)
+    let nullable = "{\"data\":{\"repository\":{\"h0\":null,\"p0\":{\"nodes\":[{\"number\":1,\"headRefName\":\"b\"},{\"number\":2},{\"headRefName\":\"b\"}]}}}}"
+    let one = github_parse_prs(true, nullable)
+    assert one.len() == 1 && one[0].number == 1
+    assert github_parse_prs(false, numbered).len() == 0
+    assert github_parse_prs(true, "not json").len() == 0
+    assert github_parse_prs(true, "{\"errors\":[{\"message\":\"bad\"}],\"data\":{}}").len() == 0
+    assert github_parse_prs(true, "{\"data\":{\"repository\":{}}}").len() == 0
+    assert github_parse_prs(true, "{\"data\":{\"repository\":{\"p0\":{\"nodes\":\"nope\"}}}}").len() == 0
+}
+
+test "github PR query mirrors the TS GraphQL query and sorts heads" {
+    let bookmarks: Vec<Bookmark> = [
+        Bookmark { name: "zeta", change_id: "c1" },
+        Bookmark { name: "alpha", change_id: "c2" },
+        Bookmark { name: "alpha", change_id: "c3" },
+        Bookmark { name: "deleted", change_id: "" },
+        Bookmark { name: "remote", remote: "origin", change_id: "c4" },
+    ]
+    let heads = github_prs_heads(bookmarks)
+    assert heads.len() == 2 && heads[0] == "alpha" && heads[1] == "zeta"
+    let q = github_prs_query(["feature/greeting"])
+    assert q.starts_with("query PullRequestsByHead($$owner: String!, $$name: String!)")
+    assert q.contains("h0: ref(qualifiedName: \"refs/heads/feature/greeting\")")
+    assert q.contains("p0: pullRequests(first: 20, states: OPEN, headRefName: \"feature/greeting\")")
+    assert q.contains("nodes { number headRefName baseRefName state merged updatedAt createdAt }")
+    let qq = github_prs_query(["a\"b"])
+    assert qq.contains("\"a\\\"b\"")
+}
+
+test "github PR marker is #N in the row content colour" {
+    let pal = Palette.dark()
+    let prs: Vec<GithubPr> = [GithubPr { branch: "feature", number: 42, state: "OPEN" }]
+    let m = github_pr_marker(prs, "feature", false, pal)
+    assert m is .Some(t) && t.s == "#42" && t.spans.len() == 1 && t.spans[0].fg == pal.text_muted
+    let active = github_pr_marker(prs, "feature", true, pal)
+    assert active is .Some(t) && t.spans.len() == 1 && t.spans[0].fg == pal.selection_text
+    assert github_pr_marker(prs, "other", false, pal) is .None
+    let bm = Bookmark { name: "feature", change_id: "abc", change_short: "abc", description: "work" }
+    let row = bookmarks_row_text_with_prs(bm, pal, [bm.clone()], false, prs)
+    assert row.s == "feature #42 abc work"
+    let deleted = Bookmark { name: "feature", change_id: "" }
+    let gone = bookmarks_row_text_with_prs(deleted, pal, [deleted.clone()], false, prs)
+    assert gone.s == "feature –deleted "
+}
+
+test "github PR refresh enqueues the remote, repo and GraphQL commands" {
+    let s = github_test_state()
+    s.github_prs_enabled = true
+    s.outbox.clear()
+    github_prs_refresh(mut s)
+    github_test_expect(s, "github.prs.remote", "git", ["remote", "get-url", "origin"])
+    assert s.github_prs_loading
+    github_prs_refresh(mut s)
+    assert github_test_run_count(s) == 1
+
+    github_ran(mut s, "github.prs.remote", true, "https://github.com/acme/repo.git\n", "")
+    let run = github_test_last_run(s)
+    assert run.tag == "github.prs.data" && run.program == "gh"
+    assert run.args.len() == 8
+    assert run.args[0] == "api" && run.args[1] == "graphql"
+    assert run.args[2] == "-f" && run.args[3] == "owner=acme"
+    assert run.args[4] == "-f" && run.args[5] == "name=repo"
+    assert run.args[6] == "-f" && run.args[7].starts_with("query=query PullRequestsByHead")
+
+    github_ran(mut s, "github.prs.data", true, github_test_pr_json(42, "feature"), "")
+    assert !s.github_prs_loading
+    assert s.github_prs_repo == "acme/repo"
+    assert github_pr_number(s.github_prs, "feature") == .Some(42)
+
+    s.outbox.clear()
+    github_prs_refresh(mut s)
+    assert github_test_last_run(s).tag == "github.prs.data"
+}
+
+test "github PR refresh falls back to gh repo view and fails silently" {
+    let s = github_test_state()
+    s.github_prs_enabled = true
+    s.outbox.clear()
+    github_prs_refresh(mut s)
+    github_ran(mut s, "github.prs.remote", false, "", "could not run git")
+    github_test_expect(s, "github.prs.repo", "gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+    github_ran(mut s, "github.prs.repo", true, "acme/repo\n", "")
+    assert github_test_last_run(s).tag == "github.prs.data"
+    github_ran(mut s, "github.prs.data", false, "", "could not run gh")
+    assert !s.github_prs_loading
+    assert s.github_prs.len() == 0
+    assert s.notice.is_empty() && !s.notice_error
+
+    let no_gh = github_test_state()
+    no_gh.github_prs_enabled = true
+    no_gh.outbox.clear()
+    github_prs_refresh(mut no_gh)
+    github_ran(mut no_gh, "github.prs.remote", true, "/tmp/local", "")
+    github_ran(mut no_gh, "github.prs.repo", false, "", "could not run gh")
+    assert !no_gh.github_prs_loading && no_gh.github_prs.len() == 0 && no_gh.notice.is_empty()
+
+    let empty = github_test_state()
+    empty.bookmarks = [Bookmark { name: "gone", change_id: "" }]
+    empty.github_prs = [GithubPr { branch: "feature", number: 1 }]
+    empty.github_prs_enabled = true
+    empty.outbox.clear()
+    github_prs_refresh(mut empty)
+    assert empty.outbox.len() == 0 && empty.github_prs.len() == 0
+
+    let off = github_test_state()
+    off.outbox.clear()
+    github_prs_refresh(mut off)
+    assert off.outbox.len() == 0
+}
+
+test "the open flow uses a known PR number instead of gh pr list" {
+    let s = github_test_state()
+    s.github_prs = [GithubPr { branch: "feature", number: 42, state: "OPEN" }]
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo.git\n", "")
+    github_ran(mut s, "github.trunk", false, "", "")
+    let same = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "11111111")}\n"
+    github_ran(mut s, "github.bookmarks", true, same, "")
+    github_test_expect(s, "github.view_pr", "gh", ["pr", "view", "42", "--web", "--repo", "acme/repo"])
+    github_ran(mut s, "github.view_pr", true, "", "")
+    assert !s.github_flow.active
+    assert s.notice == "Opened PR #42"
+}
+
+test "creating a PR refreshes the pull request data" {
+    let s = github_test_state()
+    s.github_prs_enabled = true
+    s.github_prs_repo = "acme/repo"
+    perform(mut s, Act.OpenPr)
+    github_ran(mut s, "github.remote", true, "https://github.com/acme/repo.git\n", "")
+    github_ran(mut s, "github.trunk", false, "", "")
+    let same = "${github_test_bm("feature", "origin", "aaaa1111bbbb", "11111111")}\n"
+    github_ran(mut s, "github.bookmarks", true, same, "")
+    github_ran(mut s, "github.find_pr", true, "", "")
+    github_test_expect(s, "github.create_pr", "gh", ["pr", "create", "--web", "--head", "feature"])
+    s.outbox.clear()
+    github_ran(mut s, "github.create_pr", true, "", "")
+    assert s.notice == "Opened PR for feature"
+    assert github_test_last_run(s).tag == "github.prs.data"
+    assert s.github_prs_loading
+}
+
+test "a finished command refreshes the pull request data" {
+    let s = github_test_state()
+    s.github_prs_enabled = true
+    s.outbox.clear()
+    let entry = CmdEntry { command: "jj git fetch", ok: true, output: [] }
+    op_done(mut s, move entry)
+    assert github_test_last_run(s).tag == "github.prs.remote"
+}

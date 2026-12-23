@@ -1,0 +1,207 @@
+/// Turns text with ANSI color codes, as `jj --color always` prints it, into `Text`.
+namespace kajji
+
+/// `s` without its escape sequences.
+pub fn ansi_strip(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 27 && i + 1 < n && s.byte(i + 1) == '[' {
+            i += 2
+            while i < n && !(s.byte(i) >= 64 && s.byte(i) <= 126) { i += 1 }
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ansi_params(s: str, from: u64, to: u64) -> Vec<u64> {
+    let params: Vec<u64> = []
+    let cur: u64 = 0
+    let have = false
+    let i = from
+    while i < to {
+        let c = s.byte(i)
+        if c == ';' {
+            params.push(cur)
+            cur = 0
+            have = false
+        } else if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0').to_u64()
+            have = true
+        }
+        i += 1
+    }
+    if have || params.len() > 0 { params.push(cur) }
+    if params.len() == 0 { params.push(0) }
+    params
+}
+
+/// One of the 16 basic colors, as the fixed shade kajji draws it in. jj's output looks the same
+/// in every terminal this way, whatever palette the terminal has. The two whites become the
+/// default text color, so they stay readable on a light background.
+pub fn ansi_color(n: u8) -> tui.Color {
+    match n {
+        0 => tui.Color.hex(0x1d1f21),
+        1 => tui.Color.hex(0xcc6666),
+        2 => tui.Color.hex(0xb5bd68),
+        3 => tui.Color.hex(0xf0c674),
+        4 => tui.Color.hex(0x81a2be),
+        5 => tui.Color.hex(0xb294bb),
+        6 => tui.Color.hex(0x8abeb7),
+        8 => tui.Color.hex(0x666666),
+        9 => tui.Color.hex(0xd54e53),
+        10 => tui.Color.hex(0xb9ca4a),
+        11 => tui.Color.hex(0xe7c547),
+        12 => tui.Color.hex(0x7aa6da),
+        13 => tui.Color.hex(0xc397d8),
+        14 => tui.Color.hex(0x70c0b1),
+        _ => tui.Color {},
+    }
+}
+
+/// One line of output as styled text.
+pub fn ansi_parse(line: str) -> Text {
+    let out = std.bytes.Bytes.new()
+    let spans: Vec<Span> = []
+    let fg = tui.Color {}
+    let bg = tui.Color {}
+    let attrs: u16 = 0
+    let span_start: u64 = 0
+    let off: u64 = 0
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == 27 && i + 1 < n && line.byte(i + 1) == '[' {
+            let final = i + 2
+            while final < n && !(line.byte(final) >= 64 && line.byte(final) <= 126) { final += 1 }
+            if final >= n { i = n } else {
+                if line.byte(final) == 'm' {
+                    let params = ansi_params(line, i + 2, final)
+                    let nfg = fg
+                    let nbg = bg
+                    let nattrs = attrs
+                    let j: u64 = 0
+                    while j < params.len() {
+                        let p = params[j]
+                        if p == 0 {
+                            nfg = tui.Color {}
+                            nbg = tui.Color {}
+                            nattrs = 0
+                        } else if p == 1 {
+                            nattrs |= ui.tokens.ATTR_BOLD
+                        } else if p == 2 {
+                            nattrs |= ui.tokens.ATTR_DIM
+                        } else if p == 3 {
+                            nattrs |= ui.tokens.ATTR_ITALIC
+                        } else if p == 4 {
+                            nattrs |= ui.tokens.ATTR_UNDERLINE
+                        } else if p == 22 {
+                            nattrs &= (0xffffu16 ^ ui.tokens.ATTR_BOLD) & (0xffffu16 ^ ui.tokens.ATTR_DIM)
+                        } else if p == 23 {
+                            nattrs &= 0xffffu16 ^ ui.tokens.ATTR_ITALIC
+                        } else if p == 24 {
+                            nattrs &= 0xffffu16 ^ ui.tokens.ATTR_UNDERLINE
+                        } else if p == 39 {
+                            nfg = tui.Color {}
+                        } else if p == 49 {
+                            nbg = tui.Color {}
+                        } else if p >= 30 && p <= 37 {
+                            nfg = ansi_color((p - 30).to_u8())
+                        } else if p >= 40 && p <= 47 {
+                            nbg = ansi_color((p - 40).to_u8())
+                        } else if p >= 90 && p <= 97 {
+                            nfg = ansi_color((p - 90 + 8).to_u8())
+                        } else if p >= 100 && p <= 107 {
+                            nbg = ansi_color((p - 100 + 8).to_u8())
+                        } else if p == 38 || p == 48 {
+                            let tail = j + 1 < params.len()
+                            if tail {
+                                let mode = params[j + 1]
+                                if mode == 5 && j + 2 < params.len() {
+                                    let n8 = params[j + 2].to_u8()
+                                    let col = if n8 < 16 { ansi_color(n8) } else { tui.Color.palette(n8) }
+                                    if p == 38 { nfg = col } else { nbg = col }
+                                    j += 2
+                                } else if mode == 2 && j + 4 < params.len() {
+                                    let col = tui.Color.rgb(params[j + 2].to_u8(), params[j + 3].to_u8(), params[j + 4].to_u8())
+                                    if p == 38 { nfg = col } else { nbg = col }
+                                    j += 4
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if nfg != fg || nbg != bg || nattrs != attrs {
+                        if off > span_start {
+                            spans.push(Span { off: span_start.to_u32(), len: (off - span_start).to_u32(), fg, bg, attrs })
+                        }
+                        span_start = off
+                        fg = nfg
+                        bg = nbg
+                        attrs = nattrs
+                    }
+                }
+                i = final + 1
+            }
+        } else {
+            out.push_byte(b)
+            off += 1
+            i += 1
+        }
+    }
+    if off > span_start {
+        spans.push(Span { off: span_start.to_u32(), len: (off - span_start).to_u32(), fg, bg, attrs })
+    }
+    Text { s: std.text.from_utf8_lossy(out.view_of()), spans }
+}
+
+/// Every line of `out` as styled text. A trailing newline doesn't add an empty line.
+pub fn ansi_parse_lines(out: str) -> Vec<Text> {
+    let lines: Vec<Text> = []
+    for l in out.lines() { lines.push(ansi_parse(l)) }
+    lines
+}
+
+/// `t` without its first `from_col` terminal cells. Keeps every span's style and never cuts
+/// inside a UTF-8 character.
+pub fn ansi_text_slice(t: Text, from_col: u64) -> Text {
+    let n = t.s.len()
+    if from_col == 0 { return Text { s: t.s.clone(), spans: t.spans.clone() } }
+    if n == 0 { return Text { s: "", spans: [] } }
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n && cols < from_col {
+        let b = t.s.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if (b & 0xe0) == 0xc0 { 2 } else if (b & 0xf0) == 0xe0 { 3 } else if (b & 0xf8) == 0xf0 { 4 } else { 1 }
+        if i + step <= n { i += step } else { i = n }
+        cols += 1
+    }
+    if i >= n { return Text { s: "", spans: [] } }
+    let cut = i
+    let out = std.bytes.Bytes.new()
+    let k = cut
+    while k < n {
+        out.push_byte(t.s.byte(k))
+        k += 1
+    }
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let a = sp.off.to_u64()
+        let b = a + sp.len.to_u64()
+        if b > cut && a < n {
+            let na = if a < cut { cut } else { a }
+            let nb = if b > n { n } else { b }
+            if nb > na {
+                spans.push(Span { off: (na - cut).to_u32(), len: (nb - na).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            }
+        }
+    }
+    Text { s: std.text.from_utf8_lossy(out.view_of()), spans }
+}

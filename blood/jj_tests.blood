@@ -1,0 +1,185 @@
+namespace kajji
+
+priv fn jj_test_log_line(
+    gutter: str,
+    change_id: str,
+    commit_id: str,
+    parents: str,
+    immutable: str,
+    in_trunk: str,
+    empty: str,
+    divergent: str,
+    conflict: str,
+    description: str,
+    author: str,
+    email: str,
+    author_ts: str,
+    committer_ts: str,
+    bookmarks: str,
+    working: str,
+    ref_line: str,
+) -> str {
+    "${gutter}__LJ__${change_id}__LJ__${commit_id}__LJ__${parents}__LJ__${immutable}__LJ__${in_trunk}__LJ__${empty}__LJ__${divergent}__LJ__${conflict}__LJ__${description}__LJ__${author}__LJ__${email}__LJ__${author_ts}__LJ__${committer_ts}__LJ__${bookmarks}__LJ__${working}__LJ__${ref_line}"
+}
+
+test "jj_parse_log parses two commits with a continuation line" {
+    let line1 = jj_test_log_line(
+        "\u{1b}[1m\u{1b}[38;5;2m@\u{1b}[0m  ",
+        "\u{1b}[38;5;5mabc123\u{1b}[39m",
+        "\u{1b}[38;5;4mdef456\u{1b}[39m",
+        "p1,p2",
+        "false",
+        "false",
+        "false",
+        "false",
+        "true",
+        "feat: add feature",
+        "John Doe",
+        "john@example.com",
+        "2025-01-01 12:00:00 +00:00",
+        "2025-01-02 08:30:00 +00:00",
+        "main,feature",
+        "default",
+        "\u{1b}[1mabc123 refline\u{1b}[0m",
+    )
+    let line2 = jj_test_log_line(
+        "◆  ",
+        "ghi789",
+        "jkl012",
+        "",
+        "true",
+        "true",
+        "false",
+        "false",
+        "false",
+        "root commit",
+        "Jane",
+        "jane@example.com",
+        "2025-01-01 11:00:00 +00:00",
+        "2025-01-01 11:00:00 +00:00",
+        "",
+        "",
+        "ghi789 root",
+    )
+    let out = "${line1}\n│  description continues here\n\n${line2}\n"
+    let commits = jj_parse_log(out)
+    assert commits.len() == 2
+    assert commits[0].change_id == "abc123"
+    assert commits[0].commit_id == "def456"
+    assert commits[0].parents.len() == 2
+    assert commits[0].parents[0] == "p1"
+    assert commits[0].parents[1] == "p2"
+    assert commits[0].conflict
+    assert !commits[0].divergent
+    assert !commits[0].immutable
+    assert !commits[0].in_trunk
+    assert !commits[0].empty
+    assert commits[0].is_working_copy
+    assert commits[0].description == "feat: add feature"
+    assert commits[0].author == "John Doe"
+    assert commits[0].email == "john@example.com"
+    assert commits[0].timestamp == "2025-01-01 12:00:00 +00:00"
+    assert commits[0].bookmarks.len() == 2
+    assert commits[0].bookmarks[1] == "feature"
+    assert commits[0].working_copies[0] == "default"
+    assert commits[0].lines.len() == 2
+    assert commits[0].lines[0].s == "@  abc123 refline"
+    assert commits[0].lines[0].spans.len() >= 2
+    assert commits[0].lines[1].s == "│  description continues here"
+    assert commits[1].change_id == "ghi789"
+    assert commits[1].immutable
+    assert commits[1].in_trunk
+    assert !commits[1].is_working_copy
+    assert commits[1].lines.len() == 1
+    assert commits[1].lines[0].s == "◆  ghi789 root"
+}
+
+test "jj_parse_log parses plain output without ANSI codes" {
+    let l = jj_test_log_line("@  ", "aaaa", "1111", "", "false", "false", "false", "false", "false", "(no description set)", "A", "a@b", "t1", "t2", "main", "", "aaaa refline")
+    let commits = jj_parse_log(l)
+    assert commits.len() == 1
+    assert commits[0].change_id == "aaaa"
+    assert commits[0].commit_id == "1111"
+    assert commits[0].parents.len() == 0
+    assert commits[0].description == "(no description set)"
+    assert commits[0].bookmarks[0] == "main"
+    assert commits[0].lines[0].s == "@  aaaa refline"
+    assert commits[0].rev() == "aaaa"
+}
+
+test "jj_parse_bookmarks parses local and remote and skips git" {
+    let out = "__BJ__main__BJ__\u{1b}[38;5;5mmain\u{1b}[39m__BJ____BJ__cshort__BJ__kshort__BJ__changefull__BJ__commitfull__BJ__feat: add feature\n__BJ__main__BJ__\u{1b}[38;5;5mmain\u{1b}[39m__BJ__origin__BJ__c2__BJ__k2__BJ__c2full__BJ__k2full__BJ__remote desc\n__BJ__main__BJ__\u{1b}[38;5;5mmain\u{1b}[39m__BJ__@git__BJ__c3__BJ__k3__BJ__c3full__BJ__k3full__BJ__git desc\n"
+    let bookmarks = jj_parse_bookmarks(out)
+    assert bookmarks.len() == 2
+    assert bookmarks[0].name == "main"
+    assert bookmarks[0].remote == ""
+    assert bookmarks[0].change_id == "changefull"
+    assert bookmarks[0].commit_id == "commitfull"
+    assert bookmarks[0].change_short == "cshort"
+    assert bookmarks[0].description == "feat: add feature"
+    assert bookmarks[1].name == "main"
+    assert bookmarks[1].remote == "origin"
+    assert bookmarks[1].change_id == "c2full"
+    assert bookmarks[1].commit_id == "k2full"
+    assert bookmarks[1].description == "remote desc"
+}
+
+test "jj_parse_oplog parses two operations with colored headers" {
+    let out = "\u{1b}[1m\u{1b}[38;5;2m@\u{1b}[0m  \u{1b}[38;5;12m1fa7d46fe522\u{1b}[39m user@email.com 2025-01-01\n│  snapshot working copy\n\u{1b}[38;5;4m○\u{1b}[39m  \u{1b}[38;5;4m701eeb8f4e8c\u{1b}[39m user@email.com 2025-01-01\n│  new empty commit\n\n"
+    let ops = jj_parse_oplog(out)
+    assert ops.len() == 2
+    assert ops[0].id == "1fa7d46fe522"
+    assert ops[0].current
+    assert ops[0].lines.len() == 2
+    assert ops[0].lines[0].s.contains("@  1fa7d46fe522")
+    assert ops[0].lines[1].s == "│  snapshot working copy"
+    assert ops[1].id == "701eeb8f4e8c"
+    assert !ops[1].current
+    assert ops[1].lines.len() == 2
+    assert ops[1].lines[1].s == "│  new empty commit"
+}
+
+test "jj_parse_files parses add modify delete rename and copy" {
+    let out = "A src/new.ts\nM src/modified.ts\nD src/deleted.ts\nR {old => new}.ts\nR src/{old-name => new-name}.ts\nR src/old.ts => src/new.ts\nC src/orig.ts => src/copy.ts\nX ignored.ts\n"
+    let files = jj_parse_files(out)
+    assert files.len() == 7
+    assert files[0].path == "src/new.ts"
+    assert files[0].status == FileStatus.Added
+    assert files[0].old_path == ""
+    assert files[1].path == "src/modified.ts"
+    assert files[1].status == FileStatus.Modified
+    assert files[2].path == "src/deleted.ts"
+    assert files[2].status == FileStatus.Deleted
+    assert files[3].path == "new.ts"
+    assert files[3].old_path == "old.ts"
+    assert files[3].status == FileStatus.Renamed
+    assert files[4].path == "src/new-name.ts"
+    assert files[4].old_path == "src/old-name.ts"
+    assert files[5].path == "src/new.ts"
+    assert files[5].old_path == "src/old.ts"
+    assert files[6].path == "src/copy.ts"
+    assert files[6].old_path == "src/orig.ts"
+    assert files[6].status == FileStatus.Copied
+}
+
+test "jj argument builders include templates and limits" {
+    let log_args = jj_log_args("", 51)
+    assert log_args[0] == "log"
+    assert log_args[1] == "--limit"
+    assert log_args[2] == "51"
+    assert log_args[3] == "--template"
+    assert log_args[4].contains("__LJ__")
+    let rev_args = jj_log_args("main", 51)
+    assert rev_args.len() == 7
+    assert rev_args[5] == "-r"
+    assert rev_args[6] == "main"
+    let marks = jj_bookmark_args(true)
+    assert marks[0] == "--ignore-working-copy"
+    assert marks[1] == "bookmark"
+    assert !jj_bookmark_args_for(false, true)[6].contains("empty()")
+    assert marks[6].contains("empty()")
+    assert marks.contains("--all-remotes")
+    assert !jj_bookmark_args(false).contains("--all-remotes")
+    assert marks.contains("-T")
+    assert marks.contains("-T")
+}

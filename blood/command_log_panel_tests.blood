@@ -1,0 +1,147 @@
+namespace kajji
+
+priv fn command_log_test_lines(n: u64) -> Vec<Text> {
+    let lines: Vec<Text> = []
+    for i in 0..n {
+        lines.push(text_plain("output ${i}"))
+    }
+    lines
+}
+
+test "command log row count counts commands and output" {
+    let s = test_state()
+    assert command_log_row_count(s) == 0
+    s.command_log = [
+        CmdEntry { command: "jj log", ok: true, output: [text_plain("a"), text_plain("b")] },
+        CmdEntry { command: "jj new", ok: false, output: [] },
+    ]
+    assert command_log_row_count(s) == 4
+}
+
+test "command log follows the tail and clamps small lists" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let height = s.layout.command_log.h.to_u64() - 1
+    assert height > 0
+    s.command_log = [CmdEntry { command: "jj log", ok: true, output: command_log_test_lines(30) }]
+    let total = command_log_row_count(s)
+    assert total > height
+    s.command_top = 0
+    command_log_follow(mut s)
+    assert s.command_top == total - height
+
+    s.command_log = [CmdEntry { command: "jj new", ok: true, output: [] }]
+    s.command_top = 3
+    command_log_follow(mut s)
+    assert s.command_top == 0
+}
+
+test "command log scroll stays in range" {
+    let s = test_state()
+    s.layout = layout_compute(100, 30, s)
+    let height = s.layout.command_log.h.to_u64() - 1
+    assert height > 0
+    s.command_log = [CmdEntry { command: "jj log", ok: true, output: command_log_test_lines(30) }]
+    let total = command_log_row_count(s)
+    let max_top = total - height
+
+    s.command_top = 0
+    assert command_log_act(mut s, Act.NavUp)
+    assert s.command_top == 0
+    assert command_log_act(mut s, Act.NavDown)
+    assert s.command_top == 1
+    assert command_log_act(mut s, Act.NavBottom)
+    assert s.command_top == max_top
+    assert command_log_act(mut s, Act.NavDown)
+    assert s.command_top == max_top
+    assert command_log_act(mut s, Act.NavTop)
+    assert s.command_top == 0
+
+    assert command_log_act(mut s, Act.PageDown)
+    assert s.command_top == height / 2
+    assert command_log_act(mut s, Act.PageUp)
+    assert s.command_top == 0
+
+    command_log_wheel(mut s, true)
+    assert s.command_top == 3
+    command_log_wheel(mut s, false)
+    assert s.command_top == 0
+}
+
+test "command log draws commands and their output" {
+    let s = test_state()
+    s.command_log = [
+        CmdEntry { command: "jj new", ok: true, output: [text_plain("Working copy change"), text_plain("parent aaaa")] },
+        CmdEntry { command: "jj log", ok: false, output: [] },
+    ]
+    let app = tui.TestApp.new<Msg>(100, 20)
+    app.draw { mut v => command_log_draw(s, mut v, Rect { x: 0, y: 0, w: 80, h: 10 }) }
+    assert app.contains("4 Command log")
+    assert app.contains("$$ jj new")
+    assert app.contains("Working copy change")
+    assert app.contains("parent aaaa")
+    assert app.contains("$$ jj log")
+}
+
+test "command log empty and running states" {
+    let s = test_state()
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("No commands executed yet")
+
+    s.run_op(["git", "fetch"])
+    assert command_log_animating(s)
+    let app2 = tui.TestApp.new<Msg>(100, 30)
+    app2.draw { mut v => app_draw(mut s, mut v) }
+    assert app2.contains("$$ jj git fetch")
+    assert !app2.contains("running…")
+}
+
+test "a command runs lit in the log, then stays lit briefly and fades" {
+    let s = test_state()
+    s.run_op(["git", "fetch"])
+    assert s.command_log.len() == 1 && s.command_log[0].running
+    let pal = s.pal
+    // The band of light moves along the line while it runs.
+    let a = command_log_line(s.command_log[0], pal, 0)
+    let b = command_log_line(s.command_log[0], pal, 400)
+    assert a.spans.len() == "$$ jj git fetch".len()
+    assert a.spans[0].fg == pal.status_bar_key
+    assert b.spans[0].fg != pal.status_bar_key
+    assert b.spans[5].fg == pal.status_bar_key
+    // The answer replaces the running line.
+    s.anim_ms = 1000
+    op_done(mut s, CmdEntry { command: "jj git fetch", ok: true, output: [text_plain("Nothing changed.")] })
+    assert s.command_log.len() == 1
+    assert !s.command_log[0].running && s.command_log[0].flash
+    assert s.notice == ""
+    assert command_log_line(s.command_log[0], pal, 2000).spans[0].fg == pal.status_bar_key
+    let fading = command_log_line(s.command_log[0], pal, 2600).spans[0].fg
+    assert fading != pal.status_bar_key && fading != pal.text_muted
+    s.anim_ms = 2900
+    command_log_settle(mut s)
+    assert !command_log_animating(s)
+    assert command_log_line(s.command_log[0], pal, 2900).spans[0].fg == pal.text_muted
+    // A failure is red and says so.
+    op_done(mut s, CmdEntry { command: "jj new zz", ok: false, output: [] })
+    let failed = command_log_line(s.command_log[1], pal, 3000)
+    assert failed.s == "$$ jj new zz  [failed]"
+    assert failed.spans[0].fg == pal.error
+}
+
+test "a running command's output appears line by line" {
+    let s = test_state()
+    s.run_op(["git", "fetch"])
+    let _ = app_update(mut s, Msg.OpOutput { command: "jj git fetch", lines: [text_plain("Fetching from origin")] })
+    let _ = app_update(mut s, Msg.OpOutput { command: "jj other", lines: [text_plain("not mine")] })
+    assert s.command_log[0].running
+    assert s.command_log[0].output.len() == 1
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Fetching from origin")
+    assert !app.contains("not mine")
+    // The final answer replaces the streamed lines instead of adding to them.
+    op_done(mut s, CmdEntry { command: "jj git fetch", ok: true, output: [text_plain("Fetching from origin"), text_plain("Nothing changed.")] })
+    assert s.command_log.len() == 1
+    assert s.command_log[0].output.len() == 2
+}

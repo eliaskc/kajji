@@ -1,0 +1,156 @@
+/// kajji's colors. Every color the UI draws comes from a `Palette`, never from a literal.
+namespace kajji
+
+pub struct Palette {
+    /// kajji's own color: focused titles, status bar keys.
+    brand: tui.Color
+    /// Secondary highlight, for example author names.
+    accent: tui.Color
+    background: tui.Color
+    background_secondary: tui.Color
+    /// Dividers and the surface of modals.
+    background_element: tui.Color
+    text: tui.Color
+    text_muted: tui.Color
+    border: tui.Color
+    selection_background: tui.Color
+    selection_text: tui.Color
+    success: tui.Color
+    /// Warnings only. Use `highlight` for actions.
+    warning: tui.Color
+    error: tui.Color
+    info: tui.Color
+    /// Highlights actions in status messages and dialogs.
+    highlight: tui.Color
+    title_bar_focused: tui.Color
+    title_text_focused: tui.Color
+    title_text_muted: tui.Color
+    status_bar_key: tui.Color
+    scrollbar_track: tui.Color
+    scrollbar_thumb: tui.Color
+    diff_add_background: tui.Color
+    diff_del_background: tui.Color
+    diff_add_emphasis: tui.Color
+    diff_del_emphasis: tui.Color
+    diff_add_text: tui.Color
+    diff_del_text: tui.Color
+    diff_line_number: tui.Color
+    /// The `│` between the line number gutter and the text.
+    diff_separator: tui.Color
+    /// The hatched `╱` pattern of hunk gaps and missing split sides.
+    diff_gap_pattern: tui.Color
+}
+
+/// Picks the palette for the configured theme mode. `System` starts dark until the terminal
+/// reports its background (`Event.Background` then switches it in `app_event`).
+pub fn Palette.from_mode(mode: ConfigThemeMode) -> Palette {
+    match mode {
+        .Light => Palette.light(),
+        .Dark => Palette.dark(),
+        .System => Palette.dark(),
+    }
+}
+
+/// The palette for `mode` on a terminal whose own background is `term_bg` (24-bit, when the
+/// terminal reported one) and reads as light when `term_light`. With a known background the
+/// app's three surface colors are built on it, so kajji sits in the terminal's theme instead
+/// of painting its own black or white over it.
+pub fn Palette.resolve(mode: ConfigThemeMode, term_light: bool, term_bg: Option<u32>) -> Palette {
+    let light = match mode {
+        .Light => true,
+        .Dark => false,
+        .System => term_light,
+    }
+    let pal = if light { Palette.light() } else { Palette.dark() }
+    // A mode forced against the terminal's own (dark colors on a light terminal) keeps the
+    // palette's background, or the text would not be readable.
+    if term_bg is .Some(bg) && light == term_light {
+        pal.background = tui.Color.hex(bg)
+        pal.background_secondary = tui.Color.hex(theme_shift(bg, 10, light))
+        pal.background_element = tui.Color.hex(theme_shift(bg, 20, light))
+        if !light { pal.title_text_focused = pal.background }
+    }
+    pal
+}
+
+/// `rgb` with every channel moved `amount` away from its ground: darker on a light terminal,
+/// lighter on a dark one.
+pub fn theme_shift(rgb: u32, amount: u32, light: bool) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let c = (rgb >> shift) & 255
+        let moved = if light { if c > amount { c - amount } else { 0 } } else { std.num.min<u32>(255, c + amount) }
+        out = out | (moved << shift)
+    }
+    out
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        brand: tui.Color.hex(0x7FD962),
+        accent: tui.Color.hex(0x56b6c2),
+        background: tui.Color.hex(0x0a0a0a),
+        background_secondary: tui.Color.hex(0x141414),
+        background_element: tui.Color.hex(0x1e1e1e),
+        text: tui.Color.hex(0xbfbdb6),
+        text_muted: tui.Color.hex(0x808080),
+        border: tui.Color.hex(0xbfbdb6),
+        selection_background: tui.Color.hex(0x323264),
+        selection_text: tui.Color.hex(0xeeeeee),
+        success: tui.Color.hex(0x7FD962),
+        warning: tui.Color.hex(0xf0a35e),
+        error: tui.Color.hex(0xe06c75),
+        info: tui.Color.hex(0x56b6c2),
+        highlight: tui.Color.hex(0xe5c07b),
+        title_bar_focused: tui.Color.hex(0x7FD962),
+        title_text_focused: tui.Color.hex(0x0a0a0a),
+        title_text_muted: tui.Color.hex(0x2a5a20),
+        status_bar_key: tui.Color.hex(0x7FD962),
+        scrollbar_track: tui.Color.hex(0x303030),
+        scrollbar_thumb: tui.Color.hex(0x606060),
+        diff_add_background: tui.Color.hex(0x0d2818),
+        diff_del_background: tui.Color.hex(0x2d1215),
+        diff_add_emphasis: tui.Color.hex(0x1a5a2a),
+        diff_del_emphasis: tui.Color.hex(0x5a1a1a),
+        diff_add_text: tui.Color.hex(0x3fb950),
+        diff_del_text: tui.Color.hex(0xf85149),
+        diff_line_number: tui.Color.hex(0x6e7681),
+        diff_separator: tui.Color.hex(0x30363d),
+        diff_gap_pattern: tui.Color.hex(0x2a2a2a),
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        brand: tui.Color.hex(0x6fcf57),
+        accent: tui.Color.hex(0x5fa8b8),
+        background: tui.Color.hex(0xf7f7f7),
+        background_secondary: tui.Color.hex(0xeeeeee),
+        background_element: tui.Color.hex(0xe6e6e6),
+        text: tui.Color.hex(0x4f4f4f),
+        text_muted: tui.Color.hex(0x7a7a7a),
+        border: tui.Color.hex(0xdddddd),
+        selection_background: tui.Color.hex(0xe4e0f2),
+        selection_text: tui.Color.hex(0x262631),
+        success: tui.Color.hex(0x62bd4a),
+        warning: tui.Color.hex(0xcf7a2f),
+        error: tui.Color.hex(0xc94c57),
+        info: tui.Color.hex(0x5fa8b8),
+        highlight: tui.Color.hex(0xd9ae55),
+        title_bar_focused: tui.Color.hex(0x7FD962),
+        title_text_focused: tui.Color.hex(0x111111),
+        title_text_muted: tui.Color.hex(0x3d672e),
+        status_bar_key: tui.Color.hex(0x62bd4a),
+        scrollbar_track: tui.Color.hex(0xe3e3e3),
+        scrollbar_thumb: tui.Color.hex(0xb8b8b8),
+        diff_add_background: tui.Color.hex(0xe7f4e8),
+        diff_del_background: tui.Color.hex(0xf8e4e6),
+        diff_add_emphasis: tui.Color.hex(0xc9e9cf),
+        diff_del_emphasis: tui.Color.hex(0xf0c8cd),
+        diff_add_text: tui.Color.hex(0x4fae52),
+        diff_del_text: tui.Color.hex(0xd84d4a),
+        diff_line_number: tui.Color.hex(0x6f7782),
+        diff_separator: tui.Color.hex(0x30363d),
+        diff_gap_pattern: tui.Color.hex(0xdddddd),
+    }
+}

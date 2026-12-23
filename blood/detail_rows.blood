@@ -1,0 +1,580 @@
+/// Pure row layout for the detail panel: turns a `Detail` into the rows the panel shows.
+namespace kajji
+
+@derive(Copy, Eq, Show)
+pub enum DetailRowKind {
+    HeaderId
+    HeaderAuthor
+    Blank
+    Description
+    DescriptionBody
+    Stat
+    StatOverflow
+    StatSummary
+    Rule
+    FileHeader
+    HunkGap
+    Line
+    BinaryPreview
+    Note
+}
+
+/// One row of the detail panel. Which fields matter depends on `kind`.
+@derive(Copy)
+pub struct DetailRow {
+    kind: DetailRowKind
+    file: u32 = 0
+    /// Index into `detail.files`.
+    hunk: u32 = 0
+    /// Index into that file's hunks.
+    line: u32 = 0
+    /// Index into the hunk's lines: the left (old) side in split view.
+    line_right: u32 = 0
+    /// Split view: whether this side has content on this row (a wrapped-out side has none).
+    has_left: bool = true
+    has_right: bool = true
+    /// Split view: whether the source pair has a line on each side at all.
+    raw_left: bool = true
+    raw_right: bool = true
+    /// Which description/stat line, body source line, binary card row, etc.
+    index: u32 = 0
+    /// Wrapped continuation number, 0 for the first row of a line.
+    part: u32 = 0
+    /// Lines skipped by a `HunkGap`.
+    gap_lines: u32 = 0
+}
+
+/// The cached row layout of the detail panel, rebuilt only when its inputs change.
+pub struct DetailRowCache {
+    valid: bool = false
+    gen: u64 = 0
+    rev: str = ""
+    split: bool = false
+    wrap: bool = false
+    width: u64 = 0
+    /// True in the files layout, which shows the diff without the commit header.
+    no_header: bool = false
+    rows: Vec<DetailRow> = []
+    num_w: u64 = 1
+    max_unified: u64 = 0
+    max_left: u64 = 0
+    max_right: u64 = 0
+    max_one_sided: u64 = 0
+}
+
+pub const detail_max_stat_rows: u64 = 200
+
+/// Digits needed for the largest old/new line number in `f`, at least 1.
+pub fn detail_file_num_width(f: DiffFile) -> u64 {
+    let max_no: u32 = 0
+    for h in f.hunks {
+        for l in h.lines {
+            if l.old_no > max_no { max_no = l.old_no }
+            if l.new_no > max_no { max_no = l.new_no }
+        }
+    }
+    let s = "${max_no}"
+    if s.is_empty() { 1 } else { s.len() }
+}
+
+/// Digits needed for the largest line number across every file, at least 1. The TS app sizes
+/// the gutter once for the whole diff.
+pub fn detail_diff_num_width(d: Detail) -> u64 {
+    let max_no: u32 = 0
+    for f in d.files {
+        for h in f.hunks {
+            for l in h.lines {
+                if l.old_no > max_no { max_no = l.old_no }
+                if l.new_no > max_no { max_no = l.new_no }
+            }
+        }
+    }
+    let s = "${max_no}"
+    if s.is_empty() { 1 } else { s.len() }
+}
+
+pub fn detail_num_width(d: Detail, file: u32) -> u64 {
+    let fi = file.to_u64()
+    if fi < d.files.len() { detail_file_num_width(d.files[fi]) } else { 1 }
+}
+
+/// Whether every line in `f` is on only one side (a pure added or deleted file), which the TS
+/// app renders full width even in split view.
+pub fn detail_file_single_side(f: DiffFile) -> bool {
+    let has_old = false
+    let has_new = false
+    for h in f.hunks {
+        for l in h.lines {
+            if l.kind != LineKind.Add { has_old = true }
+            if l.kind != LineKind.Del { has_new = true }
+        }
+    }
+    has_old != has_new
+}
+
+/// The TS diff viewport width: one cell narrower than the header width, since the scrollbox
+/// keeps a one-column gutter before the scrollbar.
+pub fn detail_diff_width(width: u64) -> u64 {
+    if width > 1 { width - 1 } else { width }
+}
+
+/// Cells of line text room in unified view.
+pub fn detail_unified_room(width: u64, num_w: u64) -> u64 {
+    let diff_w = detail_diff_width(width)
+    let prefix = num_w + 5
+    if diff_w > prefix { diff_w - prefix } else { 1 }
+}
+
+/// The split-view content column width used for wrapping, stripes and scroll metrics.
+pub fn detail_split_column_width(width: u64) -> u64 {
+    if width > 2 { (width - 2) / 2 } else { 1 }
+}
+
+/// The width of one rendered half of a split row (the two halves share the row with a 1-cell
+/// gap).
+pub fn detail_split_box_width(width: u64) -> u64 {
+    if width > 1 { (width - 1) / 2 } else { 0 }
+}
+
+/// Cells of line text room for one side in split view.
+pub fn detail_split_room(width: u64, num_w: u64) -> u64 {
+    let side = detail_split_column_width(width)
+    let prefix = num_w + 5
+    if side > prefix { side - prefix } else { 1 }
+}
+
+/// Number of wrapped rows a line of `text` takes in `room` cells.
+pub fn detail_text_parts(text: str, room: u64) -> u64 {
+    if room == 0 { return 1 }
+    let n = text.len()
+    if n == 0 { return 1 }
+    let parts: u64 = 1
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+        let j = std.num.min<u64>(i + step, n)
+        let piece: view str = text[i..j]
+        let w = piece.str_width()
+        if used > 0 && used + w > room {
+            parts += 1
+            used = w
+        } else {
+            used += w
+        }
+        i = j
+    }
+    parts
+}
+
+/// The column at which wrapped part `part` of `text` starts.
+pub fn detail_wrap_start_col(text: str, part: u64, room: u64) -> u64 {
+    if part == 0 || room == 0 { return 0 }
+    let n = text.len()
+    let i: u64 = 0
+    let cur: u64 = 0
+    let used: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+        let j = std.num.min<u64>(i + step, n)
+        let piece: view str = text[i..j]
+        let w = piece.str_width()
+        if used > 0 && used + w > room {
+            cur += 1
+            if cur >= part { return col }
+            used = w
+        } else {
+            used += w
+        }
+        col += w
+        i = j
+    }
+    col
+}
+
+priv fn detail_sub_pos(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0 }
+}
+
+/// Lines skipped between the previous hunk (or the top of the file) and hunk `hi`.
+pub fn detail_hunk_gap_lines(d: Detail, fi: u64, hi: u64) -> u32 {
+    if fi >= d.files.len() || hi >= d.files[fi].hunks.len() { return 0 }
+    let h = d.files[fi].hunks[hi]
+    if hi == 0 {
+        let g_old = detail_sub_pos(h.old_start, 1)
+        let g_new = detail_sub_pos(h.new_start, 1)
+        return if g_old > g_new { g_old } else { g_new }
+    }
+    let p = d.files[fi].hunks[hi - 1]
+    let prev_old_end = p.old_start + p.old_count
+    let prev_new_end = p.new_start + p.new_count
+    let g_old = detail_sub_pos(h.old_start, prev_old_end)
+    let g_new = detail_sub_pos(h.new_start, prev_new_end)
+    if g_old > g_new { g_old } else { g_new }
+}
+
+/// Wraps one line of prose with terminal word wrapping, as the TS header body does.
+pub fn detail_wrap_prose(text: str, width: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = text.len()
+    if n == 0 {
+        parts.push("")
+        return parts
+    }
+    let w = if width > 0 { width } else { 1 }
+    let at: u64 = 0
+    while at <= n {
+        let line: ui.tokens.TextLine = ui.tokens.next_wrapped_line(text, w, mut at)
+        let piece: view str = text[line.start..line.end]
+        parts.push(piece.to_owned())
+        if at > n { break }
+    }
+    parts
+}
+
+/// The body lines of a description: `d.body` when loaded, else derived from `description`.
+pub fn detail_body_text(d: Detail) -> str {
+    if !d.body.is_empty() { return d.body.clone() }
+    let trimmed = d.description.trim()
+    if trimmed.is_empty() { return "" }
+    let lines = trimmed.lines()
+    if lines.len() <= 1 { return "" }
+    let parts: Vec<str> = []
+    for i in 1..lines.len() { parts.push(lines[i].clone()) }
+    std.text.join(parts, "\n").trim()
+}
+
+priv fn detail_push_body_rows(mut rows: Vec<DetailRow>, d: Detail, width: u64) {
+    let body = detail_body_text(d)
+    if body.is_empty() { return }
+    rows.push(DetailRow { kind: DetailRowKind.Blank })
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let prefixed = "    ${lines[i]}"
+        let wrapped = detail_wrap_prose(prefixed, width)
+        for p in 0..wrapped.len() {
+            rows.push(DetailRow {
+                kind: DetailRowKind.DescriptionBody,
+                index: i.to_u32(),
+                part: p.to_u32(),
+            })
+        }
+    }
+}
+
+priv fn detail_push_split_hunk(mut rows: Vec<DetailRow>, file: u32, hunk: u32, h: Hunk, room: u64, wrap: bool) {
+    let n = h.lines.len()
+    if h.aligned.len() > 0 {
+        for a in h.aligned {
+            let left_i: u64 = if a.left >= 0 { a.left.to_u64() } else { 0 }
+            let right_i: u64 = if a.right >= 0 { a.right.to_u64() } else { 0 }
+            let has_left_raw = a.left >= 0 && left_i < n
+            let has_right_raw = a.right >= 0 && right_i < n
+            let left_parts: u64 = if has_left_raw {
+                if wrap { detail_text_parts(h.lines[left_i].text, room) } else { 1 }
+            } else {
+                0
+            }
+            let right_parts: u64 = if has_right_raw {
+                if wrap { detail_text_parts(h.lines[right_i].text, room) } else { 1 }
+            } else {
+                0
+            }
+            let parts = std.num.max<u64>(1, std.num.max<u64>(left_parts, right_parts))
+            for p in 0..parts {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Line,
+                    file,
+                    hunk,
+                    line: left_i.to_u32(),
+                    line_right: right_i.to_u32(),
+                    has_left: has_left_raw && p < left_parts,
+                    has_right: has_right_raw && p < right_parts,
+                    raw_left: has_left_raw,
+                    raw_right: has_right_raw,
+                    part: p.to_u32(),
+                })
+            }
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let kind = h.lines[i].kind
+        if kind == LineKind.Context {
+            let parts = if wrap { detail_text_parts(h.lines[i].text, room) } else { 1 }
+            for p in 0..parts {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Line,
+                    file,
+                    hunk,
+                    line: i.to_u32(),
+                    line_right: i.to_u32(),
+                    has_left: true,
+                    has_right: true,
+                    part: p.to_u32(),
+                })
+            }
+            i += 1
+        } else if kind == LineKind.Del {
+            let del_start = i
+            while i < n && h.lines[i].kind == LineKind.Del { i += 1 }
+            let del_end = i
+            let add_start = i
+            while i < n && h.lines[i].kind == LineKind.Add { i += 1 }
+            let add_end = i
+            let del_n = del_end - del_start
+            let add_n = add_end - add_start
+            let max_n = std.num.max<u64>(del_n, add_n)
+            for j in 0..max_n {
+                let has_left_raw = j < del_n
+                let has_right_raw = j < add_n
+                let left_i = if has_left_raw { del_start + j } else { 0 }
+                let right_i = if has_right_raw { add_start + j } else { 0 }
+                let left_parts: u64 = if has_left_raw {
+                    if wrap { detail_text_parts(h.lines[left_i].text, room) } else { 1 }
+                } else {
+                    0
+                }
+                let right_parts: u64 = if has_right_raw {
+                    if wrap { detail_text_parts(h.lines[right_i].text, room) } else { 1 }
+                } else {
+                    0
+                }
+                let parts = std.num.max<u64>(1, std.num.max<u64>(left_parts, right_parts))
+                for p in 0..parts {
+                    rows.push(DetailRow {
+                        kind: DetailRowKind.Line,
+                        file,
+                        hunk,
+                        line: left_i.to_u32(),
+                        line_right: right_i.to_u32(),
+                        has_left: has_left_raw && p < left_parts,
+                        has_right: has_right_raw && p < right_parts,
+                        raw_left: has_left_raw,
+                        raw_right: has_right_raw,
+                        part: p.to_u32(),
+                    })
+                }
+            }
+        } else if kind == LineKind.Add {
+            let parts = if wrap { detail_text_parts(h.lines[i].text, room) } else { 1 }
+            for p in 0..parts {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Line,
+                    file,
+                    hunk,
+                    line: 0,
+                    line_right: i.to_u32(),
+                    has_left: false,
+                    has_right: true,
+                    raw_left: false,
+                    raw_right: true,
+                    part: p.to_u32(),
+                })
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Builds every row of the detail panel in display order.
+pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<DetailRow> {
+    detail_build_rows_mode(d, split, wrap, width, false)
+}
+
+/// Like `detail_build_rows`; `no_header` leaves out the commit header and stat summary, as the
+/// files layout shows only the diff.
+pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no_header: bool) -> Vec<DetailRow> {
+    let rows: Vec<DetailRow> = []
+    let n_files = d.files.len()
+    if !no_header {
+        rows.push(DetailRow { kind: DetailRowKind.HeaderId })
+        let author_line = "Author: ${d.author} <${d.email}>"
+        let author_w = author_line.str_width()
+        let author_chunks: u64 = if width > 0 && author_w > width {
+            (author_w + width - 1) / width
+        } else { 1 }
+        for p in 0..author_chunks {
+            rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor, part: p.to_u32() })
+        }
+        rows.push(DetailRow { kind: DetailRowKind.Blank })
+        rows.push(DetailRow { kind: DetailRowKind.Description, index: 0 })
+        detail_push_body_rows(mut rows, d, width)
+
+        if n_files > 0 {
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+            let shown = std.num.min<u64>(n_files, detail_max_stat_rows)
+            for fi in 0..shown {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.Stat,
+                    file: fi.to_u32(),
+                    index: fi.to_u32(),
+                })
+            }
+            if n_files > shown {
+                rows.push(DetailRow { kind: DetailRowKind.StatOverflow, index: shown.to_u32() })
+            }
+            rows.push(DetailRow { kind: DetailRowKind.StatSummary })
+            rows.push(DetailRow { kind: DetailRowKind.Rule })
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+        }
+    }
+
+    let num_w = detail_diff_num_width(d)
+    for fi in 0..n_files {
+        let file_i = fi.to_u32()
+        if fi > 0 { rows.push(DetailRow { kind: DetailRowKind.Blank }) }
+        rows.push(DetailRow { kind: DetailRowKind.FileHeader, file: file_i, index: file_i })
+        let f = d.files[fi]
+        if f.binary {
+            for r in 0..9 {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.BinaryPreview,
+                    file: file_i,
+                    index: r.to_u32(),
+                })
+            }
+            continue
+        }
+        let n_hunks = f.hunks.len()
+        if n_hunks == 0 { continue }
+        let single = detail_file_single_side(f)
+        let use_unified = !split || single
+        let room = if use_unified {
+            detail_unified_room(width, num_w)
+        } else {
+            detail_split_room(width, num_w)
+        }
+        for hi in 0..n_hunks {
+            let gap = detail_hunk_gap_lines(d, fi, hi)
+            if gap > 0 {
+                rows.push(DetailRow {
+                    kind: DetailRowKind.HunkGap,
+                    file: file_i,
+                    hunk: hi.to_u32(),
+                    gap_lines: gap,
+                })
+            }
+            if split && !single {
+                detail_push_split_hunk(mut rows, file_i, hi.to_u32(), f.hunks[hi], room, wrap)
+            } else {
+                let n_lines = f.hunks[hi].lines.len()
+                for li in 0..n_lines {
+                    if f.hunks[hi].lines[li].hidden { continue }
+                    let parts = if wrap {
+                        detail_text_parts(f.hunks[hi].lines[li].text, room)
+                    } else {
+                        1
+                    }
+                    for p in 0..parts {
+                        rows.push(DetailRow {
+                            kind: DetailRowKind.Line,
+                            file: file_i,
+                            hunk: hi.to_u32(),
+                            line: li.to_u32(),
+                            line_right: li.to_u32(),
+                            has_left: true,
+                            has_right: true,
+                            part: p.to_u32(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// The widest line in the diff for horizontal scrolling: unified, split left, split right and
+/// one-sided files, matching the TS metrics.
+pub fn detail_measure_widths(d: Detail) -> (u64, u64, u64, u64) {
+    let max_unified: u64 = 0
+    let max_left: u64 = 0
+    let max_right: u64 = 0
+    let max_one_sided: u64 = 0
+    for f in d.files {
+        let file_has_old = false
+        let file_has_new = false
+        let file_max: u64 = 0
+        let file_max_left: u64 = 0
+        let file_max_right: u64 = 0
+        for h in f.hunks {
+            for l in h.lines {
+                let w = l.text.str_width()
+                if !l.hidden {
+                    if w > max_unified { max_unified = w }
+                    if w > file_max { file_max = w }
+                }
+                if l.kind != LineKind.Add { file_has_old = true }
+                if l.kind != LineKind.Del { file_has_new = true }
+                if l.kind == LineKind.Context {
+                    if w > file_max_left { file_max_left = w }
+                    if !l.hidden && w > file_max_right { file_max_right = w }
+                } else if l.kind == LineKind.Del {
+                    if w > file_max_left { file_max_left = w }
+                } else {
+                    if w > file_max_right { file_max_right = w }
+                }
+            }
+        }
+        if file_has_old != file_has_new {
+            if file_max > max_one_sided { max_one_sided = file_max }
+        } else {
+            if file_max_left > max_left { max_left = file_max_left }
+            if file_max_right > max_right { max_right = file_max_right }
+        }
+    }
+    (max_unified, max_left, max_right, max_one_sided)
+}
+
+priv fn detail_is_hunk_start(rows: Vec<DetailRow>, i: u64) -> bool {
+    if i >= rows.len() { return false }
+    if rows[i].kind != DetailRowKind.Line || rows[i].part != 0 { return false }
+    if i == 0 { return true }
+    let p = rows[i - 1]
+    !(p.kind == DetailRowKind.Line && p.file == rows[i].file && p.hunk == rows[i].hunk)
+}
+
+/// Row index of the first hunk that starts after `top`, or `top` when there is none.
+pub fn detail_next_hunk(rows: Vec<DetailRow>, top: u64) -> u64 {
+    if top >= rows.len() { return top }
+    for i in (top + 1)..rows.len() {
+        if detail_is_hunk_start(rows, i) { return i }
+    }
+    top
+}
+
+/// Row index of the last hunk that starts before `top`, or `top` when there is none.
+pub fn detail_prev_hunk(rows: Vec<DetailRow>, top: u64) -> u64 {
+    let i = std.num.min<u64>(top, rows.len())
+    while i > 0 {
+        i -= 1
+        if detail_is_hunk_start(rows, i) { return i }
+    }
+    top
+}
+
+/// Row index of the first file header after `top`, or `top` when there is none.
+pub fn detail_next_file(rows: Vec<DetailRow>, top: u64) -> u64 {
+    if top >= rows.len() { return top }
+    for i in (top + 1)..rows.len() {
+        if rows[i].kind == DetailRowKind.FileHeader { return i }
+    }
+    top
+}
+
+/// Row index of the last file header before `top`, or `top` when there is none.
+pub fn detail_prev_file(rows: Vec<DetailRow>, top: u64) -> u64 {
+    let i = std.num.min<u64>(top, rows.len())
+    while i > 0 {
+        i -= 1
+        if rows[i].kind == DetailRowKind.FileHeader { return i }
+    }
+    top
+}

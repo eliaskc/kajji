@@ -1,0 +1,676 @@
+/// The whole app state, the messages that change it and the requests the worker serves.
+namespace kajji
+
+/// Which full-screen view is showing above the wave background, if any.
+@derive(Copy, Eq, Show)
+pub enum AppScreen {
+    Main
+    Start
+    Recovery
+    WhatsNew
+}
+
+@derive(Copy, Eq, Show)
+pub enum Focus {
+    Log
+    Bookmarks
+    Detail
+    CommandLog
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogTab {
+    Revisions
+    Oplog
+}
+
+/// Which bookmarks the bookmarks panel lists.
+@derive(Copy, Eq, Show)
+pub enum BookmarkView {
+    Local
+    Remote
+    All
+    Deleted
+}
+
+/// Where a command applies. `Global` commands apply everywhere unless the focused context
+/// binds the same key.
+@derive(Copy, Eq, Show)
+pub enum Ctx {
+    Global
+    Revisions
+    Files
+    Oplog
+    Bookmarks
+    Detail
+    CommandLog
+}
+
+/// Everything the user can do. Keys, the status bar, the command palette and mouse clicks all
+/// end in one of these, and `perform` runs it.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Quit
+    FocusNext
+    FocusPrev
+    FocusLog
+    FocusBookmarks
+    FocusDetail
+    FocusCommandLog
+    NavDown
+    NavUp
+    PageDown
+    PageUp
+    NavTop
+    NavBottom
+    Enter
+    Escape
+    NextTab
+    PrevTab
+    Refresh
+    ToggleFocusMode
+    Palette
+    Search
+    SelectToggle
+    Visual
+    JjNew
+    JjNewMenu
+    JjEdit
+    JjDescribe
+    JjSquash
+    JjAbandon
+    JjDuplicate
+    JjRebase
+    JjUndo
+    JjRedo
+    JjRestore
+    JjSplit
+    OpenRecent
+    OpenPr
+    OpenPrDirect
+    OpenEditor
+    OpenEditorAll
+    BookmarkCompareOrigin
+    BookmarkResetOrigin
+    JjResolve
+    GitFetch
+    GitFetchMenu
+    GitPush
+    GitPushMenu
+    BookmarkCreate
+    BookmarkDelete
+    BookmarkRename
+    BookmarkForget
+    BookmarkSet
+    BookmarkMove
+    BookmarkCycleView
+    ToggleFileTree
+    ToggleDiffStyle
+    ToggleDiffWrap
+    CycleDiffEngine
+    CycleDiffEngineGlobal
+    ScrollLeft
+    ScrollRight
+    PrevHunk
+    NextHunk
+    PrevFile
+    NextFile
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    None
+    /// A question answered with y or n.
+    Confirm
+    /// One text field.
+    Input
+    /// A short list where each item has its own key.
+    Menu
+    /// A filter field above a list, such as the command palette.
+    Choose
+    /// Pick a revision from the log, with flags to toggle.
+    Picker
+}
+
+/// What an open modal is for. `modal_submit` reads it to know what to run.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    None
+    Describe
+    Revset
+    BookmarkCreate
+    BookmarkRename
+    BookmarkFilter
+    Abandon
+    Undo
+    Redo
+    OpRestore
+    DiscardFile
+    BookmarkDelete
+    BookmarkForget
+    NewMenu
+    FetchMenu
+    PushMenu
+    Rebase
+    Squash
+    BookmarkMove
+    BookmarkSet
+    Palette
+    RecentRepos
+    BookmarkResetOrigin
+    PrBookmark
+}
+
+/// One row of a `Menu` or `Choose` modal, or one flag of a `Picker`.
+pub struct MenuItem {
+    /// The key that picks it in a `Menu` or toggles it in a `Picker`, such as "a". "" for none.
+    key: str = ""
+    label: str = ""
+    /// Shown dimmed after the label.
+    detail: str = ""
+    /// What the item stands for: the owner of the modal decides. For a flag, its bit in `flags`.
+    code: u32 = 0
+    /// For the command palette: listed under Unavailable because its context is not active.
+    unavailable: bool = false
+}
+
+/// The open modal. All kinds share these fields: a kind uses the ones it needs.
+pub struct ModalState {
+    kind: ModalKind = ModalKind.None
+    purpose: Purpose = Purpose.None
+    title: str = ""
+    /// The question of a `Confirm`, or a note above the field or list.
+    body: str = ""
+    input: tui.TextInputState
+    /// A second text field, for modals with two inputs such as describe subject and body.
+    input2: tui.TextInputState
+    /// Which text field has focus in a two-field modal: 0 or 1.
+    field: u8 = 0
+    /// Validation message shown under the field or list, empty when there is none.
+    error: str = ""
+    /// The rows of a `Menu` or `Choose`, or the flags of a `Picker`.
+    items: Vec<MenuItem> = []
+    /// For `Choose`: indices into `items` that match the filter, best first.
+    matches: Vec<u64> = []
+    sel: u64 = 0
+    top: u64 = 0
+    /// The flags of a `Picker` that are on, as `MenuItem.code` bits.
+    flags: u32 = 0
+    /// What the modal acts on: revisions, a bookmark name or a file path.
+    subject: Vec<str> = []
+}
+
+pub fn ModalState.closed() -> ModalState {
+    ModalState {
+        input: tui.TextInputState.single_line(),
+        input2: tui.TextInputState.single_line(),
+    }
+}
+
+/// Where each panel is on screen. `draw` writes it every frame, so handlers know how tall a
+/// list is. A hidden panel has a zero `Rect`.
+@derive(Copy)
+pub struct Layout {
+    cols: u16 = 0
+    rows: u16 = 0
+    log: Rect = Rect {}
+    bookmarks: Rect = Rect {}
+    detail: Rect = Rect {}
+    command_log: Rect = Rect {}
+}
+
+/// How many revisions the log loads first, and the least it grows by.
+pub const log_page: u64 = 50
+
+pub struct State {
+    /// The repository root.
+    repo: str
+    repo_name: str
+    version: str = "0.1.0"
+    pal: Palette
+    layout: Layout = Layout {}
+    focus: Focus = Focus.Log
+    /// Diff focus mode: the detail panel gets most of the width.
+    focus_mode: bool = false
+    quit: bool = false
+    /// A `jj` command that needs the terminal for itself (`jj split`, `jj resolve`). When set
+    /// together with `quit`, the screen is handed to it and kajji comes back when it ends.
+    interactive: Vec<str> = []
+    /// The program `interactive` runs; "" means `jj`.
+    interactive_program: str = ""
+    /// What the command log and status notice call that interactive command.
+    interactive_command: str = ""
+    /// The editor command from `$VISUAL` / `$EDITOR` / "vi", read once at startup.
+    editor: str = "vi"
+    /// A directory to open instead of this repository. Set it together with `quit`.
+    switch_repo: str = ""
+    /// The panel whose scrollbar the mouse is dragging.
+    drag: Option<Focus> = .None
+
+    // Log panel, revisions tab.
+    log_tab: LogTab = LogTab.Revisions
+    commits: Vec<Commit> = []
+    log_sel: u64 = 0
+    /// The first visible display line, counted over all commits' `lines`.
+    log_top: u64 = 0
+    revset: str = ""
+    log_loading: bool = true
+    log_error: str = ""
+    log_gen: u64 = 0
+    /// How many revisions the log asks jj for. Grows as the selection nears the end.
+    log_limit: u64 = log_page
+    /// The revset `log_limit` belongs to: a new revset starts from the first page again.
+    log_limit_revset: str = ""
+    /// True when jj has more revisions than `log_limit`.
+    log_more: bool = false
+    /// True while the request in flight only makes the log longer (see `request_more_log`).
+    log_growing: bool = false
+    /// True once the remote bookmarks are in `bookmarks`, not just the local ones.
+    bookmarks_all: bool = false
+    bookmarks_loading: bool = true
+    /// Counts bookmark requests, so an answer to an older one is dropped.
+    bookmarks_seq: u64 = 0
+    /// True once the complete answer to the latest request arrived.
+    bookmarks_full: bool = false
+    /// Change ids picked with space or visual mode.
+    marked: Vec<str> = []
+    visual: bool = false
+    visual_anchor: u64 = 0
+
+    // Log panel, files of the selected revision.
+    files_open: bool = false
+    files_rev: str = ""
+    files: Vec<FileChange> = []
+    file_sel: u64 = 0
+    file_top: u64 = 0
+    file_tree: bool = true
+    /// Folder paths that are folded in the tree.
+    collapsed: Vec<str> = []
+
+    // Log panel, oplog tab.
+    ops: Vec<OpEntry> = []
+    op_sel: u64 = 0
+    op_top: u64 = 0
+    /// How many operations the op log asks jj for. Grows as the selection nears the end.
+    op_limit: u64 = log_page
+    /// True when jj has more operations than `op_limit`.
+    op_more: bool = false
+    op_loading: bool = false
+
+    // Bookmarks panel.
+    bookmarks: Vec<Bookmark> = []
+    bookmark_sel: u64 = 0
+    bookmark_top: u64 = 0
+    bookmark_view: BookmarkView = BookmarkView.Local
+    bookmark_filter: str = ""
+    /// The bookmark whose comparison with `origin` the detail panel shows, or "".
+    bookmark_diff: str = ""
+    /// An origin action waiting for the remote bookmarks to load: "compare", "reset" or "".
+    bookmark_pending: str = ""
+    /// The selected bookmark's name and remote when the pending action was requested.
+    bookmark_pending_name: str = ""
+    bookmark_pending_remote: str = ""
+
+    // Detail panel.
+    detail: Detail = Detail {}
+    /// What the detail panel should show: a revision and a path in it ("" for all files).
+    detail_rev: str = ""
+    detail_path: str = ""
+    /// The revision a bookmark comparison diffs from; "" for the revision's own parent.
+    detail_from: str = ""
+    detail_loading: bool = false
+    detail_error: str = ""
+    detail_gen: u64 = 0
+    detail_top: u64 = 0
+    detail_x: u64 = 0
+    diff_split: bool = false
+    diff_wrap: bool = true
+    /// `diff.layout` from the config: auto, unified or split.
+    diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
+    /// `diff.autoSwitchWidth`: switch to split when the effective panel width reaches it.
+    diff_auto_switch_width: u64 = 120
+    /// `diff.engine`: textual or structural (jj-formatter falls back to textual here).
+    diff_engine: ConfigDiffEngine = ConfigDiffEngine.Textual
+    /// True once the missing-difft command log entry was added.
+    difft_missing_notified: bool = false
+    /// Cached row layout and measurements of `detail`.
+    detail_cache: DetailRowCache = DetailRowCache {}
+
+    // Command log panel.
+    command_log: Vec<CmdEntry> = []
+    command_top: u64 = 0
+    /// Commands sent to the worker that haven't finished.
+    busy: u64 = 0
+    /// A short message for the status bar, such as the last error.
+    notice: str = ""
+    notice_error: bool = false
+
+    /// Config applied to this state: theme mode (for terminal background reports) and the
+    /// keybind overrides used by `commands()` callers.
+    theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// How far the revisions, the operations and the bookmarks are scrolled sideways, in cells.
+    log_x: u64 = 0
+    op_x: u64 = 0
+    bookmark_x: u64 = 0
+    /// The last answer to `Req.RepoState`, "" when there is no baseline (see `auto_refresh.blood`).
+    repo_state: str = ""
+    repo_checking: bool = false
+    repo_check_again: bool = false
+    /// What the terminal last said about its own background: whether it is light, and its color.
+    term_light: bool = false
+    term_bg: Option<u32> = .None
+    keybinds: ConfigKeybinds = ConfigKeybinds {}
+
+    /// Which panel's inline filter bar is open, or .None.
+    filter_panel: Option<Focus> = .None
+    /// The text typed into the open filter bar.
+    filter_input: tui.TextInputState
+    /// The revset active before the revision filter bar opened, restored on escape.
+    filter_prev_revset: str = ""
+
+    modal: ModalState
+    /// The pull request flow in progress, if any.
+    github_flow: GithubFlow = GithubFlow {}
+    /// Open pull requests fetched in the background from GitHub, looked up by branch name.
+    github_prs: Vec<GithubPr> = []
+    /// The GitHub repository "owner/name" the PR query uses, once resolved, else "".
+    github_prs_repo: str = ""
+    /// True while a background PR fetch is in flight.
+    github_prs_loading: bool = false
+    /// True once `main` started the background PR fetch; tests leave it off.
+    github_prs_enabled: bool = false
+
+    /// Which full-screen view replaces the panels: the main app, start screen, recovery screen
+    /// or what's-new screen.
+    screen: AppScreen = AppScreen.Main
+    /// What the startup screen shows: recent repositories, selection and init details.
+    start: StartState = StartState {}
+    /// The recovery screen's error, broken-metadata choices and recovery log.
+    recovery: RecoveryState = RecoveryState {}
+    /// The what's-new screen's parsed changes, scroll position and confirmation state.
+    whats: WhatsNewState = WhatsNewState {}
+    /// Animation clock in milliseconds since `anim_origin_ns`, and its monotonic origin.
+    anim_ms: u64 = 0
+    anim_origin_ns: u64 = 0
+    /// True while the animation ticker is feeding frames to this screen.
+    ticking: bool = false
+
+    /// Requests for the worker. Anything may push here: the app sends them after each event.
+    outbox: Vec<Req> = []
+}
+
+pub fn State.new(move repo: str, move repo_name: str) -> State {
+    State {
+        repo,
+        repo_name,
+        pal: Palette.dark(),
+        modal: ModalState.closed(),
+        filter_input: tui.TextInputState.single_line(),
+    }
+}
+
+/// The context commands are looked up in for the focused panel.
+pub fn State.ctx(s: State) -> Ctx {
+    match s.focus {
+        .Log => if s.log_tab == LogTab.Oplog { Ctx.Oplog } else if s.files_open { Ctx.Files } else { Ctx.Revisions },
+        .Bookmarks => if s.files_open { Ctx.Revisions } else { Ctx.Bookmarks },
+        .Detail => Ctx.Detail,
+        .CommandLog => Ctx.CommandLog,
+    }
+}
+
+/// The revision id under the cursor in the revisions list, or "" when the log is empty.
+pub fn State.selected_rev(s: State) -> str {
+    if s.log_sel < s.commits.len() { s.commits[s.log_sel].rev() } else { "" }
+}
+
+/// The revisions an action applies to: the marked ones, or else the one under the cursor.
+pub fn State.target_revs(s: State) -> Vec<str> {
+    if s.marked.len() > 0 { return s.marked.clone() }
+    let rev = s.selected_rev()
+    if rev.is_empty() { [] } else { [rev] }
+}
+
+/// What the worker sends back, and what clicks send.
+pub enum Msg {
+    LogLoaded { gen: u64, commits: Vec<Commit>, more: bool, error: str }
+    BookmarksLoaded { all: bool, quick: bool, seq: u64, bookmarks: Vec<Bookmark> }
+    OplogLoaded { ops: Vec<OpEntry>, more: bool }
+    FilesLoaded { rev: str, files: Vec<FileChange> }
+    DetailLoaded { gen: u64, detail: Detail, error: str, difft_missing: bool = false }
+    /// A command that changes the repository finished.
+    OpDone { entry: CmdEntry }
+    /// More lines printed by the command that is still running.
+    OpOutput { command: str, lines: Vec<Text> }
+    /// The answer to `Req.Run`.
+    Ran { tag: str, ok: bool, stdout: str, stderr: str }
+    /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
+    Tick { now_ns: u64 }
+    /// The watcher saw files change (see `auto_refresh.blood`).
+    RepoChanged
+    /// The working copy's commit and the latest operation, or "" when `jj` failed.
+    RepoState { state: str }
+    Do { act: Act }
+    FocusPanel { focus: Focus }
+    /// A press on a panel's scrollbar, `num` / `den` of the way down.
+    ScrollTo { panel: Focus, num: u64, den: u64 }
+    PickTab { tab: LogTab }
+    PickCommit { index: u64 }
+    PickFile { index: u64 }
+    PickOp { index: u64 }
+    PickBookmark { index: u64 }
+    PickModalItem { index: u64 }
+}
+
+/// Work for the worker thread. Everything that runs `jj` goes through here.
+pub enum Req {
+    /// The first `limit` revisions of `revset`.
+    Log { gen: u64, revset: str, limit: u64 }
+    /// `all` adds the bookmarks on remotes, which is slow in repositories with many.
+    /// `quick` skips the slow part of the list (see `jj_bookmark_args_for`). `seq` comes back
+    /// in the answer.
+    Bookmarks { all: bool, quick: bool, seq: u64 }
+    /// Answers `Msg.RepoState`.
+    RepoState
+    Oplog { limit: u64 }
+    Files { rev: str }
+    /// `path` is "" for the whole revision. `from` diffs from that revision instead of the
+    /// revision's parent, for comparing a bookmark with its origin copy. `engine` picks the
+    /// diff engine the worker builds the detail with.
+    Detail { gen: u64, rev: str, path: str, from: str, engine: ConfigDiffEngine = ConfigDiffEngine.Textual }
+    /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
+    Op { command: str, args: Vec<str> }
+    /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
+    /// The tag's prefix up to the first "." names the module that gets the answer.
+    Run { tag: str, program: str, args: Vec<str> }
+}
+
+/// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.
+pub fn State.run_interactive(mut s: State, move args: Vec<str>) {
+    s.interactive_program = ""
+    s.interactive_command = ""
+    s.interactive = args
+    s.quit = true
+}
+
+/// Leaves the screen to another program with `args`, such as the user's editor.
+pub fn State.run_interactive_program(mut s: State, program: str, move args: Vec<str>, command: str) {
+    s.interactive_program = program.clone()
+    s.interactive_command = command.clone()
+    s.interactive = args
+    s.quit = true
+}
+
+/// Asks the worker for the log again, dropping any answer still on its way.
+pub fn State.request_log(mut s: State) {
+    if s.revset != s.log_limit_revset {
+        s.log_limit = log_page
+        s.log_limit_revset = s.revset.clone()
+    }
+    s.log_gen += 1
+    s.log_loading = true
+    s.log_growing = false
+    s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone(), limit: s.log_limit })
+}
+
+/// Asks for a longer log when the selection is close to the last loaded revision.
+pub fn State.request_more_log(mut s: State) {
+    if !s.log_more || s.log_loading { return }
+    // Near the end means the selection or the scrolled window, whichever is further down.
+    let lines: u64 = 0
+    for c in s.commits { lines += c.lines.len() }
+    // Stay well ahead: load more once the user is halfway through what is loaded, and always
+    // right after the first page, so that scrolling never has to wait for jj.
+    // Not while a revset is being typed: every keystroke asks for a first page already.
+    let first_page = s.log_limit <= log_page && s.filter_panel is .None
+    let sel_far = s.log_sel * 2 >= s.commits.len()
+    let view_far = (s.log_top + s.layout.log.h.to_u64()) * 2 >= lines
+    if !first_page && !sel_far && !view_far { return }
+    s.log_limit = if first_page { log_page * 6 } else { s.log_limit * 3 }
+    s.log_gen += 1
+    s.log_loading = true
+    s.log_growing = true
+    s.outbox.push(Req.Log { gen: s.log_gen, revset: s.revset.clone(), limit: s.log_limit })
+}
+
+/// Asks the worker for the op log again at its current limit.
+pub fn State.request_oplog(mut s: State) {
+    s.op_loading = true
+    s.outbox.push(Req.Oplog { limit: s.op_limit })
+}
+
+/// Asks for a longer op log when the selection is close to the last loaded operation.
+pub fn State.request_more_oplog(mut s: State) {
+    if !s.op_more || s.op_loading { return }
+    let lines: u64 = 0
+    for o in s.ops { lines += o.lines.len() }
+    let sel_far = s.op_sel + 5 >= s.ops.len()
+    let view_far = s.op_top + s.layout.log.h.to_u64() + 5 >= lines
+    if !sel_far && !view_far { return }
+    s.op_limit += std.num.max<u64>(log_page, s.op_limit)
+    s.request_oplog()
+}
+
+/// Asks the worker for the bookmarks, with the remote ones only when a view shows them.
+pub fn State.request_bookmarks(mut s: State) {
+    s.bookmarks_loading = true
+    let all = s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All
+    // Two answers: a quick one to show at once, then the complete one.
+    s.bookmarks_seq += 1
+    s.bookmarks_full = false
+    s.outbox.push(Req.Bookmarks { all, quick: true, seq: s.bookmarks_seq })
+    s.outbox.push(Req.Bookmarks { all, quick: false, seq: s.bookmarks_seq })
+}
+
+/// Reloads everything jj can change: call it after a command ran or when the user refreshes.
+pub fn State.request_refresh(mut s: State) {
+    // Near the top, go back to the first page: it answers at once, and the rest follows.
+    if s.log_sel * 2 < log_page && s.log_top < log_page { s.log_limit = log_page }
+    s.bookmark_diff = ""
+    s.request_log()
+    s.request_bookmarks()
+    s.request_oplog()
+    if s.files_open { s.outbox.push(Req.Files { rev: s.files_rev.clone() }) }
+    s.request_detail(true)
+}
+
+/// Points the detail panel at what is selected now and asks the worker for it. Call it whenever
+/// the selection may have changed: it does nothing when the target is the same, unless `force`.
+pub fn State.request_detail(mut s: State, force: bool) {
+    // A bookmark comparison is reloaded when explicitly forced (starting the comparison and
+    // refreshing); an ordinary selection-driven request leaves it for the revision at the cursor.
+    if !s.bookmark_diff.is_empty() && (!force || s.files_open) {
+        s.bookmark_diff = ""
+    }
+    let comparing = !s.bookmark_diff.is_empty()
+    let rev = if comparing {
+        s.bookmark_diff.clone()
+    } else if s.files_open {
+        s.files_rev.clone()
+    } else {
+        s.selected_rev()
+    }
+    // The files layout loads the whole revision once and scrolls to the selected file.
+    let path = ""
+    let from = if comparing { "${s.bookmark_diff}@origin" } else { "" }
+    // At startup the working copy's diff is requested as "@", before the log says what its
+    // id is. When the selection turns out to be that revision, it is the same request.
+    if !comparing && !s.files_open && s.detail_rev == "@" && s.log_sel < s.commits.len() && s.commits[s.log_sel].is_working_copy {
+        s.detail_rev = rev.clone()
+    }
+    if !force && rev == s.detail_rev && path == s.detail_path && from == s.detail_from { return }
+    if rev != s.detail_rev || path != s.detail_path || from != s.detail_from {
+        s.detail_top = 0
+        s.detail_x = 0
+    }
+    s.detail_rev = rev.clone()
+    s.detail_path = path.clone()
+    s.detail_from = from.clone()
+    if rev.is_empty() {
+        s.detail = Detail {}
+        s.detail_loading = false
+        s.detail_error = ""
+        return
+    }
+    s.detail_error = ""
+    s.detail_gen += 1
+    s.detail_loading = true
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from, engine: s.diff_engine })
+}
+
+/// Asks for the working copy's diff without waiting for the log, so both arrive together when
+/// the app starts.
+pub fn State.request_start_detail(mut s: State) {
+    s.detail_rev = "@"
+    s.detail_path = ""
+    s.detail_from = ""
+    s.detail_gen += 1
+    s.detail_loading = true
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "", engine: s.diff_engine })
+}
+
+/// Reloads the diff when it shows an older commit of the selected revision than the log has.
+/// Diffs are read without snapshotting the working copy, so one that raced the log's snapshot
+/// can be a step behind.
+pub fn State.refresh_stale_detail(mut s: State) {
+    if s.detail_loading || s.log_loading || s.files_open || !s.bookmark_diff.is_empty() { return }
+    if s.log_sel >= s.commits.len() { return }
+    let c = s.commits[s.log_sel]
+    if c.rev() != s.detail_rev || s.detail.commit_id.is_empty() || c.commit_id.is_empty() { return }
+    if s.detail.commit_id != c.commit_id { s.request_detail(true) }
+}
+
+/// An argument as the command log shows it: a full change id is cut to the 8 characters jj
+/// prints, since kajji passes full ids to jj but nobody reads them.
+pub fn display_arg(arg: str) -> str {
+    if arg.len() != 32 { return arg.clone() }
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b < 'k' || b > 'z' { return arg.clone() }
+    }
+    let short: view str = arg[0..8]
+    short.to_owned()
+}
+
+/// Queues a `jj` command that changes the repository. `args` leave out the leading `jj`.
+pub fn State.run_op(mut s: State, move args: Vec<str>) {
+    let command = "jj"
+    for a in args {
+        command.push(" ")
+        command.push(display_arg(a))
+    }
+    s.busy += 1
+    // Shown in the command log at once, animated until the answer replaces it.
+    s.command_log.push(CmdEntry { command: command.clone(), running: true, at_ms: s.anim_ms })
+    command_log_follow(mut s)
+    s.outbox.push(Req.Op { command, args })
+}
+
+pub fn State.close_modal(mut s: State) {
+    s.modal = ModalState.closed()
+}
+
+pub fn State.set_notice(mut s: State, text: str, error: bool) {
+    s.notice = text.clone()
+    s.notice_error = error
+}

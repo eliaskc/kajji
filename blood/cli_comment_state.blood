@@ -1,0 +1,697 @@
+/// Comment state storage and relocation: the JSON file at
+/// `~/.local/state/kajji/repos/<sha256(repoRoot)>/comments.json`, its typed in-memory form,
+/// and the anchor relocation scoring used when a revision's commit id changes.
+namespace kajji
+
+pub struct CliComment {
+    id: str = ""
+    text: str = ""
+    author: str = ""
+    ctype: str = ""
+    created_at: str = ""
+    reply_to: Option<CliJson> = .None
+}
+
+@derive(Copy)
+pub struct CliLineRange {
+    old_start: u64 = 0
+    old_count: u64 = 0
+    new_start: u64 = 0
+    new_count: u64 = 0
+}
+
+pub struct CliCommentAnchor {
+    id: str = ""
+    kind: str = ""
+    file_path: str = ""
+    line_range: CliLineRange = CliLineRange {}
+    line_number: u64 = 0
+    side: Option<str> = .None
+    context_lines: Vec<str> = []
+    comments: Vec<CliComment> = []
+    stale: Option<bool> = .None
+}
+
+pub struct CliRevisionState {
+    change_id: str = ""
+    commit_hash: str = ""
+    anchors: Vec<CliCommentAnchor> = []
+}
+
+pub struct CliCommentsState {
+    revisions: Vec<CliRevisionState> = []
+}
+
+pub fn cli_comments_fresh() -> CliCommentsState {
+    CliCommentsState { revisions: [] }
+}
+
+pub fn cli_json_from_std(move v: std.json.Value) -> CliJson {
+    match v {
+        .Null => CliJson.Null,
+        .Bool { value } => CliJson.Bool { value },
+        .Number { value } => CliJson.NumText { text: value.text.clone() },
+        .Str { value } => CliJson.Str { value: value.clone() },
+        .List { items } => {
+            let arr: Vec<CliJson> = []
+            for i in 0..items.len() {
+                arr.push(cli_json_from_std(items.get(i).clone()))
+            }
+            CliJson.Arr { items: arr }
+        }
+        .Object { keys, values } => {
+            let obj = cli_json_obj()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                cli_json_add(mut obj, keys.get(i).clone(), cli_json_from_std(values.get(i).clone()))
+            }
+            CliJson.Obj { obj }
+        }
+    }
+}
+
+pub fn cli_obj_get(o: CliJsonObj, key: str) -> Option<CliJson> {
+    for i in 0..o.keys.len() {
+        if i < o.values.len() && o.keys[i] == key {
+            return .Some(o.values[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn cli_obj_get_str(o: CliJsonObj, key: str) -> Option<str> {
+    match cli_obj_get(o, key) {
+        .Some(CliJson.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn cli_obj_get_num(o: CliJsonObj, key: str) -> Option<u64> {
+    match cli_obj_get(o, key) {
+        .Some(CliJson.Num { value }) => .Some(value),
+        .Some(CliJson.NumText { text }) => {
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
+pub fn cli_obj_get_bool(o: CliJsonObj, key: str) -> Option<bool> {
+    match cli_obj_get(o, key) {
+        .Some(CliJson.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn cli_obj_get_obj(o: CliJsonObj, key: str) -> Option<CliJsonObj> {
+    match cli_obj_get(o, key) {
+        .Some(CliJson.Obj { obj }) => .Some(obj),
+        _ => .None,
+    }
+}
+
+pub fn cli_obj_get_arr(o: CliJsonObj, key: str) -> Vec<CliJson> {
+    match cli_obj_get(o, key) {
+        .Some(CliJson.Arr { items }) => items,
+        _ => [],
+    }
+}
+
+pub fn cli_obj_strings(o: CliJsonObj, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in cli_obj_get_arr(o, key) {
+        match item {
+            .Str { value } => out.push(value.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn cli_obj_set(mut o: CliJsonObj, key: str, move value: CliJson) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            o.values.items.set(i, move value)
+            return
+        }
+    }
+    cli_json_add(mut o, key, move value)
+}
+
+pub fn cli_json_new_object() -> CliJson {
+    CliJson.Obj { obj: cli_json_obj() }
+}
+
+pub fn cli_state_parse_comment(v: CliJson) -> Option<CliComment> {
+    match v {
+        .Obj { obj } => {
+            let id = cli_obj_get_str(obj, "id") ?? ""
+            let text = cli_obj_get_str(obj, "text") ?? ""
+            let author = cli_obj_get_str(obj, "author") ?? ""
+            let ctype = cli_obj_get_str(obj, "type") ?? ""
+            let created = cli_obj_get_str(obj, "createdAt") ?? ""
+            let reply = cli_obj_get(obj, "replyTo")
+            .Some(CliComment {
+                id,
+                text,
+                author,
+                ctype,
+                created_at: created,
+                reply_to: reply,
+            })
+        }
+        _ => .None,
+    }
+}
+
+pub fn cli_state_parse_anchor(v: CliJson) -> Option<CliCommentAnchor> {
+    match v {
+        .Obj { obj } => {
+            let kind = cli_obj_get_str(obj, "type") ?? ""
+            let id = cli_obj_get_str(obj, "id") ?? ""
+            let file_path = cli_obj_get_str(obj, "filePath") ?? ""
+            let context_lines = cli_obj_strings(obj, "contextLines")
+            let comments: Vec<CliComment> = []
+            for item in cli_obj_get_arr(obj, "comments") {
+                match cli_state_parse_comment(item) {
+                    .Some(c) => comments.push(c),
+                    .None => {}
+                }
+            }
+            let stale = cli_obj_get_bool(obj, "stale")
+            let line_range = CliLineRange {}
+            let line_number = cli_obj_get_num(obj, "lineNumber") ?? 0
+            let side = cli_obj_get_str(obj, "side")
+            if kind == "hunk" {
+                if cli_obj_get_obj(obj, "lineRange") is .Some(lr) {
+                    line_range.old_start = cli_obj_get_num(lr, "oldStart") ?? 0
+                    line_range.old_count = cli_obj_get_num(lr, "oldCount") ?? 0
+                    line_range.new_start = cli_obj_get_num(lr, "newStart") ?? 0
+                    line_range.new_count = cli_obj_get_num(lr, "newCount") ?? 0
+                }
+            }
+            .Some(CliCommentAnchor {
+                id,
+                kind,
+                file_path,
+                line_range,
+                line_number,
+                side,
+                context_lines,
+                comments,
+                stale,
+            })
+        }
+        _ => .None,
+    }
+}
+
+pub fn cli_state_parse(text: str) -> CliCommentsState {
+    let fresh = CliCommentsState { revisions: [] }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let value = match parsed {
+        .Some(v) => cli_json_from_std(v),
+        .None => return fresh,
+    }
+    let obj = match value {
+        .Obj { obj } => obj,
+        _ => return fresh,
+    }
+    let version = cli_obj_get_num(obj, "version") ?? 0
+    if version != 1 { return fresh }
+    let revs_obj = match cli_obj_get_obj(obj, "revisions") {
+        .Some(o) => o,
+        .None => return fresh,
+    }
+    let revisions: Vec<CliRevisionState> = []
+    let n = std.num.min<u64>(revs_obj.keys.len(), revs_obj.values.len())
+    for i in 0..n {
+        let change_id = revs_obj.keys[i].clone()
+        let val = revs_obj.values[i].clone()
+        match val {
+            .Obj { obj: rev_obj } => {
+                let commit_hash = cli_obj_get_str(rev_obj, "commitHash") ?? ""
+                let anchors: Vec<CliCommentAnchor> = []
+                for item in cli_obj_get_arr(rev_obj, "anchors") {
+                    match cli_state_parse_anchor(item) {
+                        .Some(a) => anchors.push(a),
+                        .None => {}
+                    }
+                }
+                revisions.push(CliRevisionState { change_id, commit_hash, anchors })
+            }
+            _ => {}
+        }
+    }
+    CliCommentsState { revisions }
+}
+
+pub fn cli_comment_json(c: CliComment) -> CliJsonObj {
+    let o = cli_json_obj()
+    cli_json_add_str(mut o, "id", c.id)
+    cli_json_add_str(mut o, "text", c.text)
+    cli_json_add_str(mut o, "author", c.author)
+    cli_json_add_str(mut o, "type", c.ctype)
+    cli_json_add_str(mut o, "createdAt", c.created_at)
+    if c.reply_to is .Some(v) {
+        let reply = match c.reply_to {
+            .Some(x) => x.clone(),
+            .None => CliJson.Null,
+        }
+        cli_json_add(mut o, "replyTo", reply)
+    }
+    o
+}
+
+pub fn cli_anchor_json(a: CliCommentAnchor, for_list: bool) -> CliJsonObj {
+    let o = cli_json_obj()
+    cli_json_add_str(mut o, "id", a.id)
+    cli_json_add_str(mut o, "type", a.kind)
+    cli_json_add_str(mut o, "filePath", a.file_path)
+    if a.kind == "hunk" {
+        let lr = cli_json_obj()
+        cli_json_add_num(mut lr, "oldStart", a.line_range.old_start)
+        cli_json_add_num(mut lr, "oldCount", a.line_range.old_count)
+        cli_json_add_num(mut lr, "newStart", a.line_range.new_start)
+        cli_json_add_num(mut lr, "newCount", a.line_range.new_count)
+        cli_json_add_obj(mut o, "lineRange", lr)
+    } else {
+        cli_json_add_num(mut o, "lineNumber", a.line_number)
+        if a.side is .Some(s) {
+            let side_text = match a.side {
+                .Some(x) => x,
+                .None => "",
+            }
+            cli_json_add_str(mut o, "side", side_text)
+        }
+    }
+    let ctx_values: Vec<CliJson> = []
+    for line in a.context_lines {
+        ctx_values.push(cli_json_str(line))
+    }
+    cli_json_add_arr(mut o, "contextLines", ctx_values)
+    let comment_values: Vec<CliJson> = []
+    for c in a.comments {
+        comment_values.push(CliJson.Obj { obj: cli_comment_json(c) })
+    }
+    cli_json_add_arr(mut o, "comments", comment_values)
+    let stale_value: Option<bool> = if for_list {
+        match a.stale {
+            .Some(b) => .Some(b),
+            .None => .Some(false),
+        }
+    } else {
+        a.stale
+    }
+    if stale_value is .Some(b) {
+        let flag = match stale_value {
+            .Some(x) => x,
+            .None => false,
+        }
+        cli_json_add_bool(mut o, "stale", flag)
+    }
+    o
+}
+
+pub fn cli_comments_state_json(state: CliCommentsState) -> CliJson {
+    let root = cli_json_obj()
+    cli_json_add_num(mut root, "version", 1)
+    let revs = cli_json_obj()
+    for rev in state.revisions {
+        let robj = cli_json_obj()
+        cli_json_add_str(mut robj, "commitHash", rev.commit_hash)
+        let anchor_values: Vec<CliJson> = []
+        for anchor in rev.anchors {
+            anchor_values.push(CliJson.Obj { obj: cli_anchor_json(anchor, false) })
+        }
+        cli_json_add_arr(mut robj, "anchors", anchor_values)
+        cli_json_add_obj(mut revs, rev.change_id, robj)
+    }
+    cli_json_add_obj(mut root, "revisions", revs)
+    CliJson.Obj { obj: root }
+}
+
+/// The comments file for `repo_root` under `home`, like `getCommentsPath`.
+pub fn cli_comments_path(home: str, repo_root: str) -> str {
+    let base = if home.len() > 1 && home.ends_with("/") {
+        let cut: view str = home[0..home.len() - 1]
+        cut.to_owned()
+    } else {
+        home.clone()
+    }
+    let hash_input = repo_root.clone()
+    let digest = std.crypto.sha256(hash_input)
+    let hex = std.enc.hex_32(digest)
+    "${base}/.local/state/kajji/repos/${hex}/comments.json"
+}
+
+pub fn cli_comments_read_from(home: str, repo_root: str) -> CliCommentsState needs { std.sys.Fs } {
+    let fresh = CliCommentsState { revisions: [] }
+    let path = cli_comments_path(home, repo_root)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return fresh }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return fresh,
+        std.Malformed { .. } => return fresh,
+    }
+    cli_state_parse(text)
+}
+
+pub fn cli_comments_read(repo_root: str) -> CliCommentsState needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    cli_comments_read_from(home, repo_root)
+}
+
+pub fn cli_comments_write_from(home: str, repo_root: str, state: CliCommentsState) needs { std.sys.Fs } {
+    let path = cli_comments_path(home, repo_root)
+    let slash = path.rfind("/") ?? 0
+    let dir = if slash > 0 {
+        let part: view str = path[0..slash]
+        part.to_owned()
+    } else {
+        "/"
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let text = cli_json_pretty(cli_comments_state_json(state))
+    let _ = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cli_comments_write(repo_root: str, state: CliCommentsState) needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    cli_comments_write_from(home, repo_root, state)
+}
+
+pub fn cli_state_find_revision(state: CliCommentsState, change_id: str) -> Option<u64> {
+    for i in 0..state.revisions.len() {
+        if state.revisions[i].change_id == change_id { return .Some(i) }
+    }
+    .None
+}
+
+// --- relocation -------------------------------------------------------------------------
+
+pub struct CliLineEntry {
+    kind: u8 = 0
+    content: str = ""
+    old_no: u64 = 0
+    new_no: u64 = 0
+}
+
+pub struct CliLineCandidate {
+    file_path: str = ""
+    line_number: u64 = 0
+    side: str = ""
+    context_lines: Vec<str> = []
+}
+
+pub struct CliFileLineCandidates {
+    file_path: str = ""
+    candidates: Vec<CliLineCandidate> = []
+}
+
+priv fn cli_line_context_at(lines: Vec<CliLineEntry>, index: u64) -> Vec<str> {
+    let start = if index > 2 { index - 2 } else { 0 }
+    let end = std.num.min<u64>(lines.len(), index + 3)
+    let result: Vec<str> = []
+    let i = start
+    while i < end {
+        if result.len() >= 5 { break }
+        let text = lines[i].content.trim()
+        if !text.is_empty() { result.push(text) }
+        i += 1
+    }
+    result
+}
+
+priv fn cli_build_line_candidates(files: Vec<CliDiffFile>) -> Vec<CliFileLineCandidates> {
+    let by_file: Vec<CliFileLineCandidates> = []
+    for file in files {
+        let candidates: Vec<CliLineCandidate> = []
+        for hunk in file.hunks {
+            let old_line = hunk.old_start
+            let new_line = hunk.new_start
+            let lines: Vec<CliLineEntry> = []
+            for content in hunk.content {
+                if content.kind == CliContentKind.Context {
+                    for i in 0..content.lines {
+                        let idx = content.addition_index + i
+                        let raw = if idx < file.addition_lines.len() { file.addition_lines[idx].clone() } else { "" }
+                        lines.push(CliLineEntry {
+                            kind: 0,
+                            content: raw,
+                            old_no: old_line,
+                            new_no: new_line,
+                        })
+                        old_line += 1
+                        new_line += 1
+                    }
+                    continue
+                }
+                for i in 0..content.deletions {
+                    let idx = content.deletion_index + i
+                    let raw = if idx < file.deletion_lines.len() { file.deletion_lines[idx].clone() } else { "" }
+                    lines.push(CliLineEntry {
+                        kind: 1,
+                        content: raw,
+                        old_no: old_line,
+                        new_no: 0,
+                    })
+                    old_line += 1
+                }
+                for i in 0..content.additions {
+                    let idx = content.addition_index + i
+                    let raw = if idx < file.addition_lines.len() { file.addition_lines[idx].clone() } else { "" }
+                    lines.push(CliLineEntry {
+                        kind: 2,
+                        content: raw,
+                        old_no: 0,
+                        new_no: new_line,
+                    })
+                    new_line += 1
+                }
+            }
+            for index in 0..lines.len() {
+                let entry = lines[index].clone()
+                let context_lines = cli_line_context_at(lines, index)
+                if entry.kind == 0 {
+                    if entry.new_no != 0 {
+                        candidates.push(CliLineCandidate {
+                            file_path: file.path.clone(),
+                            line_number: entry.new_no,
+                            side: "new",
+                            context_lines: context_lines.clone(),
+                        })
+                    }
+                    if entry.old_no != 0 {
+                        candidates.push(CliLineCandidate {
+                            file_path: file.path.clone(),
+                            line_number: entry.old_no,
+                            side: "old",
+                            context_lines: context_lines.clone(),
+                        })
+                    }
+                } else if entry.kind == 2 && entry.new_no != 0 {
+                    candidates.push(CliLineCandidate {
+                        file_path: file.path.clone(),
+                        line_number: entry.new_no,
+                        side: "new",
+                        context_lines: context_lines.clone(),
+                    })
+                } else if entry.kind == 1 && entry.old_no != 0 {
+                    candidates.push(CliLineCandidate {
+                        file_path: file.path.clone(),
+                        line_number: entry.old_no,
+                        side: "old",
+                        context_lines: context_lines.clone(),
+                    })
+                }
+            }
+        }
+        if candidates.len() > 0 {
+            by_file.push(CliFileLineCandidates { file_path: file.path.clone(), candidates })
+        }
+    }
+    by_file
+}
+
+priv fn cli_context_overlap(a: Vec<str>, b: Vec<str>) -> f64 {
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let overlap: u64 = 0
+    for line in b {
+        let found = for other in a {
+            if other == line {
+                break true
+            }
+        } else {
+            false
+        }
+        if found { overlap += 1 }
+    }
+    let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+    overlap.to_f64() / max_len.to_f64()
+}
+
+priv fn cli_distance_score(a: u64, b: u64) -> f64 {
+    let delta = if a > b { a - b } else { b - a }
+    let capped = if delta > 50 { 50 } else { delta }
+    1.0 - capped.to_f64() / 50.0
+}
+
+priv fn cli_match_hunk_score(anchor: CliCommentAnchor, candidate: CliHunkIndexEntry) -> f64 {
+    let anchor_start = if anchor.line_range.new_count > 0 { anchor.line_range.new_start } else { anchor.line_range.old_start }
+    let candidate_start = if candidate.new_count > 0 { candidate.new_start } else { candidate.old_start }
+    let lines = cli_distance_score(anchor_start, candidate_start)
+    if anchor.context_lines.len() == 0 || candidate.context_lines.len() == 0 {
+        return lines
+    }
+    let context = cli_context_overlap(anchor.context_lines, candidate.context_lines)
+    context * 0.7 + lines * 0.3
+}
+
+priv fn cli_match_line_score(anchor: CliCommentAnchor, candidate: CliLineCandidate) -> f64 {
+    let lines = cli_distance_score(anchor.line_number, candidate.line_number)
+    if anchor.context_lines.len() == 0 || candidate.context_lines.len() == 0 {
+        return lines
+    }
+    let context = cli_context_overlap(anchor.context_lines, candidate.context_lines)
+    context * 0.7 + lines * 0.3
+}
+
+priv fn cli_vec_contains_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+pub fn cli_relocate_revision(rev: CliRevisionState, files: Vec<CliDiffFile>) -> CliRevisionState {
+    let entries = cli_build_hunk_index(files)
+    let line_groups = cli_build_line_candidates(files)
+    let used_hunks: Vec<str> = []
+    let used_lines: Vec<str> = []
+    let next_anchors: Vec<CliCommentAnchor> = []
+    for anchor in rev.anchors {
+        if anchor.kind == "hunk" {
+            let best_index: Option<u64> = .None
+            let best_score: f64 = -1.0
+            for i in 0..entries.len() {
+                let candidate = entries[i]
+                if candidate.file_path != anchor.file_path { continue }
+                if cli_vec_contains_str(used_hunks, candidate.id) { continue }
+                let score = cli_match_hunk_score(anchor, candidate)
+                if score > best_score {
+                    best_score = score
+                    best_index = .Some(i)
+                }
+            }
+            let matched = match best_index {
+                .Some(i) => best_score >= 0.4,
+                .None => false,
+            }
+            if matched {
+                let best = entries[match best_index { .Some(i) => i, .None => 0 }].clone()
+                used_hunks.push(best.id.clone())
+                next_anchors.push(CliCommentAnchor {
+                    id: best.id.clone(),
+                    kind: "hunk",
+                    file_path: best.file_path.clone(),
+                    line_range: CliLineRange {
+                        old_start: best.old_start,
+                        old_count: best.old_count,
+                        new_start: best.new_start,
+                        new_count: best.new_count,
+                    },
+                    line_number: 0,
+                    side: .None,
+                    context_lines: best.context_lines.clone(),
+                    comments: anchor.comments.clone(),
+                    stale: .Some(false),
+                })
+            } else {
+                let mut_unused = anchor.clone()
+                mut_unused.stale = .Some(true)
+                next_anchors.push(mut_unused)
+            }
+            continue
+        }
+        let group_idx = cli_find_line_group(line_groups, anchor.file_path)
+        let group_index = match group_idx {
+            .Some(i) => i,
+            .None => {
+                next_anchors.push(anchor.clone())
+                continue
+            }
+        }
+        let candidates = line_groups[group_index].candidates.clone()
+        let allow_side = match anchor.side {
+            .Some(s) => s.clone(),
+            .None => "new",
+        }
+        let best_candidate: Option<CliLineCandidate> = .None
+        let best_score: f64 = -1.0
+        for candidate in candidates {
+            if candidate.side != allow_side { continue }
+            let key = "${candidate.file_path}:${candidate.side}:${candidate.line_number}"
+            if cli_vec_contains_str(used_lines, key) { continue }
+            let score = cli_match_line_score(anchor, candidate)
+            if score > best_score {
+                best_score = score
+                best_candidate = .Some(candidate.clone())
+            }
+        }
+        let matched_line = match best_candidate {
+            .Some(_) => best_score >= 0.4,
+            .None => false,
+        }
+        if matched_line {
+            let best = match best_candidate {
+                .Some(c) => c,
+                .None => CliLineCandidate {},
+            }
+            let key = "${best.file_path}:${best.side}:${best.line_number}"
+            used_lines.push(key)
+            let mut_anchor = anchor.clone()
+            mut_anchor.file_path = best.file_path.clone()
+            mut_anchor.line_number = best.line_number
+            mut_anchor.context_lines = best.context_lines.clone()
+            mut_anchor.stale = .Some(false)
+            next_anchors.push(mut_anchor)
+        } else {
+            let mut_anchor = anchor.clone()
+            mut_anchor.stale = .Some(true)
+            next_anchors.push(mut_anchor)
+        }
+    }
+    CliRevisionState {
+        change_id: rev.change_id.clone(),
+        commit_hash: rev.commit_hash.clone(),
+        anchors: next_anchors,
+    }
+}
+
+priv fn cli_find_line_group(groups: Vec<CliFileLineCandidates>, file_path: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].file_path == file_path { return .Some(i) }
+    }
+    .None
+}

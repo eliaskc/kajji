@@ -1,0 +1,243 @@
+namespace kajji
+
+priv fn screen_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn screen_test_state() -> State {
+    let s = State.new("/tmp/start", "start")
+    s.screen = AppScreen.Start
+    s.start.home = "/Users/me"
+    s.start.dir = "/tmp/start"
+    s.start.now_ns = 100_000_000_000i64
+    s.start.recent = [
+        repos_Entry { path: "/Users/me/one", opened: "1970-01-01T00:00:00Z" },
+        repos_Entry { path: "/tmp/two", opened: "1970-01-01T00:00:00Z" },
+    ]
+    s
+}
+
+test "the wave intensity is deterministic and varies with time and position" {
+    let a = start_screen_wave_intensity(3, 4, 80, 24, 500)
+    let b = start_screen_wave_intensity(3, 4, 80, 24, 500)
+    assert a == b
+    assert a >= 0.03 && a <= 1.0
+    let later = start_screen_wave_intensity(3, 4, 80, 24, 1500)
+    let other = start_screen_wave_intensity(7, 9, 80, 24, 500)
+    assert a != later
+    assert a != other
+}
+
+test "the wave color blends the palette background toward the brand" {
+    let pal = Palette.dark()
+    let low = start_screen_wave_color(pal, 0.0)
+    let high = start_screen_wave_color(pal, 1.0)
+    assert low == pal.background
+    assert high != low
+    let light = Palette.light()
+    assert start_screen_wave_color(light, 1.0) != low
+}
+
+test "the start screen lists recent repositories and its keys" {
+    let s = screen_test_state()
+    let app = tui.TestApp.new<Msg>(100, 28)
+    app.draw { mut v => start_screen_draw(s, mut v) }
+    assert app.contains("No repository found")
+    assert app.contains("This directory is not a jj or git repository")
+    assert app.contains("jj git init")
+    assert app.contains("Recent repositories:")
+    assert app.contains("1. ~/one")
+    assert app.contains("2. /tmp/two")
+    assert app.contains("1m ago")
+    assert app.contains("enter run • q quit")
+}
+
+test "the start screen changes its wave frame over time" {
+    let s1 = screen_test_state()
+    s1.anim_ms = 0
+    let s2 = screen_test_state()
+    s2.anim_ms = 400
+    let a = tui.TestApp.new<Msg>(100, 28)
+    a.draw { mut v => start_screen_draw(s1, mut v) }
+    let b = tui.TestApp.new<Msg>(100, 28)
+    b.draw { mut v => start_screen_draw(s2, mut v) }
+    assert a.ansi_str() != b.ansi_str()
+    assert a.contains("No repository found")
+    assert b.contains("No repository found")
+}
+
+test "monochrome terminals get a density ramp and no color sequences" {
+    let s = screen_test_state()
+    let app = tui.TestApp.new_mono<Msg>(80, 24)
+    app.draw { mut v => start_screen_draw(s, mut v) }
+    let ansi = app.ansi_str()
+    assert !ansi.contains("38;") && !ansi.contains("48;")
+    assert app.contains("No repository found")
+    assert app.contains("jj git init")
+}
+
+test "the start screen handles small and empty recent lists" {
+    let s = screen_test_state()
+    s.start.recent = []
+    let empty = tui.TestApp.new<Msg>(100, 28)
+    empty.draw { mut v => start_screen_draw(s, mut v) }
+    assert empty.contains("No recent repositories")
+
+    let small = tui.TestApp.new<Msg>(30, 8)
+    small.draw { mut v => start_screen_draw(s, mut v) }
+    assert small.contains("No repository found")
+
+    let tiny = tui.TestApp.new<Msg>(12, 4)
+    let _ = tiny.draw { mut v => start_screen_draw(s, mut v) }
+    assert tiny.text().len() >= 0
+}
+
+test "the git screen offers init with and without colocate" {
+    let s = screen_test_state()
+    s.start.git = true
+    let app = tui.TestApp.new<Msg>(100, 28)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Git repository detected")
+    assert app.contains("This directory has git, but has not been initialized for jj")
+    assert app.contains("jj git init --colocate")
+    assert app.contains("Tip: --colocate keeps .git as the source of truth")
+    assert app.contains("enter run • q quit")
+}
+
+test "start-screen selection moves and stops at the ends" {
+    let s = screen_test_state()
+    let a = app_event(mut s, screen_test_key('j'), b"")
+    assert a == tui.Action.Redraw && s.start.sel == 1
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    assert s.start.sel == 2
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    assert s.start.sel == 2
+    let _ = app_event(mut s, screen_test_key(terminal.KEY_UP), b"")
+    assert s.start.sel == 1
+    let _ = app_event(mut s, screen_test_key('k'), b"")
+    let _ = app_event(mut s, screen_test_key('k'), b"")
+    assert s.start.sel == 0
+}
+
+test "start-screen keys open a recent repository or quit" {
+    let s = screen_test_state()
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    let a = app_event(mut s, screen_test_key(terminal.KEY_ENTER), b"")
+    assert a == tui.Action.Quit
+    assert s.switch_repo == "/Users/me/one" && s.quit
+
+    let numbered = screen_test_state()
+    let a2 = app_event(mut numbered, screen_test_key('2'), b"")
+    assert a2 == tui.Action.Quit
+    assert numbered.switch_repo == "/tmp/two" && numbered.quit
+
+    let quitting = screen_test_state()
+    let a3 = app_event(mut quitting, screen_test_key('q'), b"")
+    assert a3 == tui.Action.Quit && quitting.quit
+
+    let none = screen_test_state()
+    assert app_event(mut none, screen_test_key('x'), b"") == tui.Action.None
+    assert !none.quit
+}
+
+test "start-screen init runs jj git init through the worker" {
+    let s = screen_test_state()
+    let a = app_event(mut s, screen_test_key(terminal.KEY_ENTER), b"")
+    assert a == tui.Action.Redraw
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "start.init" && program == "jj"
+        assert args.len() == 2 && args[0] == "git" && args[1] == "init"
+    } else {
+        assert false
+    }
+
+    let i = screen_test_state()
+    let _ = app_event(mut i, screen_test_key('i'), b"")
+    assert i.outbox.len() == 1
+
+    let c = screen_test_state()
+    c.start.git = true
+    let _ = app_event(mut c, screen_test_key('c'), b"")
+    assert c.outbox.len() == 1
+    if c.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "start.init" && program == "jj"
+        assert args.len() == 3 && args[2] == "--colocate"
+    } else {
+        assert false
+    }
+}
+
+test "the git screen moves between its options and runs the selected one" {
+    let s = screen_test_state()
+    s.start.git = true
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    assert s.start.git_sel == 1
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    assert s.start.git_sel == 1
+    let _ = app_event(mut s, screen_test_key('k'), b"")
+    assert s.start.git_sel == 0
+    let _ = app_event(mut s, screen_test_key('j'), b"")
+    let _ = app_event(mut s, screen_test_key(terminal.KEY_ENTER), b"")
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { args, .. } {
+        assert args.len() == 3 && args[2] == "--colocate"
+    } else {
+        assert false
+    }
+    let q = screen_test_state()
+    q.start.git = true
+    assert app_event(mut q, screen_test_key('q'), b"") == tui.Action.Quit && q.quit
+}
+
+test "the listing answer fills the start screen state" {
+    let s = screen_test_state()
+    s.start.recent = []
+    let body = "{\n  \"recentRepos\": [\n    {\"path\": \"/Users/me/proj\", \"lastOpened\": \"1970-01-01T00:00:00Z\"}\n  ]\n}"
+    let stdout = "100\n/Users/me\n/work/dir\n1\n${body}\n"
+    start_screen_ran(mut s, "start.list", true, stdout, "")
+    assert s.start.loaded && s.start.git
+    assert s.start.dir == "/work/dir"
+    assert s.start.home == "/Users/me"
+    assert s.start.now_ns == 100_000_000_000i64
+    assert s.start.recent.len() == 1
+    assert s.start.recent[0].path == "/Users/me/proj"
+}
+
+test "init success switches to the directory and failure shows the error" {
+    let s = screen_test_state()
+    start_screen_ran(mut s, "start.init", true, "", "")
+    assert s.switch_repo == "/tmp/start" && s.quit
+
+    let failed = screen_test_state()
+    start_screen_ran(mut failed, "start.init", false, "", "error: not a directory\n")
+    assert !failed.quit && failed.start.error == "error: not a directory"
+}
+
+test "animation syncing starts the ticker only while something is animated" {
+    let s = screen_test_state()
+    let ctl = std.sync.Channel.new<u8>(16)
+    animation_sync(mut s, 1_000_000, ctl)
+    assert s.ticking && s.anim_origin_ns == 1_000_000 && s.anim_ms == 0
+    let first = ctl.try_recv()
+    assert first.ok() == .Some(1u8)
+    s.screen = AppScreen.Main
+    animation_sync(mut s, 2_000_000, ctl)
+    assert !s.ticking
+    assert ctl.try_recv().ok() == .Some(0u8)
+    std.sync.Channel.release(ctl)
+
+    let m = State.new("/tmp/repo", "repo")
+    m.detail = Detail { rev: "r" }
+    m.layout.detail = Rect { x: 0, y: 0, w: 40, h: 10 }
+    assert animation_active(m)
+    let ctl2 = std.sync.Channel.new<u8>(16)
+    animation_sync(mut m, 10_000_000_000, ctl2)
+    assert m.ticking
+    let act = start_screen_tick_apply(mut m, 10_500_000_000)
+    assert act == tui.Action.Redraw && m.anim_ms == 500
+    m.detail.files = [DiffFile { path: "a.txt" }]
+    let act2 = start_screen_tick_apply(mut m, 11_000_000_000)
+    assert act2 == tui.Action.None
+    std.sync.Channel.release(ctl2)
+}

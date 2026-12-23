@@ -1,0 +1,192 @@
+/// The command-line entry: dispatch, help and version output, and argument helpers shared by
+/// the subcommands.
+namespace kajji
+
+/// The version the TypeScript app reports: `KAJJI_VERSION` when set, else `0.0.0`.
+pub fn cli_version() -> str needs { std.sys.Env } {
+    std.os.env("KAJJI_VERSION") ?? "0.0.0"
+}
+
+/// Whether these arguments should run the CLI instead of starting the TUI. This mirrors the
+/// TypeScript entry point's known commands/flags and its fallback for an unknown non-path first
+/// argument, which it reports before starting the TUI.
+pub fn cli_wants(args: Vec<str>) -> bool needs { std.sys.Fs } {
+    if args.len() == 0 { return false }
+    let first = args[0].clone()
+    if first == "changes" || first == "comment" || first == "uninstall" || first == "help"
+        || first == "--help" || first == "-h" || first == "--version" || first == "-V" {
+        return true
+    }
+    if !first.is_empty() && !first.starts_with("-") && !first.starts_with("/") {
+        let exists = try {
+            std.sys.Fs.exists(first)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return !exists
+    }
+    false
+}
+
+/// Resolves the command whose usage `--help` shows, mirroring citty's `resolveSubCommand`.
+pub fn cli_help_for(args: Vec<str>, version: str) -> str {
+    let name_index: Option<u64> = .None
+    for i in 0..args.len() {
+        if !args[i].starts_with("-") {
+            name_index = .Some(i)
+            break
+        }
+    }
+    let idx = match name_index {
+        .Some(i) => i,
+        .None => return cli_help_root(version),
+    }
+    let name = args[idx].clone()
+    if name == "changes" { return cli_help_changes(version) }
+    if name == "uninstall" { return cli_help_uninstall(version) }
+    if name == "comment" {
+        let sub_index: Option<u64> = .None
+        for i in idx + 1..args.len() {
+            if !args[i].starts_with("-") {
+                sub_index = .Some(i)
+                break
+            }
+        }
+        if sub_index is .Some(si) {
+            let sub = match sub_index {
+                .Some(i) => args[i].clone(),
+                .None => "",
+            }
+            if sub == "list" { return cli_help_comment_list(version) }
+            if sub == "set" { return cli_help_comment_set(version) }
+            if sub == "delete" { return cli_help_comment_delete(version) }
+        }
+        return cli_help_comment(version)
+    }
+    cli_help_root(version)
+}
+
+/// The top-level dispatcher. `args` are the arguments after the program name.
+pub fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    if args.len() == 0 {
+        cli_out(cli_help_root(cli_version()))
+        return 0
+    }
+    let version = cli_version()
+    let first = args[0].clone()
+    let is_cli = first == "changes" || first == "comment" || first == "uninstall" || first == "help"
+        || first == "--help" || first == "-h" || first == "--version" || first == "-V"
+    if !is_cli {
+        if !first.is_empty() && !first.starts_with("-") && !first.starts_with("/") {
+            let exists = try { std.sys.Fs.exists(first)? } catch { std.sys.IoError { .. } => false }
+            if !exists {
+                cli_errln("Unknown command: ${first}")
+                cli_errln("Run 'kajji --help' for available commands")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    let normalized: Vec<str> = []
+    if first == "-V" {
+        normalized.push("--version")
+    } else if first == "help" {
+        let target = if args.len() > 1 { args[1].clone() } else { "" }
+        let sub = if args.len() > 2 { args[2].clone() } else { "" }
+        if !target.is_empty() && !sub.is_empty() {
+            normalized.push(target.clone())
+            normalized.push(sub.clone())
+            normalized.push("--help")
+        } else if !target.is_empty() {
+            normalized.push(target.clone())
+            normalized.push("--help")
+        } else {
+            normalized.push("--help")
+        }
+    } else {
+        for a in args { normalized.push(a.clone()) }
+    }
+    if normalized.len() > 0 && normalized[0] == "-V" {
+        normalized.clear()
+        normalized.push("--version")
+    }
+    // The TypeScript entry rejects a bare positional after `changes` before citty parses it.
+    if normalized.len() >= 2 && normalized[0] == "changes" {
+        let after = normalized[1].clone()
+        if !after.is_empty() && !after.starts_with("-") {
+            cli_errln("Use -r/--revisions for revsets. Example: kajji changes -r @")
+            return 1
+        }
+    }
+    let has_help = for a in normalized.clone() {
+        if a == "--help" || a == "-h" {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_help {
+        cli_out(cli_help_for(normalized, version))
+        return 0
+    }
+    if normalized.len() == 1 && normalized[0] == "--version" {
+        cli_outln(version)
+        return 0
+    }
+
+    let name_index: Option<u64> = .None
+    for i in 0..normalized.len() {
+        if !normalized[i].starts_with("-") {
+            name_index = .Some(i)
+            break
+        }
+    }
+    let idx = match name_index {
+        .Some(i) => i,
+        .None => {
+            cli_out(cli_help_root(version))
+            cli_errln("No command specified.")
+            return 1
+        }
+    }
+    let name = normalized[idx].clone()
+    let subargs: Vec<str> = []
+    for i in idx + 1..normalized.len() {
+        subargs.push(normalized[i].clone())
+    }
+    if name == "changes" { return cli_changes_run(subargs) }
+    if name == "comment" { return cli_comment_run(subargs) }
+    if name == "uninstall" { return cli_uninstall_main(subargs) }
+    cli_out(cli_help_root(version))
+    cli_errln("Unknown command ${name}")
+    1
+}
+
+pub fn cli_help_root(version: str) -> str {
+    "Kajji CLI (kajji v${version})\n\nUSAGE kajji changes|comment|uninstall\n\nCOMMANDS\n\n    changes    List changes with addressable hunk IDs  \n    comment    Manage comments                         \n  uninstall    Uninstall kajji and remove related files\n\nUse kajji <command> --help for more information about a command.\n\n"
+}
+
+pub fn cli_help_changes(version: str) -> str {
+    "List changes with addressable hunk IDs (kajji changes v${version})\n\nUSAGE kajji changes [OPTIONS] \n\nOPTIONS\n\n  -r, --revisions=\"@\"    Target revisions to show     \n               --json    Output JSON                  \n               --diff    Include unified diff per hunk\n\n\n"
+}
+
+pub fn cli_help_comment(version: str) -> str {
+    "Manage comments (kajji comment v${version})\n\nUSAGE kajji comment list|set|delete\n\nCOMMANDS\n\n    list    List comments                  \n     set    Add a comment to a hunk or line\n  delete    Delete comment(s)              \n\nUse kajji comment <command> --help for more information about a command.\n\n"
+}
+
+pub fn cli_help_comment_list(version: str) -> str {
+    "List comments (comment list)\n\nUSAGE comment list [OPTIONS] \n\nOPTIONS\n\n  -r, --revisions=\"@\"    Target revisions to show\n               --json    Output JSON             \n\n\n"
+}
+
+pub fn cli_help_comment_set(version: str) -> str {
+    "Add a comment to a hunk or line (comment set)\n\nUSAGE comment set [OPTIONS] -m, --message\n\nOPTIONS\n\n       -r, --revisions=\"@\"    Target revisions      \n                    --hunk    Hunk ID (h1, h2, ...) \n                    --file    Target file path      \n                    --line    Target line number    \n                    --side    Line side (new or old)\n  -m, --message (required)    Comment text          \n          --author=\"human\"    Comment author label  \n             --explanation    Mark as explanation   \n         --type=\"feedback\"    Comment type          \n\n\n"
+}
+
+pub fn cli_help_comment_delete(version: str) -> str {
+    "Delete comment(s) (comment delete)\n\nUSAGE comment delete [OPTIONS] [ID]\n\nARGUMENTS\n\n  ID    Comment ID    \n\nOPTIONS\n\n  -r, --revisions=\"@\"    Target revisions               \n               --hunk    Hunk ID                        \n               --file    Target file path               \n               --line    Target line number             \n               --side    Line side (new or old)         \n                --all    Delete all comments in revision\n            -y, --yes    Skip confirmation              \n\n\n"
+}
+
+pub fn cli_help_uninstall(version: str) -> str {
+    "Uninstall kajji and remove related files (kajji uninstall v${version})\n\nUSAGE kajji uninstall [OPTIONS] \n\nOPTIONS\n\n  --keep-config    Keep configuration files                            \n    --keep-data    Keep state data such as recent repos and comments   \n      --dry-run    Show what would be removed without removing anything\n    -f, --force    Skip confirmation prompt                            \n\n\n"
+}

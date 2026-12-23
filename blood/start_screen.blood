@@ -1,0 +1,423 @@
+/// The animated startup screen shown when the working directory is not a jj repository.
+namespace kajji
+
+/// What the startup screen knows about the directory and the recent repositories.
+pub struct StartState {
+    /// Whether this directory has git but has not been initialized for jj.
+    git: bool = false
+    /// The absolute path of the directory kajji was started in.
+    dir: str = ""
+    /// `$HOME`, used to abbreviate recent paths.
+    home: str = ""
+    /// Wall-clock nanoseconds when the listing ran, for relative timestamps.
+    now_ns: i64 = 0
+    /// Recent repositories, best first, from the TypeScript app's state file.
+    recent: Vec<repos_Entry> = []
+    /// Selected row on the no-VCS screen: 0 is `jj git init`, 1.. are recent repositories.
+    sel: u64 = 0
+    /// Selected `jj git init` option on the git screen: 0 plain, 1 `--colocate`.
+    git_sel: u64 = 0
+    /// The error from the last `jj git init`, or "".
+    error: str = ""
+    /// True once the directory listing answered.
+    loaded: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Layout helpers
+// ---------------------------------------------------------------------------
+
+/// Number of recent-repository rows that fit in `rows` terminal rows (with the panel's other
+/// content and padding taking ten rows).
+priv fn start_screen_list_rows(total: u64, rows: u64) -> u64 {
+    let fit = if rows > 10 { rows - 10 } else { 0 }
+    let capped = std.num.min<u64>(total, 10)
+    std.num.min<u64>(capped, fit)
+}
+
+// ---------------------------------------------------------------------------
+// Panel content
+// ---------------------------------------------------------------------------
+
+priv fn start_screen_option_row(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    label: str,
+    key: str,
+    selected: bool,
+) {
+    let bg = if selected { pal.selection_background } else { pal.background }
+    v.row(tui.Box {
+        width: .Fill,
+        height: .fixed(1),
+        padding: tui.Insets { left: 1u8, right: 1u8 },
+        background: bg,
+    }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: pal.text, background: bg })
+        v.spacer(.Fill, .fixed(1))
+        v.text(key, tui.TextOptions { foreground: pal.brand, background: bg })
+    }
+}
+
+priv fn start_screen_recent_row(
+    mut v: tui.View<Msg>,
+    s: State,
+    pal: Palette,
+    index: u64,
+    selected: bool,
+    row_w: u64,
+) {
+    let entry = s.start.recent[index]
+    let bg = if selected { pal.selection_background } else { pal.background }
+    let path = repos_abbrev(entry.path, s.start.home)
+    let when = repos_relative(entry.opened, s.start.now_ns)
+    let num_text = "${index + 1}. "
+    let num_w = num_text.str_width()
+    let when_w = when.str_width()
+    let fixed = num_w + when_w + 1
+    let avail = if row_w > fixed { row_w - fixed } else { 1 }
+    let shown = wave_fit(path, avail)
+    v.row(tui.Box {
+        width: .Fill,
+        height: .fixed(1),
+        padding: tui.Insets { left: 1u8, right: 1u8 },
+        background: bg,
+    }) { mut v =>
+        v.text(num_text, tui.TextOptions { foreground: pal.brand, background: bg })
+        v.text_untrusted(shown, tui.TextOptions { foreground: pal.text, background: bg })
+        v.spacer(.Fill, .fixed(1))
+        v.text_untrusted(when, tui.TextOptions { foreground: pal.text_muted, background: bg })
+    }
+}
+
+priv fn start_screen_error(s: State) -> str {
+    if !s.start.error.is_empty() { return s.start.error.clone() }
+    if s.notice_error { return s.notice.clone() }
+    ""
+}
+
+priv fn start_screen_novcs_panel(
+    s: State,
+    pal: Palette,
+    panel_w: u16,
+    rows: u64,
+    mut v: tui.View<Msg>,
+) {
+    let row_w = if panel_w.to_u64() > 6 { panel_w.to_u64() - 6 } else { 1 }
+    v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            wave_text_row(mut v, "No repository found", pal, pal.warning)
+            wave_text_row(mut v, "This directory is not a jj or git repository", pal, pal.text_muted)
+        }
+        let err = start_screen_error(s)
+        if !err.is_empty() {
+            wave_text_row(mut v, err, pal, pal.error)
+        }
+        start_screen_option_row(mut v, pal, "jj git init", "i", s.start.sel == 0)
+        let total = s.start.recent.len()
+        let list_rows = start_screen_list_rows(total, rows)
+        if total == 0 {
+            wave_text_row(mut v, "No recent repositories", pal, pal.text_muted)
+        } else if list_rows > 0 {
+            v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                wave_text_row(mut v, "Recent repositories:", pal, pal.text_muted)
+                let top = if s.start.sel > list_rows { s.start.sel - list_rows } else { 0 }
+                for j in 0..list_rows {
+                    let idx = top + j
+                    if idx < total {
+                        start_screen_recent_row(
+                            mut v,
+                            s,
+                            pal,
+                            idx,
+                            s.start.sel == idx + 1,
+                            row_w,
+                        )
+                    }
+                }
+            }
+        }
+        let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
+        wave_hints_row(mut v, pal, hints, panel_w)
+}
+
+priv fn start_screen_git_panel(
+    s: State,
+    pal: Palette,
+    panel_w: u16,
+    mut v: tui.View<Msg>,
+) {
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            wave_text_row(mut v, "Git repository detected", pal, pal.warning)
+            wave_text_row(
+                mut v,
+                "This directory has git, but has not been initialized for jj",
+                pal,
+                pal.text_muted,
+            )
+        }
+        let err = start_screen_error(s)
+        if !err.is_empty() {
+            wave_text_row(mut v, err, pal, pal.error)
+        }
+        v.col(tui.Box { width: .Fill, height: .Hug }) { mut v =>
+            start_screen_option_row(
+                mut v,
+                pal,
+                "jj git init",
+                "i",
+                s.start.git_sel == 0,
+            )
+            start_screen_option_row(
+                mut v,
+                pal,
+                "jj git init --colocate",
+                "c",
+                s.start.git_sel == 1,
+            )
+        }
+        wave_text_row(
+            mut v,
+            "Tip: --colocate keeps .git as the source of truth",
+            pal,
+            pal.text_muted,
+        )
+        let hints: Vec<Hint> = [hint("enter", "run"), hint("q", "quit")]
+        wave_hints_row(mut v, pal, hints, panel_w)
+}
+
+/// Draws the startup screen: the animated wave behind a centred panel of content.
+pub fn start_screen_draw(s: State, mut v: tui.View<Msg>) {
+    let pal = s.pal.clone()
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let time_ms = s.anim_ms
+    let panel_w = wave_panel_width(cols, 70)
+    let opacity = if start_screen_light(pal) { 0.85 } else { 0.5 }
+    wave_screen(pal, cols, rows, time_ms, pal.brand, opacity, "start_panel", panel_w, mut v) { mut v =>
+        if s.start.git {
+            start_screen_git_panel(s, pal, panel_w, mut v)
+        } else {
+            start_screen_novcs_panel(s, pal, panel_w, rows, mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions, worker answers and keys
+// ---------------------------------------------------------------------------
+
+/// Asks the worker for the recent repositories, home directory, current directory and whether
+/// this directory is a git repository. The UI thread needs no filesystem capability.
+pub fn start_screen_request(mut s: State) {
+    let script = "printf '%s\\n' \"$$(date +%s)\"; printf '%s\\n' \"$$HOME\"; pwd; if [ -d .git ] || [ -f .git ]; then echo 1; else echo 0; fi; cat \"$$HOME/.local/state/kajji/state.json\" 2>/dev/null"
+    let args: Vec<str> = ["-c", script]
+    s.outbox.push(Req.Run { tag: "start.list", program: "/bin/sh", args })
+}
+
+/// Splits the listing script's output into its clock seconds, `$HOME`, directory, git flag and
+/// the state file text.
+pub fn start_screen_unwrap(stdout: str) -> (i64, str, str, bool, str) {
+    let lines = stdout.lines()
+    if lines.len() < 4 {
+        return (0i64, "", "", false, "")
+    }
+    let now_s = std.num.parse_i64(lines[0].trim()) ?? 0i64
+    let home = lines[1].clone()
+    let dir = lines[2].clone()
+    let git = lines[3].trim() == "1"
+    let body = ""
+    for i in 4..lines.len() {
+        if i > 4 { body.push("\n") }
+        body.push(lines[i])
+    }
+    (now_s, home, dir, git, body)
+}
+
+/// The answer to a `Req.Run` whose tag starts with "start.".
+pub fn start_screen_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag == "start.list" {
+        let (now_s, home, dir, git, body) = start_screen_unwrap(stdout)
+        let _ = ok
+        s.start.now_ns = now_s * 1_000_000_000i64
+        if !home.is_empty() { s.start.home = home }
+        if !dir.is_empty() {
+            s.start.dir = dir.clone()
+            if s.repo.is_empty() { s.repo = dir }
+        }
+        s.start.git = git
+        s.start.recent = repos_parse(body)
+        if s.start.sel > s.start.recent.len() { s.start.sel = s.start.recent.len() }
+        s.start.git_sel = 0
+        s.start.loaded = true
+        return
+    }
+    if tag == "start.init" {
+        if ok {
+            let target = if !s.start.dir.is_empty() {
+                s.start.dir.clone()
+            } else if !s.repo.is_empty() {
+                s.repo.clone()
+            } else {
+                "."
+            }
+            s.switch_repo = target
+            s.quit = true
+        } else {
+            let msg = stderr.trim()
+            s.start.error = if msg.is_empty() { "jj git init failed" } else { msg.clone() }
+        }
+    }
+}
+
+priv fn start_screen_open_recent(mut s: State, index: u64) {
+    if index >= s.start.recent.len() { return }
+    s.switch_repo = s.start.recent[index].path.clone()
+    s.quit = true
+}
+
+priv fn start_screen_init(mut s: State, colocate: bool) {
+    s.start.error = ""
+    s.notice = ""
+    s.notice_error = false
+    let args: Vec<str> = if colocate {
+        ["git", "init", "--colocate"]
+    } else {
+        ["git", "init"]
+    }
+    s.outbox.push(Req.Run { tag: "start.init", program: "jj", args })
+}
+
+/// Handles a key on the startup screen.
+pub fn start_screen_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    let _ = bytes
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return tui.Action.None }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let have = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if have != 0 { return tui.Action.None }
+    if s.start.git {
+        if key_matches("j,down", ev) {
+            if s.start.git_sel < 1 { s.start.git_sel += 1 }
+            return tui.Action.Redraw
+        }
+        if key_matches("k,up", ev) {
+            if s.start.git_sel > 0 { s.start.git_sel -= 1 }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            start_screen_init(mut s, s.start.git_sel == 1)
+            return tui.Action.Redraw
+        }
+        if key_matches("i", ev) {
+            start_screen_init(mut s, false)
+            return tui.Action.Redraw
+        }
+        if key_matches("c", ev) {
+            start_screen_init(mut s, true)
+            return tui.Action.Redraw
+        }
+        if key_matches("q", ev) {
+            s.quit = true
+            return tui.Action.Quit
+        }
+        return tui.Action.None
+    }
+    let total = s.start.recent.len()
+    if key_matches("j,down", ev) {
+        if s.start.sel < total { s.start.sel += 1 }
+        return tui.Action.Redraw
+    }
+    if key_matches("k,up", ev) {
+        if s.start.sel > 0 { s.start.sel -= 1 }
+        return tui.Action.Redraw
+    }
+    if key_matches("i", ev) {
+        start_screen_init(mut s, false)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.start.sel == 0 {
+            start_screen_init(mut s, false)
+            return tui.Action.Redraw
+        }
+        let idx = s.start.sel - 1
+        start_screen_open_recent(mut s, idx)
+        return tui.Action.Quit
+    }
+    if key_matches("q", ev) {
+        s.quit = true
+        return tui.Action.Quit
+    }
+    if code >= 49 && code <= 57 {
+        let idx = (code - 49).to_u64()
+        if idx < total {
+            start_screen_open_recent(mut s, idx)
+            return tui.Action.Quit
+        }
+    }
+    tui.Action.None
+}
+
+// ---------------------------------------------------------------------------
+// Animation clock and ticker thread
+// ---------------------------------------------------------------------------
+
+/// Whether something on screen is animated and the ticker should run.
+pub fn animation_active(s: State) -> bool {
+    if s.screen != AppScreen.Main { return true }
+    if command_log_animating(s) { return true }
+    empty_state_visible(s)
+}
+
+/// Starts or stops the ticker when the animation becomes visible or hidden. Called after every
+/// update/event from `main`, so an idle main screen never ticks.
+pub fn animation_sync(mut s: State, now_ns: u64, ctl: std.sync.Channel<u8>) {
+    let active = animation_active(s)
+    if active && !s.ticking {
+        s.ticking = true
+        s.anim_origin_ns = now_ns
+        s.anim_ms = 0
+        let _ = ctl.send(1u8)
+    } else if !active && s.ticking {
+        s.ticking = false
+        let _ = ctl.send(0u8)
+    }
+}
+
+/// Applies one tick: advances the animation clock and asks for a redraw only while visible.
+pub fn start_screen_tick_apply(mut s: State, now_ns: u64) -> tui.Action {
+    s.anim_ms = if now_ns > s.anim_origin_ns {
+        (now_ns - s.anim_origin_ns) / 1_000_000
+    } else {
+        0
+    }
+    command_log_settle(mut s)
+    if animation_active(s) { tui.Action.Redraw } else { tui.Action.None }
+}
+
+/// The ticker thread: blocks until the UI starts an animation, then sends `Msg.Tick` every
+/// frame until the UI stops it (or the channel closes).
+pub fn start_screen_ticker_loop(
+    ctl: std.sync.Channel<u8>,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let started = try { ctl.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if started == 0u8 { continue }
+        loop {
+            let stop = false
+            match ctl.recv_timeout(start_screen_tick_ns) {
+                .Ok(cmd) => if cmd == 0u8 { stop = true },
+                .Err(err) => match err {
+                    .Timeout => {
+                        let msg = Msg.Tick { now_ns: std.perf.now_ns() }
+                        if inbox.send(move msg).is_err() { return }
+                        let _ = waker.wake()
+                    },
+                    .Closed => return,
+                },
+            }
+            if stop { break }
+        }
+    }
+}
