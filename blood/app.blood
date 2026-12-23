@@ -242,6 +242,37 @@ priv fn base_name(path: str) -> str {
     path.clone()
 }
 
+/// Runs `jj` with `args` on the terminal itself, for commands that talk to the user.
+priv fn run_on_terminal(repo: str, args: Vec<str>) -> CmdEntry needs { std.sys.Process } {
+    let command = "jj"
+    let words: Vec<str> = ["jj", "-R", repo.clone()]
+    for a in args {
+        words.push(a.clone())
+        command.push(" ")
+        command.push(display_arg(a))
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let one = std.bytes.Bytes.with_capacity(w.len())
+        one.push_str(w.clone())
+        argv.push(move one)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let ok = try {
+        let exit = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)?
+        if exit is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    CmdEntry { command, ok, output: [] }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -252,46 +283,55 @@ pub fn main() -> u8 {
             return 1
         }
         let repo = root.stdout.clone()
-        let config = tui.RunConfig { title: "kajji" }
-        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(256)
-        defer std.sync.Channel.release(inbox)
-        let reqs = std.sync.Channel.new<Req>(0)
-        defer std.sync.Channel.release(reqs)
-        let waker = wake.waker()
-
         let state = State.new(repo.clone(), base_name(repo))
         state.request_log()
         state.request_bookmarks()
         state.outbox.push(Req.Oplog)
         let status: i32 = 0
-        scope {
-            // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
-            let task = fork { worker(repo, reqs, inbox, waker) }
-            let task2 = fork { worker(repo, reqs, inbox, waker) }
-            let task3 = fork { worker(repo, reqs, inbox, waker) }
-            send_outbox(mut state, reqs)
-            status = tui.run(
-                mut rt, mut state, config, wake, inbox,
-                { mut s, mut v => app_draw(mut s, mut v) },
-                { mut s, move msg =>
-                    let action = app_update(mut s, move msg)
-                    send_outbox(mut s, reqs)
-                    action
-                },
-                { mut s, ev, bytes =>
-                    let action = app_event(mut s, ev, bytes)
-                    send_outbox(mut s, reqs)
-                    action
-                },
-            )
-            std.sync.Channel.close(inbox)
-            std.sync.Channel.close(reqs)
-            let _ = std.tasks.Task.join(move task)
-            let _ = std.tasks.Task.join(move task2)
-            let _ = std.tasks.Task.join(move task3)
+        loop {
+            let config = tui.RunConfig { title: "kajji" }
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let inbox = std.sync.Channel.new<Msg>(256)
+            defer std.sync.Channel.release(inbox)
+            let reqs = std.sync.Channel.new<Req>(0)
+            defer std.sync.Channel.release(reqs)
+            let waker = wake.waker()
+            scope {
+                // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
+                let task = fork { worker(repo, reqs, inbox, waker) }
+                let task2 = fork { worker(repo, reqs, inbox, waker) }
+                let task3 = fork { worker(repo, reqs, inbox, waker) }
+                send_outbox(mut state, reqs)
+                status = tui.run(
+                    mut rt, mut state, config, wake, inbox,
+                    { mut s, mut v => app_draw(mut s, mut v) },
+                    { mut s, move msg =>
+                        let action = app_update(mut s, move msg)
+                        send_outbox(mut s, reqs)
+                        action
+                    },
+                    { mut s, ev, bytes =>
+                        let action = app_event(mut s, ev, bytes)
+                        send_outbox(mut s, reqs)
+                        action
+                    },
+                )
+                std.sync.Channel.close(inbox)
+                std.sync.Channel.close(reqs)
+                let _ = std.tasks.Task.join(move task)
+                let _ = std.tasks.Task.join(move task2)
+                let _ = std.tasks.Task.join(move task3)
+            }
+            if status != 0 || state.interactive.len() == 0 { break }
+            // The screen is back to normal here: give it to jj, then come back and reload.
+            let args = std.mem.take(mut state.interactive)
+            let entry = run_on_terminal(repo, args)
+            state.quit = false
+            state.outbox.clear()
+            state.busy += 1
+            op_done(mut state, move entry)
         }
         if status == 0 { 0 } else { 1 }
     }
