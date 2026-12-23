@@ -72,8 +72,6 @@ test "two files in one diff" {
     assert files[0].adds == 1 && files[0].dels == 0
     assert files[1].path == "b.txt"
     assert files[1].adds == 1 && files[1].dels == 1
-    let (adds, dels) = diff_totals(files)
-    assert adds == 2 && dels == 1
 }
 
 test "an added file and a deleted file" {
@@ -391,7 +389,5 @@ test "the fixture diff parses" {
     assert files[3].adds == 1 && files[3].dels == 1
     assert files[4].path == "src/ui/math.ts"
     assert files[4].adds == 3 && files[4].dels == 0
-    let (adds, dels) = diff_totals(files)
-    assert adds == 7 && dels == 6
 }
 

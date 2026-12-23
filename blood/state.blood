@@ -356,12 +356,24 @@ pub fn State.request_detail(mut s: State, force: bool) {
     s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path })
 }
 
+/// An argument as the command log shows it: a full change id is cut to the 8 characters jj
+/// prints, since kajji passes full ids to jj but nobody reads them.
+pub fn display_arg(arg: str) -> str {
+    if arg.len() != 32 { return arg.clone() }
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b < 'k' || b > 'z' { return arg.clone() }
+    }
+    let short: view str = arg[0..8]
+    short.to_owned()
+}
+
 /// Queues a `jj` command that changes the repository. `args` leave out the leading `jj`.
 pub fn State.run_op(mut s: State, move args: Vec<str>) {
     let command = "jj"
     for a in args {
         command.push(" ")
-        command.push(a)
+        command.push(display_arg(a))
     }
     s.busy += 1
     s.outbox.push(Req.Op { command, args })

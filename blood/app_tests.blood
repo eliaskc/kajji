@@ -54,3 +54,9 @@ test "j moves the selection and asks for the detail" {
     assert s.detail_rev == "bbbb"
     assert s.outbox.len() == 1
 }
+
+test "the command log shows short change ids" {
+    assert display_arg("uowpkqzxwkmlxptuuwmttuwtrwxtwmwy") == "uowpkqzx"
+    assert display_arg("feature/greeting") == "feature/greeting"
+    assert display_arg("0123456789abcdef0123456789abcdef") == "0123456789abcdef0123456789abcdef"
+}

@@ -113,7 +113,7 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
 }
 
 pub fn jj_bookmark_args() -> Vec<str> {
-    ["bookmark", "list", "--all-remotes", "-T", jj_bookmark_template()]
+    ["bookmark", "list", "--all-remotes", "--sort", "committer-date-", "-T", jj_bookmark_template()]
 }
 
 /// The bookmarks in the output of `jj` run with `jj_bookmark_args`. Skips the `@git` remote.

@@ -345,14 +345,3 @@ pub fn diff_lang_for_path(path: str) -> str {
     if ext == "blood" { return "blood" }
     ""
 }
-
-/// Total added and deleted lines over all files.
-pub fn diff_totals(files: Vec<DiffFile>) -> (u64, u64) {
-    let adds: u64 = 0
-    let dels: u64 = 0
-    for f in files {
-        adds += f.adds.to_u64()
-        dels += f.dels.to_u64()
-    }
-    (adds, dels)
-}

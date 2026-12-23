@@ -78,7 +78,7 @@ priv fn bookmarks_row_text(b: Bookmark, pal: Palette) -> Text {
     let name_len = name.len()
     let off = t.s.len().to_u32()
     t.s.push(name)
-    t.spans.push(Span { off, len: name_len.to_u32(), fg: pal.accent })
+    t.spans.push(Span { off, len: name_len.to_u32(), fg: tui.Color.ansi(5) })
     if !b.change_short.is_empty() {
         let c_text = " ${b.change_short}"
         let c_len = c_text.len()
