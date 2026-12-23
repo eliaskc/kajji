@@ -1,7 +1,7 @@
 #!/bin/sh
 # Creates a small jj repository to try the Blood build of kajji on, without touching a real one.
 #
-#   sh scripts/blood-fixture.sh DIR
+#   sh blood/scripts/fixture.sh DIR
 #
 # DIR must not exist yet. The repository gets a few revisions, two bookmarks, a side branch and
 # a working copy with changes.

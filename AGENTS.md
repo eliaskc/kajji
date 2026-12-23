@@ -100,6 +100,10 @@ This project uses Solid.js, NOT React. Key differences:
 - **Utils**: `src/utils/` - shared utilities (file tree, editor launch, status colors, double-click detection)
 - **Docs**: `docs/` - specs and design notes
 
+## Blood rewrite
+
+`blood/` holds a rewrite of the app in Blood. It is a separate package with its own `AGENTS.md`, tests and scripts; read that file before touching it. It is not part of the release, and `bun test`, `bun check` and `bun lint` do not cover it. A change to the TypeScript app's behavior or looks does not have to be mirrored there unless asked.
+
 ## Testing
 
 - **Unit tests**: `tests/unit/` - mirrors src structure
