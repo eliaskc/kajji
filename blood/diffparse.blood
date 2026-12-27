@@ -524,7 +524,8 @@ pub fn diff_parse(git_diff: str) -> Vec<DiffFile> {
 }
 
 /// The language name the `syntax` package uses for a path, by file extension:
-/// "rust", "typescript", "python", "shell", "json", "c", "sql", "blood", or "" when unknown.
+/// "swift", "rust", "typescript" and so on, "generic" for a language it has no lexer for but
+/// whose comments and strings look like most others', or "" when unknown.
 pub fn diff_lang_for_path(path: str) -> str {
     let parts = path.split("/")
     if parts.len() == 0 { return "" }
@@ -532,13 +533,19 @@ pub fn diff_lang_for_path(path: str) -> str {
     let dot = name.rfind(".") ?? name.len()
     if dot >= name.len() { return "" }
     let ext = name[dot + 1..].clone()
+    if ext == "swift" { return "swift" }
+    if ext == "kt" || ext == "kts" { return "kotlin" }
+    if ext == "yaml" || ext == "yml" { return "yaml" }
+    if ext == "toml" { return "toml" }
     if ext == "rs" { return "rust" }
     if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return "typescript" }
     if ext == "py" { return "python" }
     if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "fish" { return "shell" }
     if ext == "json" || ext == "jsonc" { return "json" }
-    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" { return "c" }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" || ext == "m" || ext == "mm" { return "c" }
     if ext == "sql" { return "sql" }
     if ext == "blood" { return "blood" }
+    if ext == "go" || ext == "java" || ext == "rb" || ext == "php" || ext == "cs" || ext == "dart" || ext == "scala"
+        || ext == "zig" || ext == "gradle" || ext == "metal" || ext == "tf" { return "generic" }
     ""
 }
