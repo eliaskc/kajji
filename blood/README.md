@@ -8,7 +8,7 @@ Install Blood (see its repository), then:
 
 ```sh
 cd blood
-blood toolchain install 0.0.20   # once; the version is pinned in package.blood
+blood toolchain install 0.0.25   # once; the version is pinned in package.blood
 blood build -o kajji
 ./kajji                          # in a jj repository, or anywhere for the start screen
 ./kajji PATH_TO_REPO
