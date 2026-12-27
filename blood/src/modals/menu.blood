@@ -1,0 +1,111 @@
+/// Menus: a short list where each row has a key.
+namespace kajji
+
+/// Draws a menu row's left command text, split into the muted command name and its argument.
+priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, pal: Palette, bg: tui.Color) {
+    let prefix = ""
+    let suffix = ""
+    if purpose == Purpose.NewMenu {
+        prefix = "jj new"
+        let d = item.detail.clone()
+        if d.starts_with("jj new -A") {
+            suffix = " --after"
+        } else if d.starts_with("jj new -B") {
+            suffix = " --before"
+        } else if d.starts_with("jj new ") {
+            let tail = modal_tail(d, 7)
+            if tail == "trunk()" {
+                suffix = " trunk()"
+            } else {
+                suffix = tail
+            }
+        }
+    } else if purpose == Purpose.FetchMenu {
+        prefix = "jj git fetch "
+        suffix = item.detail.clone()
+    } else if purpose == Purpose.PushMenu {
+        prefix = "jj git push "
+        let d = item.detail.clone()
+        if d.starts_with("-c ") {
+            suffix = "--change ${modal_tail(d, 3)}"
+        } else {
+            suffix = d
+        }
+    } else {
+        suffix = item.label.clone()
+    }
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: bg }) { mut v =>
+        if !prefix.is_empty() { v.span(prefix, tui.Style { foreground: pal.text_muted, background: bg }) }
+        if !suffix.is_empty() { v.span(suffix, tui.Style { foreground: pal.text, background: bg }) }
+    }
+}
+
+priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 48)
+    let hints: Vec<Hint> = if purpose == Purpose.NewMenu {
+        [hint("enter", "run"), hint("enter", "select")]
+    } else {
+        [hint("enter", "select")]
+    }
+    let segs = modal_title_segs(purpose, title, subject)
+    let item_count = s.modal.items.len()
+    let body_rows = if item_count > 8 { item_count } else { 8 }
+    let height = (body_rows + 6).to_u16()
+    let sel = s.modal.sel
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        for i in 0..body_rows {
+            if i < item_count {
+                let selected = i == sel
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let item = s.modal.items[i].clone()
+                let key = item.key.clone()
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: bg,
+                }) { mut v =>
+                    modal_menu_left(purpose, item, mut v, pal, bg)
+                    if !key.is_empty() {
+                        v.text_untrusted(key, tui.TextOptions {
+                            foreground: pal.brand,
+                            background: bg,
+                        })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: i })
+            } else {
+                modal_blank(mut v, pal)
+            }
+        }
+    }
+}
+
+priv fn modal_event_menu(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("j,down", ev) {
+        if s.modal.sel + 1 < s.modal.items.len() { s.modal.sel += 1 }
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            s.modal.sel = i
+            modal_submit(mut s)
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        if s.modal.sel < s.modal.items.len() { modal_submit(mut s) }
+        return true
+    }
+    false
+}

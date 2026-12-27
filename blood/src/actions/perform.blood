@@ -1,0 +1,245 @@
+/// What each `Act` does, and what happens when a command finishes.
+namespace kajji
+
+priv fn act_is_nav(a: Act) -> bool {
+    match a {
+        .NavDown => true,
+        .NavUp => true,
+        .PageDown => true,
+        .PageUp => true,
+        .NavTop => true,
+        .NavBottom => true,
+        .ScrollLeft => true,
+        .ScrollRight => true,
+        .Escape => true,
+        _ => false,
+    }
+}
+
+/// Runs `jj split` or `jj resolve` on the selected revision, with the terminal to itself.
+priv fn act_interactive(mut s: State, verb: str) {
+    if s.log_sel >= s.commits.len() { return }
+    let rev = s.commits[s.log_sel].rev()
+    if verb == "resolve" && !s.commits[s.log_sel].conflict {
+        s.set_notice("No conflicts to resolve", false)
+        return
+    }
+    if s.commits[s.log_sel].immutable {
+        s.set_notice("${act_short(rev)} is immutable", true)
+        return
+    }
+    let args: Vec<str> = [verb.clone(), "-r", rev]
+    s.run_interactive(move args)
+}
+
+/// Runs `act`: the focused panel gets it first, then the global handlers.
+pub fn perform(mut s: State, act: Act) {
+    let handled = match s.focus {
+        .Log => log_act(mut s, act),
+        .Bookmarks => if s.files_open { log_act(mut s, act) } else { bookmarks_act(mut s, act) },
+        .Detail => detail_act(mut s, act),
+        .CommandLog => command_log_act(mut s, act),
+    }
+    if handled { return }
+    match act {
+        .Quit => s.quit = true,
+        .FocusNext => {
+            if s.files_open {
+                s.focus = match s.focus {
+                    .Log => Focus.Bookmarks,
+                    .Bookmarks => Focus.Detail,
+                    _ => Focus.Log,
+                }
+            } else if s.focus_mode {
+                s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
+            } else {
+                s.focus = match s.focus {
+                    .Log => Focus.Bookmarks,
+                    .Bookmarks => Focus.Detail,
+                    .Detail => Focus.CommandLog,
+                    .CommandLog => Focus.Log,
+                }
+            }
+        }
+        .FocusPrev => {
+            if s.files_open {
+                s.focus = match s.focus {
+                    .Log => Focus.Detail,
+                    .Bookmarks => Focus.Log,
+                    _ => Focus.Bookmarks,
+                }
+            } else if s.focus_mode {
+                s.focus = if s.focus == Focus.Log { Focus.Detail } else { Focus.Log }
+            } else {
+                s.focus = match s.focus {
+                    .Log => Focus.CommandLog,
+                    .Bookmarks => Focus.Log,
+                    .Detail => Focus.Bookmarks,
+                    .CommandLog => Focus.Detail,
+                }
+            }
+        }
+        .FocusLog => s.focus = Focus.Log,
+        .FocusBookmarks => {
+            if s.focus_mode { s.focus_mode = false }
+            s.focus = Focus.Bookmarks
+        }
+        .FocusDetail => s.focus = Focus.Detail,
+        .FocusCommandLog => {
+            if s.files_open { return }
+            if s.focus_mode { s.focus_mode = false }
+            s.focus = Focus.CommandLog
+        }
+        .Refresh => s.request_refresh(),
+        .ToggleFocusMode => {
+            if s.files_open {
+                log_exit_files(mut s)
+            } else {
+                let rev = s.selected_rev()
+                if rev.is_empty() { return }
+                s.focus_mode = false
+                s.files_open = true
+                s.focus = Focus.Log
+                s.files_rev = rev.clone()
+                s.files.clear()
+                s.file_sel = 0
+                s.file_top = 0
+                s.collapsed.clear()
+                s.outbox.push(Req.Files { rev })
+                s.request_detail(true)
+            }
+        }
+        .Palette => act_open_palette(mut s),
+        .Search => match s.ctx() {
+            .Revisions => filter_bar_open(mut s, Focus.Log),
+            .Bookmarks => filter_bar_open(mut s, Focus.Bookmarks),
+            _ => {}
+        },
+        .OpenEditor => if s.files_open { files_open_editor(mut s, false) },
+        .OpenEditorAll => if s.files_open { files_open_editor(mut s, true) },
+        .Escape => if s.files_open {
+            if s.filter_panel is .None { log_exit_files(mut s) }
+        },
+        .JjUndo => open_confirm(mut s, Purpose.Undo, "Undo last operation?", "", []),
+        .JjRedo => open_confirm(mut s, Purpose.Redo, "Redo last operation?", "", []),
+        .GitFetch => s.run_op(["git", "fetch"]),
+        .GitFetchMenu => act_open_fetch_menu(mut s),
+        .GitPush => s.run_op(["git", "push"]),
+        .GitPushMenu => act_open_push_menu(mut s),
+        .JjNew => match s.ctx() {
+            .Revisions => {
+                let revs = s.target_revs()
+                if revs.len() > 0 {
+                    let args: Vec<str> = ["new"]
+                    for r in revs { args.push(r.clone()) }
+                    s.run_op(move args)
+                }
+            }
+            .Bookmarks => {
+                if s.bookmark_sel < s.bookmarks.len() {
+                    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+                    let args: Vec<str> = ["new", name]
+                    s.run_op(move args)
+                }
+            }
+            _ => {}
+        },
+        .JjNewMenu => if s.ctx() == Ctx.Revisions { act_open_new_menu(mut s) },
+        .JjEdit => match s.ctx() {
+            .Revisions => {
+                let revs = s.target_revs()
+                if revs.len() == 1 {
+                    let args: Vec<str> = ["edit", revs[0].clone()]
+                    s.run_op(move args)
+                }
+            }
+            .Bookmarks => {
+                if s.bookmark_sel < s.bookmarks.len() {
+                    let name = act_bookmark_name(s.bookmarks[s.bookmark_sel])
+                    let args: Vec<str> = ["edit", name]
+                    s.run_op(move args)
+                }
+            }
+            _ => {}
+        },
+        .JjDescribe => if s.ctx() == Ctx.Revisions { act_open_describe(mut s) },
+        .OpenRecent => repos_open(mut s),
+        .OpenPr => github_open(mut s, false),
+        .OpenPrDirect => github_open(mut s, true),
+        .BookmarkCompareOrigin => bookmark_compare_origin(mut s),
+        .BookmarkResetOrigin => bookmark_reset_origin(mut s),
+        .JjSquash => if s.ctx() == Ctx.Revisions { act_open_squash(mut s) },
+        .JjSplit => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "split") },
+        .JjResolve => if s.ctx() == Ctx.Revisions { act_interactive(mut s, "resolve") },
+        .JjRebase => if s.ctx() == Ctx.Revisions { act_open_rebase(mut s) },
+        .JjAbandon => if s.ctx() == Ctx.Revisions { act_open_abandon(mut s) },
+        .JjDuplicate => if s.ctx() == Ctx.Revisions {
+            let revs = s.target_revs()
+            if revs.len() > 0 {
+                let args: Vec<str> = ["duplicate"]
+                for r in revs { args.push(r.clone()) }
+                s.run_op(move args)
+            }
+        },
+        .BookmarkSet => if s.ctx() == Ctx.Revisions { act_open_bookmark_set(mut s) },
+        .JjRestore => match s.ctx() {
+            .Files => act_open_discard_file(mut s),
+            .Oplog => act_open_op_restore(mut s),
+            _ => {}
+        },
+        .ToggleDiffStyle => detail_toggle_style(mut s),
+        .ToggleDiffWrap => detail_toggle_wrap(mut s),
+        .CycleDiffEngine => structural_cycle_engine(mut s),
+        .CycleDiffEngineGlobal => structural_cycle_engine(mut s),
+        .BookmarkCreate => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_create(mut s) },
+        .BookmarkRename => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_rename(mut s) },
+        .BookmarkDelete => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_delete(mut s) },
+        .BookmarkForget => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_forget(mut s) },
+        .BookmarkMove => if s.ctx() == Ctx.Bookmarks { act_open_bookmark_move(mut s) },
+        _ => {}
+    }
+}
+
+/// A command that changes the repository finished: log it and reload.
+pub fn op_done(mut s: State, move entry: CmdEntry) {
+    if s.busy > 0 { s.busy -= 1 }
+    let ok = entry.ok
+    entry.running = false
+    entry.flash = ok
+    entry.at_ms = s.anim_ms
+    // The answer takes the place of the line that showed the command running.
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == entry.command {
+            let _ = try s.command_log.remove(i)
+            break
+        }
+    }
+    if ok {
+        s.set_notice("", false)
+    } else {
+        let msg = "command failed"
+        for t in entry.output {
+            let line = t.s.trim()
+            if !line.is_empty() {
+                msg = line.clone()
+                break
+            }
+        }
+        s.set_notice(msg, true)
+    }
+    s.command_log.push(move entry)
+    if s.command_log.len() > 200 {
+        let start = s.command_log.len() - 200
+        let kept: Vec<CmdEntry> = []
+        for i in start..s.command_log.len() {
+            kept.push(s.command_log[i].clone())
+        }
+        s.command_log = kept
+    }
+    command_log_follow(mut s)
+    s.marked.clear()
+    s.visual = false
+    s.request_refresh()
+    auto_refresh_rebase(mut s)
+    github_prs_refresh(mut s)
+}

@@ -1,0 +1,136 @@
+/// The modal that puts a bookmark on a revision.
+namespace kajji
+
+priv fn modal_bookmark_default_name(s: State) -> str {
+    if s.modal.subject.len() > 0 {
+        let rev = s.modal.subject[0].clone()
+        if rev.len() >= 8 { return "push-${rev[0..8]}" }
+        if !rev.is_empty() { return "push-${rev}" }
+    }
+    "push-bookmark"
+}
+
+priv fn modal_bookmark_selected(s: State) -> Option<MenuItem> {
+    if s.modal.sel < s.modal.matches.len() {
+        let idx = s.modal.matches[s.modal.sel]
+        if idx < s.modal.items.len() {
+            let item = s.modal.items[idx].clone()
+            if item.code == 0 { return .Some(item) }
+        }
+    }
+    .None
+}
+
+priv fn modal_bookmark_placeholder(s: State) -> str {
+    match modal_bookmark_selected(s) {
+        .Some(item) => item.label.clone(),
+        .None => modal_bookmark_default_name(s),
+    }
+}
+
+priv fn modal_draw_set_bookmark(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let hints: Vec<Hint> = [hint("enter", "confirm")]
+    let segs = modal_title_segs(Purpose.BookmarkSet, title, subject)
+    let input_opts = modal_field_options(pal, 1)
+    let placeholder = modal_bookmark_placeholder(s)
+    let query = s.modal.input.text().trim().clone()
+    let create_name = if query.is_empty() { modal_bookmark_default_name(s) } else { query.clone() }
+    let matches = s.modal.matches.clone()
+    let items_len = s.modal.items.len()
+    let sel = s.modal.sel
+    let top = s.modal.top
+    let list_h: u64 = 10
+    let error_rows: u64 = if !s.modal.error.is_empty() { 2 } else { 0 }
+    let height = (18 + error_rows).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, input_opts)
+        modal_blank(mut v, pal)
+        if matches.len() == 0 && query.is_empty() && items_len == 0 {
+            v.text("Type to create a bookmark", tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+            })
+            for _ in 1..list_h { modal_blank(mut v, pal) }
+        } else {
+            let end = std.num.min<u64>(matches.len(), top + list_h)
+            for k in top..end {
+                let idx = matches[k]
+                let selected = k == sel
+                if idx >= items_len {
+                    let bg = if selected { pal.selection_background } else { pal.background }
+                    let text = "+ Create \"${create_name}\""
+                    let kk = k
+                    v.row_keyed("modal-item", tui.Box {
+                        width: .Fill,
+                        height: .fixed(1),
+                        background: bg,
+                    }) { mut v =>
+                        v.text_untrusted(text.clone(), tui.TextOptions {
+                            width: .Fill,
+                            foreground: pal.text_muted,
+                            background: bg,
+                        })
+                    }
+                    v.on_click(Msg.PickModalItem { index: kk })
+                } else {
+                    let item = s.modal.items[idx].clone()
+                    let name = item.label.clone()
+                    let short = item.key.clone()
+                    let desc = item.detail.clone()
+                    let bg = if selected { pal.selection_background } else { pal.background }
+                    let kk = k
+                    if item.code == 1 {
+                        let text = "${name} ${short}"
+                        v.row_keyed("modal-item", tui.Box {
+                            width: .Fill,
+                            height: .fixed(1),
+                            background: pal.background,
+                        }) { mut v =>
+                            v.text_untrusted(text.clone(), tui.TextOptions {
+                                width: .Fill,
+                                foreground: pal.text_muted,
+                                background: pal.background,
+                            })
+                        }
+                    } else {
+                        v.row_keyed("modal-item", tui.Box {
+                            width: .Fill,
+                            height: .fixed(1),
+                            background: bg,
+                        }) { mut v =>
+                            v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: bg }) { mut v =>
+                                v.span(name, tui.Style { foreground: pal.brand, background: bg })
+                                if !short.is_empty() {
+                                    v.span(" ", tui.Style { foreground: pal.text, background: bg })
+                                    v.span(short, tui.Style { foreground: pal.text_muted, background: bg })
+                                }
+                                if !desc.is_empty() {
+                                    v.span(" ", tui.Style { foreground: pal.text, background: bg })
+                                    v.span(desc, tui.Style { foreground: pal.text, background: bg })
+                                }
+                            }
+                        }
+                        v.on_click(Msg.PickModalItem { index: kk })
+                    }
+                }
+            }
+            let row_count = end - top
+            for _ in row_count..list_h { modal_blank(mut v, pal) }
+        }
+        if !s.modal.error.is_empty() {
+            modal_blank(mut v, pal)
+            v.text_untrusted(s.modal.error.clone(), tui.TextOptions {
+                width: .Fill,
+                foreground: pal.error,
+                background: pal.background,
+            })
+        }
+    }
+}

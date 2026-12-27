@@ -1,0 +1,286 @@
+/// The command palette.
+namespace kajji
+
+/// One display row of the command palette.
+priv struct modal_Row {
+    /// 0 heading, 1 item, 2 blank spacer.
+    kind: u8
+    text: str = ""
+    match_pos: u64 = 0
+    item_index: u64 = 0
+}
+
+priv fn modal_palette_group(ctx: Ctx, act: Act) -> u64 {
+    match act {
+        .NextTab => 5,
+        .PrevTab => 5,
+        _ => match ctx {
+            .Revisions => 0,
+            .Files => 1,
+            .Bookmarks => 2,
+            .Oplog => 3,
+            .Detail => 4,
+            .CommandLog => 4,
+            .Global => match act {
+                .FocusNext => 5,
+                .FocusPrev => 5,
+                .FocusLog => 5,
+                .FocusBookmarks => 5,
+                .FocusDetail => 5,
+                .FocusCommandLog => 5,
+                .GitFetch => 6,
+                .GitFetchMenu => 6,
+                .GitPush => 6,
+                .GitPushMenu => 6,
+                _ => 7,
+            },
+        },
+    }
+}
+
+priv fn modal_palette_group_label(g: u64) -> str {
+    if g == 0 { "Revisions" }
+    else if g == 1 { "Files" }
+    else if g == 2 { "Bookmarks" }
+    else if g == 3 { "Oplog" }
+    else if g == 4 { "Detail" }
+    else if g == 5 { "Navigation" }
+    else if g == 6 { "Repository" }
+    else if g == 7 { "Application" }
+    else { "Unavailable" }
+}
+
+priv fn modal_palette_nav_rank(act: Act) -> u64 {
+    match act {
+        .FocusNext => 0,
+        .FocusPrev => 1,
+        .FocusLog => 2,
+        .FocusBookmarks => 3,
+        .FocusDetail => 4,
+        .FocusCommandLog => 5,
+        .NextTab => 6,
+        .PrevTab => 7,
+        _ => 8,
+    }
+}
+
+/// The palette's item indices in display order: active groups in group order with commands in
+/// table order, then every command whose context is inactive under Unavailable.
+/// Navigation entries follow the TypeScript palette's order (panel focus, then tabs).
+priv fn modal_palette_match_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all = s.commands()
+    for g in 0..8 {
+        let group: Vec<u64> = []
+        for i in 0..s.modal.items.len() {
+            if s.modal.items[i].unavailable { continue }
+            let code = s.modal.items[i].code.to_u64()
+            if code < all.len() {
+                let c = all[code]
+                if modal_palette_group(c.ctx, c.act) == g { group.push(i) }
+            } else if g == 7 {
+                group.push(i)
+            }
+        }
+        if g == 5 && group.len() > 1 {
+            let used: Vec<u64> = []
+            while used.len() < group.len() {
+                let best_pos: u64 = 0
+                let best_rank: u64 = 999
+                for j in 0..group.len() {
+                    if used.contains(j) { continue }
+                    let item_idx = group[j]
+                    let code = s.modal.items[item_idx].code.to_u64()
+                    let rank = if code < all.len() { modal_palette_nav_rank(all[code].act) } else { 8 }
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_pos = j
+                    }
+                }
+                used.push(best_pos)
+                out.push(group[best_pos])
+            }
+        } else {
+            for idx in group { out.push(idx) }
+        }
+    }
+    for og in 0..8 {
+        for i in 0..s.modal.items.len() {
+            if !s.modal.items[i].unavailable { continue }
+            let code = s.modal.items[i].code.to_u64()
+            let group = if code < all.len() {
+                let c = all[code]
+                modal_palette_group(c.ctx, c.act)
+            } else {
+                7
+            }
+            if group == og { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The display rows of the palette for the current filter.
+priv fn modal_palette_rows(s: State) -> Vec<modal_Row> {
+    let rows: Vec<modal_Row> = []
+    let all = s.commands()
+    let matches = s.modal.matches.clone()
+    let last_group: i64 = -1
+    for pos in 0..matches.len() {
+        let idx = matches[pos]
+        if idx >= s.modal.items.len() { continue }
+        let item = s.modal.items[idx].clone()
+        let code = item.code.to_u64()
+        let g: u64 = if item.unavailable {
+            8
+        } else if code < all.len() {
+            let c = all[code]
+            modal_palette_group(c.ctx, c.act)
+        } else {
+            7
+        }
+        if g.to_i64() != last_group {
+            if last_group >= 0 {
+                rows.push(modal_Row { kind: 2, text: "", match_pos: 0, item_index: 0 })
+            }
+            rows.push(modal_Row {
+                kind: 0,
+                text: modal_palette_group_label(g),
+                match_pos: 0,
+                item_index: 0,
+            })
+            last_group = g.to_i64()
+        }
+        rows.push(modal_Row {
+            kind: 1,
+            text: modal_capitalize(item.label),
+            match_pos: pos,
+            item_index: idx,
+        })
+    }
+    if matches.len() > 0 {
+        rows.push(modal_Row { kind: 2, text: "", match_pos: 0, item_index: 0 })
+    }
+    rows
+}
+
+priv fn modal_palette_height(rows_screen: u16) -> u16 {
+    let r = if rows_screen > 6 { rows_screen - 6 } else { 0 }
+    let m = if r < 12 { 12 } else if r > 30 { 30 } else { r }
+    m
+}
+
+priv fn modal_palette_list_height(s: State) -> u64 {
+    let rows = if s.layout.rows > 0 { s.layout.rows } else { 36 }
+    let ph = modal_palette_height(rows)
+    if ph > 2 { (ph - 2).to_u64() } else { 0 }
+}
+
+priv fn modal_palette_fix_scroll(mut s: State, list_h: u64) {
+    if list_h == 0 { return }
+    let rows = modal_palette_rows(s)
+    let row_pos: u64 = 0
+    let found = for i in 0..rows.len() {
+        if rows[i].kind == 1 && rows[i].match_pos == s.modal.sel {
+            row_pos = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found { return }
+    let top = s.modal.top
+    let margin: u64 = 2
+    if row_pos < top + margin {
+        s.modal.top = if row_pos > margin { row_pos - margin } else { 0 }
+    } else if row_pos + margin >= top + list_h {
+        let want = row_pos + margin + 1
+        s.modal.top = if want > list_h { want - list_h } else { 0 }
+    }
+}
+
+priv fn modal_draw_palette(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let cols = v.width()
+    let w = std.num.min<u16>(56, cols)
+    let rows_screen = v.height()
+    let palette_h = modal_palette_height(rows_screen)
+    let list_h: u64 = if palette_h > 2 { (palette_h - 2).to_u64() } else { 0 }
+    let input_opts = modal_field_options(pal, 1)
+    let rows = modal_palette_rows(s)
+    let top = s.modal.top
+    let hints: Vec<Hint> = []
+    let height = palette_h + 4u16
+    kit_modal_padded(mut v, pal, "modal", "", w, height, 1u8, hints) { mut v =>
+        modal_draw_plain_title(mut v, pal, title, 2)
+        v.row(tui.Box {
+            width: .Fill,
+            height: .fixed(1),
+            background: pal.background,
+            padding: tui.Insets { left: 2, right: 2 },
+        }) { mut v =>
+            tui.text_input(mut v, "modal-input", mut s.modal.input, "Search", input_opts)
+        }
+        modal_blank(mut v, pal)
+        let end = std.num.min<u64>(rows.len(), top + list_h)
+        for r in top..end {
+            let row = rows[r]
+            if row.kind == 0 {
+                v.row(tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: pal.background,
+                    padding: tui.Insets { left: 2, right: 2 },
+                }) { mut v =>
+                    v.text(row.text, tui.TextOptions {
+                        width: .Fill,
+                        foreground: pal.brand,
+                        background: pal.background,
+                    })
+                }
+            } else if row.kind == 1 {
+                let item = s.modal.items[row.item_index].clone()
+                let unavailable = item.unavailable
+                let selected = row.match_pos == s.modal.sel && !unavailable
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let fg = if selected { pal.selection_text } else if unavailable { pal.text_muted } else { pal.text }
+                let key_fg = if selected { pal.selection_text } else { pal.text_muted }
+                let key = item.key.clone()
+                let pos = row.match_pos
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: bg,
+                    padding: tui.Insets { left: 2, right: 2 },
+                }) { mut v =>
+                    v.text_untrusted(row.text, tui.TextOptions {
+                        width: .Fill,
+                        foreground: fg,
+                        background: bg,
+                    })
+                    if !key.is_empty() {
+                        v.text_untrusted(key, tui.TextOptions {
+                            foreground: key_fg,
+                            background: bg,
+                        })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: pos })
+            } else {
+                modal_blank(mut v, pal)
+            }
+        }
+        let row_count = end - top
+        for _ in row_count..list_h { modal_blank(mut v, pal) }
+    }
+}
+
+/// Number of selectable palette matches at the front of `matches`.
+priv fn modal_palette_active_count(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.modal.matches.len() {
+        let idx = s.modal.matches[i]
+        if idx < s.modal.items.len() && !s.modal.items[idx].unavailable { n += 1 }
+    }
+    n
+}

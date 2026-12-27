@@ -10,9 +10,9 @@ Run these from this directory (`blood/`). `blood` is at `~/.blood/bin/blood`: ru
 
 ```sh
 blood check                      # types and ownership for the whole package, about 2 seconds
-blood check log_panel.blood      # one file
+blood check src/panels/log/log.blood   # one file
 blood test                       # all tests
-blood test log_panel_tests.blood # one test file
+blood test src/panels/log        # the tests in one folder
 blood test -k 'part of a test name'
 blood build -o kajji             # the binary, ./kajji (ignored by git)
 blood show --docs tui.View.rich  # docs and source of one definition
@@ -81,7 +81,7 @@ pub fn total(rows: Vec<Row>) -> u64 {
 - **`if` with different branch types** needs a type on the binding: `let parts: Vec<str> = if a { x.split("+") } else { [] }`.
 - **Closures** can only be passed straight into a call. They cannot be stored in a variable or a field. `v.col(box) { mut v => ... }`, `xs.sort_by { a, b => ... }`. Inside `if`/`while`/`for` headers, wrap a call that takes a closure in parentheses.
 - **Names are global to the package.** Every file is `namespace kajji`, so two files cannot both define `fn helper` even when it is `priv`. Start every function, const and type you add with your module's prefix (`log_`, `detail_`, `jj_`, `modal_`, ...). Write `pub` or `priv` on everything new.
-- **Tests** go in `yourmodule_tests.blood`: `test "what it checks" { assert a == b }`. A test needs at least one `assert`.
+- **Tests** go next to the file, in `yourmodule_tests.blood`: `test "what it checks" { assert a == b }`. A test needs at least one `assert`.
 
 Things that trip people up:
 
@@ -122,7 +122,7 @@ pub fn thing_draw(s: State, mut v: tui.View<Msg>, r: Rect) {
 - `v.col`, `v.row`, `v.box` need no key. `v.col_keyed(key, ...)` gives the container an identity, which it needs for `on_click`. Inside a loop, wrap each item in `v.indexed(i) { mut v => ... }` when it has keyed children.
 - `v.width()` and `v.height()` are the screen size in cells.
 - **We do not use `v.scroll`.** Each panel is given its `Rect` and draws exactly the rows that fit, starting from a `top` offset stored in `State`. That keeps long lists and big diffs fast, and puts scrolling in our hands. Use `kit_window` (keep a selection visible), `kit_scroll` (move by a delta) and `kit_scrollbar`.
-- Colors come from `s.pal` (`theme.blood`). Never write a color literal in a panel. Colors that jj printed arrive inside `Text` spans.
+- Colors come from `s.pal` (`ui/theme.blood`). Never write a color literal in a panel. Colors that jj printed arrive inside `Text` spans.
 - `draw` may run several times per frame, so it must not change the state (except `modal_draw`, which needs `mut` for the text field).
 
 Testing a view without a terminal:
@@ -141,31 +141,26 @@ Keys in tests: `terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRES
 
 ## How the app fits together
 
-| File | What it holds |
+The sources are in `src/`. Folders are only for finding things: every file is `namespace kajji`, so any file can call any other without an import, and moving a file changes nothing else. Tests sit next to what they test, as `*_tests.blood`.
+
+| Folder | What it holds |
 |---|---|
-| `types.blood` | Data: `Text`, `Span`, `Rect`, `Commit`, `Bookmark`, `FileChange`, `OpEntry`, `DiffFile`, `Hunk`, `DiffLine`, `Detail`, `CmdEntry` |
-| `state.blood` | `State`, `Msg`, `Req`, `Act`, `Ctx`, `Focus`, `ModalState`, `Purpose`, and the `State.request_*` and `State.run_op` helpers |
-| `theme.blood` | `Palette` |
-| `kit.blood` | Shared widgets: `kit_title`, `kit_text_row`, `kit_row_options`, `kit_scrollbar`, `kit_window`, `kit_scroll`, `kit_hints`, `kit_modal`, `kit_empty`, `text_plain`, `text_colored` |
-| `commands.blood` | The command table (`commands()`), key matching (`key_matches`), `command_for` |
-| `app.blood` | Layout, `app_draw`, `app_update`, `app_event`, the worker thread, `main` |
-| `ansi.blood`, `jj.blood`, `diffparse.blood` | Reading what jj prints |
-| `log_panel.blood`, `bookmarks_panel.blood`, `detail_panel.blood`, `command_log_panel.blood`, `status_bar.blood` | The panels |
-| `modals.blood`, `actions.blood` | Modals, and what every action does |
-| `repos.blood`, `github.blood`, `github_data.blood`, `bookmark_extras.blood` | Recent repositories, opening and creating pull requests, pull request numbers, comparing a bookmark with its remote |
-| `files_view.blood`, `file_tree.blood` | The files layout (`enter` on a revision) and opening files in the editor |
-| `filter_bar.blood` | The `/` input row at the bottom of the revisions and bookmarks panels |
-| `start_screen.blood`, `empty_state.blood` | The wave screen outside a repository, the animation on an empty revision, and the animation ticker |
-| `structural.blood` | The Difftastic diff engine: running `difft`, parsing its JSON, turning it into `DiffFile`s |
-| `wave.blood`, `recovery_screen.blood`, `whats_new.blood` | The shared wave background, the screen for a broken or stale repository, the release notes screen |
-| `cli.blood`, `cli_*.blood` | The subcommands (`changes`, `comment`, `uninstall`), dispatched at the top of `main` |
-| `auto_refresh.blood` | Reloading when files or jj operations change outside the app |
-| `config.blood` | The config file: theme mode, keybind overrides |
+| `src/main.blood` | `main`: opens the repository, starts the threads, runs the UI, and restarts it after an interactive command or a repository switch |
+| `src/app/` | The shell. `types` (data: `Text`, `Commit`, `Detail`, …), `state` (`State`, `Msg`, `Req`, `Act`, and the `State.request_*` and `State.run_op` helpers), `app` (`app_draw`, `app_update`, `app_event`), `layout`, `worker`, `commands` (the command table and key matching), `config`, `repos` (recent repositories), `animation` (the ticker), `auto_refresh` |
+| `src/actions/` | What every action does: `perform` (runs an `Act`, and `op_done`), `open` (opens the modals), `submit` (`modal_submit`), `bookmark_origin` (comparing a bookmark with its remote) |
+| `src/jj/` | Running `jj` and reading what it prints, with its colors (`ansi`) |
+| `src/diff/` | `parse` (git diffs into `DiffFile`s) and `structural` (Difftastic) |
+| `src/github/` | `pull_requests` (open and create) and `pr_numbers` (the background fetch and the `#N` markers) |
+| `src/ui/` | Shared drawing: `theme` (`Palette`), `kit` (the `kit_*` widgets), `status_bar`, `filter_bar` (the `/` input row), `wave` (the background of the full screens) |
+| `src/panels/` | `log/` (panel 1: revisions, files, oplog), `bookmarks`, `detail/` (panel 3: `rows` decides what the rows are, `header` and `diff` draw them, `scroll` moves), `command_log`, `files_view` (the files layout and the editor), `file_tree` |
+| `src/modals/` | `modal` draws the open one and hands it its keys; one file per kind, and `text` for styled titles |
+| `src/screens/` | Full screens: `start` (outside a repository), `recovery` (broken or stale repository), `whats_new` |
+| `src/cli/` | The subcommands (`changes`, `comment`, `uninstall`), dispatched at the top of `main` |
 
 The flow:
 
 1. A key arrives in `app_event`. If a modal is open it goes to `modal_event`. Otherwise `command_for(s.ctx(), ev)` finds the `Act` and `perform(mut s, act)` runs it.
-2. `perform` offers the act to the focused panel first (`log_act`, `bookmarks_act`, `detail_act`, `command_log_act`). A panel returns `true` when it handled it. Panels handle moving around and changing the view. Everything else (jj commands, opening modals, focus, quit) is handled in `actions.blood`.
+2. `perform` offers the act to the focused panel first (`log_act`, `bookmarks_act`, `detail_act`, `command_log_act`). A panel returns `true` when it handled it. Panels handle moving around and changing the view. Everything else (jj commands, opening modals, focus, quit) is handled in `src/actions/`.
 3. Nothing on the UI thread runs `jj`. Code pushes a `Req` to `s.outbox` (use `s.request_log()`, `s.request_detail(false)`, `s.request_refresh()`, `s.run_op(args)`), the worker thread runs it and sends back a `Msg`, and `app_update` stores the result and calls the panel's `*_loaded(mut s)`.
 4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`) to that module's `*_ran` function.
 5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.

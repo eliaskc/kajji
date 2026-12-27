@@ -1,0 +1,196 @@
+/// The program: opens the repository, starts the threads, and runs the UI until it quits.
+namespace kajji
+
+priv fn send_outbox(mut s: State, reqs: std.sync.Channel<Req>) {
+    s.request_more_log()
+    s.request_more_oplog()
+    let out = std.mem.take(mut s.outbox)
+    for r in move out {
+        let _ = reqs.send(move r)
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i].clone()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+/// Runs `program` (default `jj` when empty) with `args` on the terminal itself, for commands
+/// that talk to the user.
+priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -> CmdEntry needs { std.sys.Process } {
+    let use_jj = program.is_empty() || program == "jj"
+    let command = if !display.is_empty() {
+        display.clone()
+    } else if use_jj {
+        let cmd = "jj"
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    } else {
+        let cmd = program.clone()
+        for a in args {
+            cmd.push(" ")
+            cmd.push(display_arg(a))
+        }
+        cmd
+    }
+    let words: Vec<str> = if use_jj { ["jj", "-R", repo.clone()] } else { [program.clone()] }
+    for a in args {
+        words.push(a.clone())
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let one = std.bytes.Bytes.with_capacity(w.len())
+        one.push_str(w)
+        argv.push(move one)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let ok = try {
+        let raw = std.sys.RawCommand.new(move argv)
+        raw.in_dir(repo)
+        let exit = std.sys.run_raw_inherit(raw, opts)?
+        if exit is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    CmdEntry { command, ok, output: [] }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if cli_wants(args.clone()) {
+            return cli_main(args)
+        }
+        let dir = if args.len() > 0 { args[0].clone() } else { "" }
+        let root = jj_root(dir)
+        let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
+        let cfg = config_load()
+        let state = State.new(repo.clone(), base_name(repo))
+        state.editor = files_editor_from_env()
+        state.start.home = std.os.env("HOME") ?? ""
+        config_apply(mut state, cfg)
+        let inspect = recovery_inspect_dir(dir, root.ok, if root.ok { root.stdout.clone() } else { "" })
+        if recovery_show_broken(mut state, inspect) {
+        } else if root.ok {
+            repos_record(repo)
+            state.request_log()
+            state.request_start_detail()
+            state.request_bookmarks()
+            state.request_oplog()
+            github_prs_start(mut state)
+            whats_new_request(mut state)
+        } else {
+            state.screen = AppScreen.Start
+            start_screen_request(mut state)
+        }
+        let status: i32 = 0
+        loop {
+            let config = tui.RunConfig { title: "kajji" }
+            let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let inbox = std.sync.Channel.new<Msg>(256)
+            defer std.sync.Channel.release(inbox)
+            let reqs = std.sync.Channel.new<Req>(0)
+            defer std.sync.Channel.release(reqs)
+            let tick_ctl = std.sync.Channel.new<u8>(16)
+            defer std.sync.Channel.release(tick_ctl)
+            let watch_stop = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release(watch_stop)
+            let waker = wake.waker()
+            let watched = if state.screen != AppScreen.Main { "" } else { repo.clone() }
+            scope {
+                // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
+                let task = fork { worker(repo, reqs, inbox, waker) }
+                let task2 = fork { worker(repo, reqs, inbox, waker) }
+                let task3 = fork { worker(repo, reqs, inbox, waker) }
+                let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
+                let watch_task = fork { auto_refresh_loop(watched, watch_stop, inbox, waker) }
+                state.repo_checking = false
+                auto_refresh_rebase(mut state)
+                send_outbox(mut state, reqs)
+                state.ticking = false
+                animation_sync(mut state, std.perf.now_ns(), tick_ctl)
+                status = tui.run(
+                    mut rt, mut state, config, wake, inbox,
+                    { mut s, mut v => app_draw(mut s, mut v) },
+                    { mut s, move msg =>
+                        let action = app_update(mut s, move msg)
+                        send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
+                        action
+                    },
+                    { mut s, ev, bytes =>
+                        let action = app_event(mut s, ev, bytes)
+                        send_outbox(mut s, reqs)
+                        whats_new_flush(mut s)
+                        animation_sync(mut s, std.perf.now_ns(), tick_ctl)
+                        action
+                    },
+                )
+                std.sync.Channel.close(inbox)
+                std.sync.Channel.close(reqs)
+                std.sync.Channel.close(tick_ctl)
+                std.sync.Channel.close(watch_stop)
+                let _ = std.tasks.Task.join(move task)
+                let _ = std.tasks.Task.join(move task2)
+                let _ = std.tasks.Task.join(move task3)
+                let _ = std.tasks.Task.join(move tick_task)
+                let _ = std.tasks.Task.join(move watch_task)
+            }
+            if status == 0 && !state.switch_repo.is_empty() {
+                // Open another repository: start over there, or stay with a notice when it isn't one.
+                let next = jj_root(state.switch_repo)
+                state.switch_repo = ""
+                state.quit = false
+                state.outbox.clear()
+                if next.ok {
+                    repo = next.stdout.clone()
+                    state = State.new(repo.clone(), base_name(repo))
+                    state.editor = files_editor_from_env()
+                    state.start.home = std.os.env("HOME") ?? ""
+                    config_apply(mut state, cfg)
+                    let next_inspect = recovery_inspect_dir("", true, next.stdout)
+                    if recovery_show_broken(mut state, next_inspect) {
+                    } else {
+                        repos_record(repo)
+                        state.request_log()
+                        state.request_start_detail()
+                        state.request_bookmarks()
+                        state.request_oplog()
+                        github_prs_start(mut state)
+                        whats_new_request(mut state)
+                    }
+                } else {
+                    state.set_notice("Not a jj repository", true)
+                }
+                continue
+            }
+            if status != 0 || state.interactive.len() == 0 { break }
+            // The screen is back to normal here: give it to the program, then come back and reload.
+            let program = std.mem.take(mut state.interactive_program)
+            let display = std.mem.take(mut state.interactive_command)
+            let args = std.mem.take(mut state.interactive)
+            let entry = run_on_terminal(repo, program, args, display)
+            state.quit = false
+            state.outbox.clear()
+            state.busy += 1
+            op_done(mut state, move entry)
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}

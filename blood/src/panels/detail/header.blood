@@ -1,0 +1,259 @@
+/// Everything above the diff: the commit, its description and the diff stat.
+namespace kajji
+
+priv fn detail_draw_header_id(mut v: tui.View<Msg>, s: State, width: u64) {
+    if !s.bookmark_diff.is_empty() {
+        let bg = s.pal.background
+        let b = detail_text_new()
+        detail_text_push(mut b, "Diff: ", s.pal.text_muted, bg, 0)
+        detail_text_push(mut b, "${s.bookmark_diff}@origin", s.pal.brand, bg, 0)
+        detail_text_push(mut b, " → ", s.pal.text_muted, bg, 0)
+        detail_text_push(mut b, s.bookmark_diff, s.pal.brand, bg, 0)
+        kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+            width: .Fill,
+            foreground: s.pal.text,
+            background: bg,
+        })
+        return
+    }
+    let bg = s.pal.background
+    if !s.detail.ref_line.s.is_empty() {
+        let clipped = detail_text_slice_cols(s.detail.ref_line, 0, width)
+        kit_text_row(mut v, clipped, tui.TextOptions {
+            width: .Fill,
+            foreground: s.pal.text,
+            background: bg,
+        })
+        return
+    }
+    // Fallback for a Detail built by hand (tests).
+    let b = detail_text_new()
+    detail_text_push(mut b, detail_first_chars(s.detail.change_id, 8), s.pal.brand, bg, ui.tokens.ATTR_BOLD)
+    if !s.detail.timestamp.is_empty() {
+        detail_text_push(mut b, " ", s.pal.text, bg, 0)
+        detail_text_push(mut b, s.detail.timestamp, s.pal.text, bg, 0)
+    }
+    for i in 0..s.detail.bookmarks.len() {
+        detail_text_push(mut b, " ", s.pal.accent, bg, 0)
+        detail_text_push(mut b, s.detail.bookmarks[i], s.pal.accent, bg, 0)
+    }
+    if !s.detail.commit_id.is_empty() {
+        detail_text_push(mut b, " ", s.pal.text, bg, 0)
+        detail_text_push(mut b, detail_first_chars(s.detail.commit_id, 8), s.pal.text_muted, bg, 0)
+    }
+    let fallback = Text { s: b.s, spans: b.spans }
+    kit_text_row(mut v, detail_text_slice_cols(fallback, 0, width), tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_header_author(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
+    let b = detail_text_new()
+    let bg = s.pal.background
+    if !s.bookmark_diff.is_empty() {
+        if row.part.to_u64() == 0 {
+            detail_text_push(mut b, "local vs origin for ${s.bookmark_diff}", s.pal.text_muted, bg, 0)
+        }
+        kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+            width: .Fill,
+            foreground: s.pal.text,
+            background: bg,
+        })
+        return
+    }
+    detail_text_push(mut b, "Author: ", s.pal.text_muted, bg, 0)
+    detail_text_push(mut b, s.detail.author, s.pal.accent, bg, 0)
+    detail_text_push(mut b, " <", s.pal.accent, bg, 0)
+    detail_text_push(mut b, s.detail.email, s.pal.accent, bg, 0)
+    detail_text_push(mut b, ">", s.pal.accent, bg, 0)
+    let start_col = row.part.to_u64() * width
+    let full = Text { s: b.s, spans: b.spans }
+    kit_text_row(mut v, detail_text_slice_cols(full, start_col, width), tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_subject_line(d: Detail) -> Text {
+    if !d.subject.s.is_empty() { return Text { s: d.subject.s.clone(), spans: d.subject.spans.clone() } }
+    if d.description.is_empty() { return text_plain("(no description set)") }
+    let lines = d.description.lines()
+    if lines.len() > 0 { return text_plain(lines[0].clone()) }
+    text_plain("(no description set)")
+}
+
+priv fn detail_draw_description(mut v: tui.View<Msg>, s: State, width: u64) {
+    if !s.bookmark_diff.is_empty() {
+        kit_text_row(mut v, text_plain(" "), tui.TextOptions {
+            width: .Fill,
+            background: s.pal.background,
+        })
+        return
+    }
+    let bg = s.pal.background
+    let subj = detail_subject_line(s.detail)
+    let placeholder = s.detail.subject.s.is_empty() && s.detail.description.is_empty()
+    let fg = if placeholder { s.pal.text_muted } else { s.pal.text }
+    let sw = subj.s.str_width()
+    let indent_w: u64 = if sw + 4 <= width { 4 } else if sw < width { width - sw } else { 0 }
+    let avail = if width > indent_w { width - indent_w } else { 1 }
+    let styled = if subj.spans.len() == 0 {
+        text_colored(subj.s, fg)
+    } else {
+        subj
+    }
+    let vis = detail_text_slice_cols(styled, 0, avail)
+    let b = detail_text_new()
+    detail_text_push(mut b, std.text.repeat(" ", indent_w), fg, bg, 0)
+    detail_text_append(mut b, vis)
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: fg,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_description_body(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
+    let body = detail_body_text(s.detail)
+    let lines = body.lines()
+    let idx = row.index.to_u64()
+    if idx >= lines.len() { 
+        kit_text_row(mut v, text_plain(" "), tui.TextOptions { width: .Fill, background: s.pal.background })
+        return
+    }
+    let wrapped = detail_wrap_prose("    ${lines[idx]}", width)
+    let p = row.part.to_u64()
+    let piece: str = if p < wrapped.len() { wrapped[p].clone() } else { "" }
+    v.text_untrusted(piece, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: s.pal.background,
+    })
+}
+
+fn detail_status_color(pal: Palette, status: FileStatus) -> tui.Color {
+    match status {
+        .Added => pal.success,
+        .Deleted => pal.error,
+        .Modified => pal.warning,
+        .Renamed => pal.info,
+        .Copied => pal.info,
+    }
+}
+
+priv fn detail_stat_max_width(width: u64) -> u64 {
+    if width > 1 { width - 1 } else { width }
+}
+
+priv fn detail_stat_path_column(d: Detail, width: u64) -> (u64, u64) {
+    let max_w = detail_stat_max_width(width)
+    let max_path = max_w * 3 / 4
+    let max_path_w = if max_path > 1 { max_path } else { 1 }
+    let n = std.num.min<u64>(d.files.len(), detail_max_stat_rows)
+    let mut_longest: u64 = 19
+    let i: u64 = 0
+    while i < n {
+        let display = detail_truncate_path_middle(d.files[i].path, max_path_w)
+        let w = display.str_width()
+        if w > mut_longest { mut_longest = w }
+        i += 1
+    }
+    let longest = mut_longest
+    let path_col = if longest > max_path_w { max_path_w } else { longest }
+    let avail = max_w
+    let avail_bar = if avail > path_col + 5 { avail - path_col - 5 } else { 1 }
+    (path_col, avail_bar)
+}
+
+priv fn detail_scale_bar(ins: u64, del: u64, avail: u64) -> (u64, u64) {
+    let total = ins + del
+    if total == 0 { return (0, 0) }
+    if total <= avail { return (ins, del) }
+    let denom = 2 * total
+    let plus: u64 = if ins > 0 {
+        let scaled = (ins * avail * 2 + total) / denom
+        if scaled > 1 { scaled } else { 1 }
+    } else { 0 }
+    let minus: u64 = if del > 0 {
+        let scaled = (del * avail * 2 + total) / denom
+        if scaled > 1 { scaled } else { 1 }
+    } else { 0 }
+    (plus, minus)
+}
+
+priv fn detail_draw_stat(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u64) {
+    let fi = row.index.to_u64()
+    if fi >= s.detail.files.len() { return }
+    let (path_col, avail_bar) = detail_stat_path_column(s.detail, width)
+    let max_w = detail_stat_max_width(width)
+    let max_path = max_w * 3 / 4
+    let max_path_w = if max_path > 1 { max_path } else { 1 }
+    let path_text = detail_truncate_path_middle(s.detail.files[fi].path, max_path_w)
+    let bg = s.pal.background
+    let suffix = path_text
+    let slash_at = suffix.rfind("/") ?? suffix.len()
+    let file_start = if slash_at < suffix.len() { slash_at + 1 } else { 0 }
+    let dir_part: str = if file_start > 0 { suffix[0..file_start].clone() } else { "" }
+    let file_part: str = if file_start < suffix.len() { suffix[file_start..suffix.len()].clone() } else { "" }
+    let plen = path_text.str_width()
+    let pad = if path_col > plen { path_col - plen } else { 0 }
+    let b = detail_text_new()
+    if !dir_part.is_empty() { detail_text_push(mut b, dir_part, s.pal.text_muted, bg, 0) }
+    if !file_part.is_empty() { detail_text_push(mut b, file_part, s.pal.text, bg, 0) }
+    detail_text_push(mut b, std.text.repeat(" ", pad), s.pal.text_muted, bg, 0)
+    detail_text_push(mut b, " | ", s.pal.text, bg, 0)
+    let plus_n = s.detail.files[fi].adds.to_u64()
+    let minus_n = s.detail.files[fi].dels.to_u64()
+    let (plus, minus) = detail_scale_bar(plus_n, minus_n, avail_bar)
+    if plus > 0 { detail_text_push(mut b, std.text.repeat("+", plus), s.pal.success, bg, 0) }
+    if minus > 0 { detail_text_push(mut b, std.text.repeat("-", minus), s.pal.error, bg, 0) }
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}
+
+priv fn detail_draw_stat_overflow(mut v: tui.View<Msg>, s: State) {
+    let overflow = if s.detail.files.len() > detail_max_stat_rows {
+        s.detail.files.len() - detail_max_stat_rows
+    } else { 0 }
+    let msg = "…and ${overflow} more files"
+    v.text_untrusted(msg, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text_muted,
+        background: s.pal.background,
+    })
+}
+
+priv fn detail_draw_stat_summary(mut v: tui.View<Msg>, s: State) {
+    let files = s.detail.files.len()
+    let ins: u64 = 0
+    let dels: u64 = 0
+    for f in s.detail.files {
+        ins += f.adds.to_u64()
+        dels += f.dels.to_u64()
+    }
+    let bg = s.pal.background
+    let b = detail_text_new()
+    let file_word = if files == 1 { "file" } else { "files" }
+    detail_text_push(mut b, "${files} ${file_word} changed", s.pal.text, bg, 0)
+    if ins > 0 {
+        detail_text_push(mut b, ", ", s.pal.text, bg, 0)
+        let word = if ins == 1 { "insertion" } else { "insertions" }
+        detail_text_push(mut b, "${ins} ${word}(+)", s.pal.success, bg, 0)
+    }
+    if dels > 0 {
+        detail_text_push(mut b, ", ", s.pal.text, bg, 0)
+        let word = if dels == 1 { "deletion" } else { "deletions" }
+        detail_text_push(mut b, "${dels} ${word}(-)", s.pal.error, bg, 0)
+    }
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions {
+        width: .Fill,
+        foreground: s.pal.text,
+        background: bg,
+    })
+}

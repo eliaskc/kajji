@@ -1,0 +1,150 @@
+/// The operation log.
+namespace kajji
+
+/// The marker and its spacing in front of every operation line.
+priv const log_op_gutter: u64 = 3
+
+priv fn log_op_more_rows(s: State) -> u64 {
+    if s.op_more { 1 } else { 0 }
+}
+
+priv fn log_ops_total(ops: Vec<OpEntry>) -> u64 {
+    let total = 0u64
+    for o in ops { total += o.lines.len() }
+    total
+}
+
+priv fn log_op_first(ops: Vec<OpEntry>, idx: u64) -> u64 {
+    let off = 0u64
+    for i in 0..idx {
+        if i < ops.len() { off += ops[i].lines.len() }
+    }
+    off
+}
+
+priv fn log_op_window(ops: Vec<OpEntry>, sel: u64, top: u64, height: u64) -> u64 {
+    let total = log_ops_total(ops)
+    if ops.len() == 0 { return 0 }
+    let idx = if sel >= ops.len() { ops.len() - 1 } else { sel }
+    let first = log_op_first(ops, idx)
+    log_span_window(first, ops[idx].lines.len(), top, total, height)
+}
+
+// ---- oplog view ----
+
+priv fn log_draw_oplog(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    let more_rows = log_op_more_rows(s)
+    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 1, focused, "")
+    let h = log_list_height(r, more_rows)
+    let total = log_ops_total(s.ops)
+    if h > 0 && r.w > 0 {
+        let top = kit_scroll(s.op_top, 0, total, h)
+        let list_w = log_list_width(r)
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if s.ops.len() == 0 {
+                    if s.op_loading {
+                        kit_empty(mut v, s.pal, "Loading…")
+                    } else {
+                        kit_empty(mut v, s.pal, "No operations")
+                    }
+                } else {
+                    log_draw_op_rows(s, mut v, top, h, focused, list_w.to_u64())
+                }
+            }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
+        }
+    }
+    if more_rows > 0 && r.h > 1 { log_draw_more_hint(mut v, s.pal) }
+}
+
+priv fn log_draw_op_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, focused: bool, width: u64) {
+    let bottom = top + height
+    let offset = 0u64
+    for i in 0..s.ops.len() {
+        let n = s.ops[i].lines.len()
+        let start = offset
+        let end = offset + n
+        offset = end
+        if n > 0 && end > top && start < bottom {
+            let from = if top > start { top - start } else { 0 }
+            let to = if bottom < end { bottom - start } else { n }
+            let opts = log_sel_options(s.pal, focused, i == s.op_sel)
+            let row_h = (to - from).to_u16()
+            v.indexed(i) { mut v =>
+                v.col_keyed("op", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
+                    for li in from..to {
+                        if s.op_x > 0 {
+                            kit_text_row_clipped(mut v, kit_text_scrolled(s.ops[i].lines[li], log_op_gutter, s.op_x), opts, width)
+                        } else {
+                            kit_text_row_clipped(mut v, s.ops[i].lines[li], opts, width)
+                        }
+                    }
+                }
+                v.on_click(Msg.PickOp { index: i })
+            }
+        }
+    }
+}
+
+priv fn log_ops_move(mut s: State, down: bool, count: u64, height: u64) {
+    let n = s.ops.len()
+    if n == 0 {
+        s.op_sel = 0
+        s.op_top = 0
+        return
+    }
+    if s.op_sel >= n { s.op_sel = n - 1 }
+    if down {
+        if count > (n - 1) - s.op_sel { s.op_sel = n - 1 } else { s.op_sel += count }
+    } else {
+        if count >= s.op_sel { s.op_sel = 0 } else { s.op_sel -= count }
+    }
+    s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
+}
+
+priv fn log_oplog_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_ops_move(mut s, false, s.ops.len(), h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_ops_move(mut s, true, s.ops.len(), h)
+            true
+        }
+        .NextTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
+            true
+        }
+        .PrevTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
+            true
+        }
+        _ => false,
+    }
+}

@@ -1,0 +1,425 @@
+/// The files of a revision, as a tree or a flat list.
+namespace kajji
+
+priv fn log_files_height(s: State) -> u64 {
+    log_list_height(s.layout.log, 0)
+}
+
+priv fn log_tree_rows(s: State) -> Vec<TreeRow> {
+    if s.file_tree {
+        tree_rows_with_root(s.files, s.collapsed, s.file_tree, s.repo_name)
+    } else {
+        tree_rows(s.files, s.collapsed, s.file_tree)
+    }
+}
+
+priv fn log_indent(depth: u16) -> str {
+    let out = ""
+    for _i in 0..depth.to_u64() {
+        out.push("  ")
+    }
+    out
+}
+
+/// In the files layout, moving in the revisions list shows the new revision's files.
+pub fn log_files_follow_revision(mut s: State) {
+    if !s.files_open { return }
+    let rev = s.selected_rev()
+    if rev.is_empty() || rev == s.files_rev { return }
+    s.files_rev = rev.clone()
+    s.files.clear()
+    s.file_sel = 0
+    s.file_top = 0
+    s.collapsed.clear()
+    s.outbox.push(Req.Files { rev })
+    s.request_detail(true)
+}
+
+// ---- files view ----
+
+priv fn log_status_char(st: FileStatus) -> str {
+    match st {
+        .Added => "A",
+        .Modified => "M",
+        .Deleted => "D",
+        .Renamed => "R",
+        .Copied => "C",
+    }
+}
+
+priv fn log_status_color(st: FileStatus, pal: Palette) -> tui.Color {
+    match st {
+        .Added => pal.success,
+        .Modified => pal.warning,
+        .Deleted => pal.error,
+        .Renamed => pal.info,
+        .Copied => pal.info,
+    }
+}
+
+priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64) -> Option<u64> {
+    if rows.len() == 0 { return .None }
+    if rows[0].is_dir && rows[0].path.is_empty() && rows[0].collapsed { return .Some(0) }
+    for i in 0..rows.len() {
+        if !rows[i].is_dir && rows[i].file == sel { return .Some(i) }
+    }
+    if sel < files.len() {
+        let file_path = files[sel].path.clone()
+        let best = -1i64
+        for i in 0..rows.len() {
+            if rows[i].is_dir && rows[i].collapsed && !file_path.is_empty() {
+                let prefix = "${rows[i].path}/"
+                if file_path.starts_with(prefix) { best = i.to_i64() }
+            }
+        }
+        if best >= 0 { return .Some(best.to_u64()) }
+    }
+    for i in 0..rows.len() {
+        if !rows[i].is_dir { return .Some(i) }
+    }
+    .None
+}
+
+priv fn log_parent_path(path: str) -> str {
+    let found = -1i64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = i.to_i64() }
+    }
+    if found <= 0 { return "" }
+    let end = found.to_u64()
+    let part: view str = path[0..end]
+    part.clone()
+}
+
+priv fn log_remove_collapsed(mut s: State, path: str) {
+    let kept: Vec<str> = []
+    for i in 0..s.collapsed.len() {
+        if s.collapsed[i] != path { kept.push(s.collapsed[i].clone()) }
+    }
+    s.collapsed = kept
+}
+
+/// The first file row's index into `State.files` in the current tree order, or 0.
+pub fn log_first_file_index(s: State) -> u64 {
+    let rows = log_tree_rows(s)
+    for i in 0..rows.len() {
+        if !rows[i].is_dir { return rows[i].file }
+    }
+    0
+}
+
+/// Leaves the files layout back to the revisions list.
+pub fn log_exit_files(mut s: State) {
+    s.files_open = false
+    s.files.clear()
+    s.file_sel = 0
+    s.file_top = 0
+    s.collapsed.clear()
+    s.focus = Focus.Log
+    s.detail_top = 0
+    s.request_detail(true)
+}
+
+priv fn log_files_scroll_detail(mut s: State) {
+    if s.file_sel < s.files.len() {
+        let path = s.files[s.file_sel].path.clone()
+        detail_scroll_to_file(mut s, path)
+    }
+}
+
+/// A click on a file row in the files list.
+pub fn log_pick_file(mut s: State, index: u64) {
+    s.focus = Focus.Log
+    if index < s.files.len() { s.file_sel = index }
+    log_sel_sync_top(mut s)
+    log_files_scroll_detail(mut s)
+}
+
+priv fn log_file_sync_top(mut s: State, height: u64) {
+    let rows = log_tree_rows(s)
+    if rows.len() == 0 {
+        s.file_top = 0
+        return
+    }
+    let .Some(pos) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+        s.file_top = 0
+        return
+    }
+    s.file_top = kit_window(pos, s.file_top, rows.len(), height)
+}
+
+priv fn log_files_move(mut s: State, down: bool, count: u64, height: u64) {
+    let rows = log_tree_rows(s)
+    if rows.len() == 0 {
+        return
+    }
+    let .Some(start) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+        return
+    }
+    let pos = start
+    let moved = 0u64
+    if down {
+        let i = pos
+        while i + 1 < rows.len() && moved < count {
+            i += 1
+            if !rows[i].is_dir {
+                pos = i
+                moved += 1
+            }
+        }
+    } else {
+        let i = pos
+        while i > 0 && moved < count {
+            i -= 1
+            if !rows[i].is_dir {
+                pos = i
+                moved += 1
+            }
+        }
+    }
+    if moved > 0 { s.file_sel = rows[pos].file }
+    s.file_top = kit_window(pos, s.file_top, rows.len(), height)
+    if moved > 0 { log_files_scroll_detail(mut s) }
+}
+
+priv fn log_files_jump(mut s: State, to_end: bool, height: u64) {
+    let rows = log_tree_rows(s)
+    if rows.len() == 0 {
+        return
+    }
+    let target = 0u64
+    let found = false
+    if to_end {
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            if !rows[i].is_dir {
+                target = i
+                found = true
+                break
+            }
+        }
+    } else {
+        for i in 0..rows.len() {
+            if !rows[i].is_dir {
+                target = i
+                found = true
+                break
+            }
+        }
+    }
+    if found {
+        s.file_sel = rows[target].file
+        s.file_top = kit_window(target, s.file_top, rows.len(), height)
+        log_files_scroll_detail(mut s)
+    }
+}
+
+priv fn log_file_toggle(mut s: State) {
+    if s.files.len() == 0 || s.file_sel >= s.files.len() { return }
+    let path = s.files[s.file_sel].path.clone()
+    let parent = log_parent_path(path)
+    if parent.is_empty() { return }
+    let collapsed = s.collapsed.contains(parent)
+    if collapsed {
+        log_remove_collapsed(mut s, parent)
+    } else {
+        s.collapsed.push(parent.clone())
+        let full_rows = tree_rows_with_root(s.files, [], true, s.repo_name)
+        let prefix = "${parent}/"
+        for i in 0..full_rows.len() {
+            if !full_rows[i].is_dir && full_rows[i].path.starts_with(prefix) {
+                s.file_sel = full_rows[i].file
+                break
+            }
+        }
+    }
+    let height = log_files_height(s)
+    log_file_sync_top(mut s, height)
+    log_files_scroll_detail(mut s)
+}
+
+priv fn log_draw_file_row(
+    mut v: tui.View<Msg>,
+    pal: Palette,
+    row: TreeRow,
+    status: FileStatus,
+    selected: bool,
+    focused: bool,
+    as_tree: bool,
+    adds: u64,
+    dels: u64,
+    show_stats: bool,
+) {
+    let bg = if selected {
+        if focused { pal.selection_background } else { pal.background_element }
+    } else {
+        tui.Color {}
+    }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: bg }) { mut v =>
+        v.rich(tui.TextOptions { width: .Fill, background: bg }) { mut v =>
+            if as_tree && row.depth > 0 {
+                v.span(log_indent(row.depth), tui.Style { foreground: pal.text_muted })
+            }
+            if row.is_dir {
+                let icon = if row.collapsed { "▶ " } else { "▼ " }
+                v.span("${icon}${row.name}", tui.Style { foreground: pal.info })
+            } else {
+                if as_tree { v.span("  ", tui.Style { foreground: pal.text_muted }) }
+                let ch = log_status_char(status)
+                let sc = log_status_color(status, pal)
+                v.span("${ch} ", tui.Style { foreground: sc })
+                v.span(row.name.clone(), tui.Style { foreground: pal.text })
+            }
+        }
+        if show_stats {
+            v.rich(tui.TextOptions { background: bg }) { mut v =>
+                v.span(" ")
+                if adds > 0 { v.span("+${adds}", tui.Style { foreground: pal.diff_add_text }) }
+                if adds > 0 && dels > 0 { v.span(" ") }
+                if dels > 0 { v.span("-${dels}", tui.Style { foreground: pal.diff_del_text }) }
+            }
+        }
+    }
+}
+
+/// The `+N -M` totals for a directory row (prefix of the changed files), the root row (all
+/// files), or one file row. `found` says whether the detail diff has loaded that file.
+priv fn log_file_row_stats(s: State, row: TreeRow) -> (u64, u64, bool) {
+    let adds: u64 = 0
+    let dels: u64 = 0
+    let found = false
+    if s.detail.files.len() == 0 { return (0, 0, false) }
+    if row.is_dir {
+        if row.path.is_empty() {
+            for f in s.detail.files {
+                adds += f.adds.to_u64()
+                dels += f.dels.to_u64()
+                found = true
+            }
+        } else {
+            let prefix = "${row.path}/"
+            for f in s.detail.files {
+                if f.path.starts_with(prefix) || (!f.old_path.is_empty() && f.old_path.starts_with(prefix)) {
+                    adds += f.adds.to_u64()
+                    dels += f.dels.to_u64()
+                    found = true
+                }
+            }
+        }
+    } else if row.file < s.files.len() {
+        let path = s.files[row.file].path.clone()
+        for f in s.detail.files {
+            if f.path == path || (!f.old_path.is_empty() && f.old_path == path) {
+                adds += f.adds.to_u64()
+                dels += f.dels.to_u64()
+                found = true
+                break
+            }
+        }
+    }
+    (adds, dels, found)
+}
+
+priv fn log_files_title(s: State) -> str {
+    if s.files_rev.is_empty() { "Files" } else { "Files (${log_short_rev(s.files_rev)})".clone() }
+}
+
+priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    let title = log_files_title(s)
+    kit_title(mut v, s.pal, "1", [title], 0, focused, "")
+    let h = log_list_height(r, 0)
+    if h > 0 && r.w > 0 {
+        let rows = log_tree_rows(s)
+        let total = rows.len()
+        let top = kit_scroll(s.file_top, 0, total, h)
+        let list_w = log_list_width(r)
+        let cursor = log_file_cursor_row(rows, s.files, s.file_sel)
+        let sel_row = 0u64
+        let has_sel = false
+        if cursor is .Some(c) {
+            sel_row = c
+            has_sel = true
+        }
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if s.files.len() == 0 {
+                    kit_empty(mut v, s.pal, "No changed files")
+                } else {
+                    let end = std.num.min<u64>(rows.len(), top + h)
+                    for row_i in top..end {
+                        let sr = rows[row_i].clone()
+                        let selected = has_sel && row_i == sel_row
+                        let file_index = sr.file
+                        let is_dir = sr.is_dir
+                        let status = if sr.file < s.files.len() { s.files[sr.file].status } else { FileStatus.Modified }
+                        v.indexed(row_i) { mut v =>
+                            v.row_keyed("filerow", tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+                                let hovered = v.scope_hovered()
+                                let stats = log_file_row_stats(s, sr)
+                                let show_stats = stats.2 && (stats.0 > 0 || stats.1 > 0) && (sr.path.is_empty() || hovered)
+                                log_draw_file_row(mut v, s.pal, sr, status, selected, focused, s.file_tree, stats.0, stats.1, show_stats)
+                            }
+                            if !is_dir {
+                                v.on_click(Msg.PickFile { index: file_index })
+                            }
+                        }
+                    }
+                }
+            }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
+        }
+    }
+}
+
+priv fn log_files_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_files_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_files_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_files_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_files_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_files_jump(mut s, false, h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_files_jump(mut s, true, h)
+            true
+        }
+        .Enter => {
+            log_file_toggle(mut s)
+            true
+        }
+        .ToggleFileTree => {
+            let h = log_height(s)
+            s.file_tree = !s.file_tree
+            log_file_sync_top(mut s, h)
+            files_reorder_detail(mut s)
+            log_files_scroll_detail(mut s)
+            true
+        }
+        .Escape => {
+            log_exit_files(mut s)
+            true
+        }
+        _ => false,
+    }
+}

@@ -1,0 +1,422 @@
+/// Styled text for modals: titles and messages built from segments.
+namespace kajji
+
+/// One styled run of a modal title or confirm message. Kinds follow the TypeScript `StyledText`:
+/// 0 plain, 1 action (highlight), 2 target (brand), 3 muted. Segmented titles in the
+/// TypeScript app render without bold weight (its span styles drop the attribute).
+priv struct modal_Seg {
+    kind: u8
+    text: str
+}
+
+priv fn modal_seg(kind: u8, text: str) -> modal_Seg {
+    modal_Seg { kind, text: text.clone() }
+}
+
+priv fn modal_seg_push(mut out: Vec<modal_Seg>, kind: u8, text: str) {
+    if !text.is_empty() { out.push(modal_seg(kind, text)) }
+}
+
+priv fn modal_tail(s: str, n: u64) -> str {
+    if n >= s.len() { return "" }
+    let part: view str = s[n..]
+    part.to_owned()
+}
+
+priv fn modal_slice(s: str, a: u64, b: u64) -> str {
+    if a >= b || b > s.len() { return "" }
+    let part: view str = s[a..b]
+    part.to_owned()
+}
+
+priv fn modal_width(cols: u16, pct: u16, max_w: u16) -> u16 {
+    let p = (cols.to_u32() * pct.to_u32() / 100u32).to_u16()
+    std.num.min<u16>(p, max_w)
+}
+
+priv fn modal_capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(b - 32)
+        let rest: view str = s[1..]
+        bytes.push_str(rest)
+        std.text.from_utf8_lossy(bytes.view_of())
+    } else {
+        s.clone()
+    }
+}
+
+priv fn modal_blank(mut v: tui.View<Msg>, pal: Palette) {
+    v.text(" ", tui.TextOptions { width: .Fill, background: pal.background })
+}
+
+priv fn modal_draw_segs(mut v: tui.View<Msg>, pal: Palette, segs: Vec<modal_Seg>) {
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background }) { mut v =>
+        for i in 0..segs.len() {
+            let text = segs[i].text.clone()
+            let kind = segs[i].kind
+            if kind == 1 {
+                v.span(text, tui.Style { foreground: pal.highlight })
+            } else if kind == 2 {
+                v.span(text, tui.Style { foreground: pal.brand })
+            } else if kind == 3 {
+                v.span(text, tui.Style { foreground: pal.text_muted })
+            } else {
+                v.span(text, tui.Style { foreground: pal.text })
+            }
+        }
+    }
+}
+
+/// Trims `t` to at most `max_cols` display cells, keeping the span offsets and styles.
+priv fn modal_clip_text(t: Text, max_cols: u64) -> Text {
+    if max_cols == 0 || t.s.str_width() <= max_cols {
+        return Text { s: t.s.clone(), spans: t.spans.clone() }
+    }
+    let n = t.s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let b = t.s.byte(i)
+        let step: u64 = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+        let j = std.num.min<u64>(i + step, n)
+        let piece: view str = t.s[i..j]
+        let w = piece.str_width()
+        if col + w > max_cols { break }
+        let k = i
+        while k < j {
+            out.push_byte(t.s.byte(k))
+            k += 1
+        }
+        col += w
+        i = j
+    }
+    let cut = i
+    let spans: Vec<Span> = []
+    for sp in t.spans.clone() {
+        let a = sp.off.to_u64()
+        let b = a + sp.len.to_u64()
+        if a < cut {
+            let nb = std.num.min<u64>(b, cut)
+            if nb > a {
+                spans.push(Span { off: sp.off, len: (nb - a).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            }
+        }
+    }
+    Text { s: std.text.from_utf8_lossy(out.view_of()), spans }
+}
+
+/// Draws styled segments like `modal_draw_segs`, wrapping long text over several rows.
+priv fn modal_draw_segs_wrap(mut v: tui.View<Msg>, pal: Palette, segs: Vec<modal_Seg>) {
+    v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background, wrap: true }) { mut v =>
+        for i in 0..segs.len() {
+            let text = segs[i].text.clone()
+            let kind = segs[i].kind
+            if kind == 1 {
+                v.span(text, tui.Style { foreground: pal.highlight })
+            } else if kind == 2 {
+                v.span(text, tui.Style { foreground: pal.brand })
+            } else if kind == 3 {
+                v.span(text, tui.Style { foreground: pal.text_muted })
+            } else {
+                v.span(text, tui.Style { foreground: pal.text })
+            }
+        }
+    }
+}
+
+/// One line of styled segments as plain text, used to estimate wrapping.
+priv fn modal_segs_text(segs: Vec<modal_Seg>) -> str {
+    let out = ""
+    for i in 0..segs.len() { out.push(segs[i].text.clone()) }
+    out
+}
+
+/// A rough line count for `text` wrapped into `width` cells, counting explicit newlines.
+priv fn modal_wrap_rows(text: str, width: u64) -> u64 {
+    if text.is_empty() { return 1 }
+    let w: u64 = if width == 0 { 1 } else { width }
+    let rows: u64 = 0
+    for line in text.split("\n") {
+        let lw = line.str_width()
+        if lw <= w { rows += 1 } else { rows += (lw + w - 1) / w }
+    }
+    if rows == 0 { 1 } else { rows }
+}
+
+/// A title row indented by `indent` cells from the modal's inner edge.
+priv fn modal_draw_plain_title(mut v: tui.View<Msg>, pal: Palette, title: str, indent: u8) {
+    v.row(tui.Box {
+        width: .Fill,
+        height: .fixed(1),
+        background: pal.background,
+        padding: tui.Insets { left: indent, right: indent },
+    }) { mut v =>
+        v.text_untrusted(title, tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text,
+            background: pal.background,
+            bold: true,
+        })
+    }
+    modal_blank(mut v, pal)
+}
+
+/// Segments for a title whose first word (or words) is an action and whose target follows.
+priv fn modal_action_suffix_segs(title: str, action: str, suffix: str) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    if !title.starts_with(action) {
+        modal_seg_push(mut out, 0, title)
+        return out
+    }
+    modal_seg_push(mut out, 1, action)
+    let rest = modal_tail(title, action.len())
+    if !suffix.is_empty() && rest.ends_with(suffix) {
+        let core = modal_slice(rest, 0, rest.len() - suffix.len())
+        let suf = modal_slice(rest, rest.len() - suffix.len(), rest.len())
+        if core.starts_with(" ") {
+            modal_seg_push(mut out, 0, " ")
+            modal_seg_push(mut out, 2, modal_tail(core, 1))
+        } else {
+            modal_seg_push(mut out, 2, core)
+        }
+        modal_seg_push(mut out, 0, suf)
+    } else if rest.starts_with(" ") {
+        modal_seg_push(mut out, 0, " ")
+        modal_seg_push(mut out, 2, modal_tail(rest, 1))
+    } else {
+        modal_seg_push(mut out, 0, rest)
+    }
+    out
+}
+
+priv fn modal_title_segs(purpose: Purpose, title: str, subject: Vec<str>) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    match purpose {
+        .Palette => modal_seg_push(mut out, 0, title),
+        .RecentRepos => modal_seg_push(mut out, 0, title),
+        .Undo => modal_seg_push(mut out, 0, title),
+        .Redo => modal_seg_push(mut out, 0, title),
+        .OpRestore => modal_seg_push(mut out, 0, title),
+        .BookmarkCreate => modal_seg_push(mut out, 0, title),
+        .PrBookmark => modal_seg_push(mut out, 0, title),
+        .Revset => modal_seg_push(mut out, 0, title),
+        .BookmarkFilter => modal_seg_push(mut out, 0, title),
+        .NewMenu => {
+            if title.starts_with("New") {
+                modal_seg_push(mut out, 1, "New")
+                let rest = modal_tail(title, 3)
+                let marker = " options at "
+                if rest.starts_with(marker) {
+                    modal_seg_push(mut out, 0, marker)
+                    modal_seg_push(mut out, 2, modal_tail(rest, marker.len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .FetchMenu => {
+            if title.starts_with("Fetch") {
+                modal_seg_push(mut out, 1, "Fetch")
+                modal_seg_push(mut out, 0, modal_tail(title, 5))
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .PushMenu => {
+            if title.starts_with("Push") {
+                modal_seg_push(mut out, 1, "Push")
+                modal_seg_push(mut out, 0, modal_tail(title, 4))
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .Describe => {
+            if title.starts_with("Describe") {
+                modal_seg_push(mut out, 1, "Describe")
+                let rest = modal_tail(title, 8)
+                if rest.starts_with(" ") {
+                    modal_seg_push(mut out, 0, " ")
+                    modal_seg_push(mut out, 2, modal_tail(rest, 1))
+                } else {
+                    modal_seg_push(mut out, 2, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .Rebase => return modal_action_suffix_segs(title, "Rebase", " onto"),
+        .Squash => return modal_action_suffix_segs(title, "Squash", " into"),
+        .BookmarkMove => return modal_action_suffix_segs(title, "Move", " to"),
+        .BookmarkSet => {
+            if title.starts_with("Set bookmark") {
+                modal_seg_push(mut out, 1, "Set bookmark")
+                let rest = modal_tail(title, 12)
+                if rest.starts_with(" on ") {
+                    modal_seg_push(mut out, 0, " on ")
+                    modal_seg_push(mut out, 2, modal_tail(rest, 4))
+                } else {
+                    modal_seg_push(mut out, 2, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkRename => {
+            if title.starts_with("Rename") {
+                modal_seg_push(mut out, 1, "Rename")
+                let rest = modal_tail(title, 6)
+                if subject.len() > 0 {
+                    let target = subject[0].clone()
+                    if !target.is_empty() {
+                        let at = title.find(target) ?? 0
+                        if at > 0 {
+                            if at > 6 {
+                                modal_seg_push(mut out, 0, modal_slice(title, 6, at))
+                                modal_seg_push(mut out, 2, target)
+                                modal_seg_push(mut out, 0, modal_tail(title, at + subject[0].len()))
+                            } else {
+                                modal_seg_push(mut out, 0, rest)
+                            }
+                        } else {
+                            modal_seg_push(mut out, 0, rest)
+                        }
+                    } else {
+                        modal_seg_push(mut out, 0, rest)
+                    }
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        _ => modal_seg_push(mut out, 0, title),
+    }
+    out
+}
+
+priv fn modal_confirm_segs(purpose: Purpose, title: str, subject: Vec<str>) -> Vec<modal_Seg> {
+    let out: Vec<modal_Seg> = []
+    match purpose {
+        .Abandon => {
+            if title.starts_with("Abandon") {
+                modal_seg_push(mut out, 1, "Abandon")
+                let rest = modal_tail(title, 7)
+                let target = ""
+                if rest.ends_with("?") {
+                    target = modal_slice(rest, 1, rest.len() - 1)
+                }
+                if !target.is_empty() {
+                    if target.contains("revisions") {
+                        modal_seg_push(mut out, 0, " ")
+                    } else {
+                        modal_seg_push(mut out, 0, " change ")
+                    }
+                    modal_seg_push(mut out, 2, target)
+                    modal_seg_push(mut out, 0, "?")
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkDelete => {
+            if title.starts_with("Delete") {
+                modal_seg_push(mut out, 1, "Delete")
+                let rest = modal_tail(title, 6)
+                let name = if subject.len() > 0 { subject[0].clone() } else { "" }
+                let at = rest.find(name) ?? 0
+                if !name.is_empty() && at > 0 {
+                    modal_seg_push(mut out, 0, modal_slice(rest, 0, at))
+                    modal_seg_push(mut out, 2, name)
+                    modal_seg_push(mut out, 0, modal_tail(rest, at + subject[0].len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkForget => {
+            if title.starts_with("Forget") {
+                modal_seg_push(mut out, 1, "Forget")
+                let rest = modal_tail(title, 6)
+                let name = if subject.len() > 0 { subject[0].clone() } else { "" }
+                let at = rest.find(name) ?? 0
+                if !name.is_empty() && at > 0 {
+                    modal_seg_push(mut out, 0, modal_slice(rest, 0, at))
+                    modal_seg_push(mut out, 2, name)
+                    modal_seg_push(mut out, 0, modal_tail(rest, at + subject[0].len()))
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+                modal_seg_push(mut out, 0, " ")
+                modal_seg_push(mut out, 3, "(local only)")
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .BookmarkResetOrigin => {
+            if title.starts_with("Reset") {
+                modal_seg_push(mut out, 1, "Reset")
+                let rest = modal_tail(title, 5)
+                let suffix = " to origin?"
+                if rest.ends_with(suffix) {
+                    let core = modal_slice(rest, 0, rest.len() - suffix.len())
+                    if core.starts_with(" ") {
+                        modal_seg_push(mut out, 0, " ")
+                        modal_seg_push(mut out, 2, modal_tail(core, 1))
+                    } else {
+                        modal_seg_push(mut out, 2, core)
+                    }
+                    modal_seg_push(mut out, 0, suffix)
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        .DiscardFile => {
+            if title.starts_with("Discard") {
+                modal_seg_push(mut out, 1, "Discard")
+                let rest = modal_tail(title, 7)
+                let prefix = " changes to "
+                if rest.starts_with(prefix) {
+                    modal_seg_push(mut out, 0, prefix)
+                    let body = modal_tail(rest, 12)
+                    if body.ends_with("?") {
+                        modal_seg_push(mut out, 2, modal_slice(body, 0, body.len() - 1))
+                        modal_seg_push(mut out, 0, "?")
+                    } else {
+                        modal_seg_push(mut out, 2, body)
+                    }
+                } else {
+                    modal_seg_push(mut out, 0, rest)
+                }
+            } else {
+                modal_seg_push(mut out, 0, title)
+            }
+        },
+        _ => modal_seg_push(mut out, 0, title),
+    }
+    out
+}
+
+/// Copies `t` with only the attributes the TypeScript `AnsiText` keeps (none), or all bold
+/// for a working-copy picker line, whose TypeScript renderer wraps the line in bold.
+priv fn modal_text_attrs(t: Text, all_bold: bool) -> Text {
+    let spans: Vec<Span> = []
+    for sp in t.spans {
+        let attrs: u16 = if all_bold { ui.tokens.ATTR_BOLD } else { 0u16 }
+        spans.push(Span { off: sp.off, len: sp.len, fg: sp.fg, bg: sp.bg, attrs })
+    }
+    Text { s: t.s.clone(), spans }
+}

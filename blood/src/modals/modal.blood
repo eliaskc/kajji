@@ -1,0 +1,74 @@
+/// Draws the open modal and hands it its keys. What a modal does when submitted is in
+/// `actions/submit.blood`.
+namespace kajji
+
+/// Draws the open modal over the panels. Does nothing when none is open.
+pub fn modal_draw(mut s: State, mut v: tui.View<Msg>) {
+    if s.modal.kind == ModalKind.None { return }
+    let pal = s.pal.clone()
+    match s.modal.kind {
+        .Confirm => modal_draw_confirm(mut s, mut v, pal),
+        .Input => modal_draw_input(mut s, mut v, pal),
+        .Menu => modal_draw_menu(mut s, mut v, pal),
+        .Choose => modal_draw_choose(mut s, mut v, pal),
+        .Picker => modal_draw_picker(mut s, mut v, pal),
+        .None => {}
+    }
+}
+
+/// A note above a modal's field or list.
+priv fn modal_draw_body(pal: Palette, body: str, mut v: tui.View<Msg>) {
+    if !body.is_empty() {
+        v.text_untrusted(body, tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text_muted,
+            background: pal.background,
+            wrap: true,
+        })
+    }
+}
+
+/// Handles an event while a modal is open. True when the screen should be drawn again.
+/// `bytes` is the raw input the event came from, for pasted text.
+pub fn modal_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> bool {
+    if s.modal.kind == ModalKind.None { return false }
+    if key_matches("escape", ev) {
+        s.close_modal()
+        return true
+    }
+    if ev is terminal.Event.Paste { span } {
+        return modal_paste_event(mut s, span, bytes)
+    }
+    let .Key { kind, .. } = ev else { return false }
+    if kind == terminal.KEY_RELEASE { return false }
+    match s.modal.kind {
+        .Confirm => modal_event_confirm(mut s, ev),
+        .Input => modal_event_input(mut s, ev),
+        .Menu => modal_event_menu(mut s, ev),
+        .Choose => modal_event_choose(mut s, ev),
+        .Picker => modal_event_picker(mut s, ev),
+        .None => false,
+    }
+}
+
+/// A click on row `index` of the open modal's list.
+pub fn modal_pick(mut s: State, index: u64) {
+    match s.modal.kind {
+        .Menu => {
+            if index < s.modal.items.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Choose => {
+            if index < s.modal.matches.len() {
+                s.modal.sel = index
+                modal_submit(mut s)
+            }
+        }
+        .Picker => {
+            if index < s.commits.len() { s.modal.sel = index }
+        }
+        _ => {}
+    }
+}
