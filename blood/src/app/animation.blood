@@ -1,0 +1,63 @@
+/// The animation clock: a ticker thread that only runs while something on screen moves.
+namespace kajji
+
+/// Whether something on screen is animated and the ticker should run.
+pub fn animation_active(s: State) -> bool {
+    if s.screen != AppScreen.Main { return true }
+    if command_log_animating(s) { return true }
+    empty_state_visible(s)
+}
+
+/// Starts or stops the ticker when the animation becomes visible or hidden. Called after every
+/// update/event from `main`, so an idle main screen never ticks.
+pub fn animation_sync(mut s: State, now_ns: u64, ctl: std.sync.Channel<u8>) {
+    let active = animation_active(s)
+    if active && !s.ticking {
+        s.ticking = true
+        s.anim_origin_ns = now_ns
+        s.anim_ms = 0
+        let _ = ctl.send(1u8)
+    } else if !active && s.ticking {
+        s.ticking = false
+        let _ = ctl.send(0u8)
+    }
+}
+
+/// Applies one tick: advances the animation clock and asks for a redraw only while visible.
+pub fn start_screen_tick_apply(mut s: State, now_ns: u64) -> tui.Action {
+    s.anim_ms = if now_ns > s.anim_origin_ns {
+        (now_ns - s.anim_origin_ns) / 1_000_000
+    } else {
+        0
+    }
+    command_log_settle(mut s)
+    if animation_active(s) { tui.Action.Redraw } else { tui.Action.None }
+}
+
+/// The ticker thread: blocks until the UI starts an animation, then sends `Msg.Tick` every
+/// frame until the UI stops it (or the channel closes).
+pub fn start_screen_ticker_loop(
+    ctl: std.sync.Channel<u8>,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let started = try { ctl.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if started == 0u8 { continue }
+        loop {
+            let stop = false
+            match ctl.recv_timeout(start_screen_tick_ns) {
+                .Ok(cmd) => if cmd == 0u8 { stop = true },
+                .Err(err) => match err {
+                    .Timeout => {
+                        let msg = Msg.Tick { now_ns: std.perf.now_ns() }
+                        if inbox.send(move msg).is_err() { return }
+                        let _ = waker.wake()
+                    },
+                    .Closed => return,
+                },
+            }
+            if stop { break }
+        }
+    }
+}

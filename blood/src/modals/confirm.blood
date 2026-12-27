@@ -1,0 +1,89 @@
+/// The yes/no modal.
+namespace kajji
+
+priv fn modal_draw_confirm(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let hints: Vec<Hint> = [hint("y", "confirm"), hint("n", "cancel")]
+    if purpose == Purpose.Undo || purpose == Purpose.Redo || purpose == Purpose.OpRestore {
+        let w = modal_width(cols, 90, 90)
+        let lines: Vec<Text> = []
+        if purpose == Purpose.OpRestore {
+            let want_id = if subject.len() > 0 { subject[0].clone() } else { "" }
+            for i in 0..s.ops.len() {
+                if s.ops[i].id == want_id {
+                    lines = s.ops[i].lines.clone()
+                    break
+                }
+            }
+            if lines.len() == 0 && s.op_sel < s.ops.len() { lines = s.ops[s.op_sel].lines.clone() }
+        } else if s.ops.len() > 0 {
+            lines = s.ops[0].lines.clone()
+        }
+        let trailing_blank = purpose == Purpose.Undo || purpose == Purpose.Redo
+        let body_rows: u64 = if lines.len() > 0 {
+            if trailing_blank { lines.len() + 1 } else { lines.len() }
+        } else {
+            1
+        }
+        let height = (body_rows + 6).to_u16()
+        let clip_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+        kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+            for i in 0..lines.len() {
+                let shown = modal_clip_text(modal_text_attrs(lines[i].clone(), false), clip_w)
+                kit_text_row(mut v, shown, tui.TextOptions {
+                    width: .Fill,
+                    foreground: pal.text,
+                    background: pal.background,
+                })
+            }
+            if trailing_blank || lines.len() == 0 { modal_blank(mut v, pal) }
+        }
+        return
+    }
+    let max_w: u16 = if purpose == Purpose.BookmarkResetOrigin {
+        64
+    } else if purpose == Purpose.DiscardFile {
+        80
+    } else {
+        48
+    }
+    let w = modal_width(cols, 90, max_w)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let segs = modal_confirm_segs(purpose, title, subject)
+    let show_body = !body.is_empty() && purpose != Purpose.BookmarkForget
+    let seg_text = modal_segs_text(segs)
+    let seg_rows: u64 = if purpose == Purpose.BookmarkForget { 2 } else { modal_wrap_rows(seg_text, inner_w) }
+    let body_rows: u64 = if show_body { modal_wrap_rows(body, inner_w) } else { 0 }
+    let height = (seg_rows + body_rows + 4).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        if purpose == Purpose.BookmarkForget {
+            modal_draw_segs_wrap(mut v, pal, segs)
+        } else {
+            modal_draw_segs(mut v, pal, segs)
+        }
+        if show_body {
+            v.text_untrusted(body, tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+                wrap: true,
+            })
+        }
+    }
+}
+
+priv fn modal_event_confirm(mut s: State, ev: terminal.Event) -> bool {
+    if key_matches("y,enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    if key_matches("n", ev) {
+        s.close_modal()
+        return true
+    }
+    false
+}

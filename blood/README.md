@@ -28,4 +28,4 @@ Not there, compared with the TypeScript app:
 
 ## Working on it
 
-`AGENTS.md` in this directory has the commands, a short guide to Blood, and how the app is put together. `blood test`, `blood check` and `blood lint` should stay clean.
+The code is in `src/`, with tests next to it, and `scripts/` has the screenshot, benchmark and scratch-repository helpers. `AGENTS.md` in this directory has the commands, a short guide to Blood, and how the app is put together. `blood test`, `blood check` and `blood lint` should stay clean.

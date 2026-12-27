@@ -1,0 +1,257 @@
+/// The app shell: draws the screen, applies messages, and routes keys and the mouse.
+namespace kajji
+
+priv fn scroll_panel_to(mut s: State, panel: Focus, num: u64, den: u64) {
+    match panel {
+        .Log => log_scroll_to(mut s, num, den),
+        .Bookmarks => if s.files_open { log_revisions_scroll_to(mut s, num, den) } else { bookmarks_scroll_to(mut s, num, den) },
+        .Detail => detail_scroll_to(mut s, num, den),
+        .CommandLog => command_log_scroll_to(mut s, num, den),
+    }
+}
+
+priv fn divider_h(mut v: tui.View<Msg>, pal: Palette) {
+    v.divider(tui.DividerOptions { foreground: pal.background_element })
+}
+
+/// Draws the whole screen from the state.
+pub fn app_draw(mut s: State, mut v: tui.View<Msg>) {
+    s.layout.cols = v.width()
+    s.layout.rows = v.height()
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => start_screen_draw(s, mut v),
+            .Recovery => recovery_draw(s, mut v),
+            .WhatsNew => whats_new_draw(s, mut v),
+            .Main => {},
+        }
+        return
+    }
+    let l = layout_compute(v.width(), v.height(), s)
+    s.layout = l
+    let pal = s.pal.clone()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.background }) { mut v =>
+        let body_h: u16 = if l.rows > 2 { l.rows - 2 } else { 0 }
+        v.row(tui.Box { width: .Fill, height: .fixed(body_h) }) { mut v =>
+            v.col(tui.Box { width: .fixed(l.log.w), height: .Fill }) { mut v =>
+                log_draw(mut s, mut v, l.log)
+                if l.bookmarks.h > 0 {
+                    divider_h(mut v, pal)
+                    if s.files_open {
+                        log_draw_revisions_panel(mut s, mut v, l.bookmarks, s.focus == Focus.Bookmarks)
+                    } else {
+                        bookmarks_draw(mut s, mut v, l.bookmarks)
+                    }
+                }
+            }
+            v.divider(tui.DividerOptions { axis: .Vertical, foreground: pal.background_element })
+            v.col(tui.Box { width: .fixed(l.detail.w), height: .Fill }) { mut v =>
+                detail_draw(mut s, mut v, l.detail)
+                if l.command_log.h > 0 {
+                    divider_h(mut v, pal)
+                    command_log_draw(s, mut v, l.command_log)
+                }
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        status_draw(s, mut v)
+    }
+    modal_draw(mut s, mut v)
+}
+
+priv fn action_of(s: State) -> tui.Action {
+    if s.quit { tui.Action.Quit } else { tui.Action.Redraw }
+}
+
+/// Applies a message from the worker or from a click.
+pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .LogLoaded { gen, commits, more, error } => {
+            if gen != s.log_gen { return tui.Action.None }
+            s.log_loading = false
+            s.log_error = error
+            if !s.log_error.is_empty() {
+                let err_text = s.log_error.clone()
+                if recovery_on_log_error(mut s, err_text) { return action_of(s) }
+            }
+            if s.log_error.is_empty() {
+                s.commits = commits
+                s.log_more = more
+            }
+            log_loaded(mut s)
+            s.request_detail(false)
+            s.refresh_stale_detail()
+        }
+        .BookmarksLoaded { all, quick, seq, bookmarks } => {
+            if seq != s.bookmarks_seq { return tui.Action.None }
+            // The quick answer only fills in until the complete one is there.
+            if quick && s.bookmarks_full { return tui.Action.None }
+            if !quick { s.bookmarks_full = true }
+            // A local-only answer is stale once a view shows the remote ones.
+            if !all && (s.bookmark_view == BookmarkView.Remote || s.bookmark_view == BookmarkView.All) {
+                return tui.Action.None
+            }
+            s.bookmarks_loading = false
+            s.bookmarks_all = all
+            s.bookmarks = bookmarks
+            bookmarks_loaded(mut s)
+            github_prs_refresh(mut s)
+        }
+        .OplogLoaded { ops, more } => {
+            s.op_loading = false
+            s.ops = ops
+            s.op_more = more
+            log_loaded(mut s)
+        }
+        .FilesLoaded { rev, files } => {
+            if rev != s.files_rev { return tui.Action.None }
+            s.files = files
+            if s.files_open && s.files.len() > 0 { s.file_sel = log_first_file_index(s) }
+            files_reorder_detail(mut s)
+            log_loaded(mut s)
+            if s.files_open && s.file_sel < s.files.len() {
+                let path = s.files[s.file_sel].path.clone()
+                detail_scroll_to_file(mut s, path)
+            }
+        }
+        .DetailLoaded { gen, detail, error, difft_missing } => {
+            if gen != s.detail_gen { return tui.Action.None }
+            s.detail_loading = false
+            s.detail_error = error
+            s.detail = detail
+            if difft_missing { structural_notify_difft_missing(mut s) }
+            detail_loaded(mut s)
+            s.refresh_stale_detail()
+        }
+        .OpDone { entry } => op_done(mut s, move entry),
+        .Ran { tag, ok, stdout, stderr } => {
+            if tag.starts_with("github.") {
+                github_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("repos.") {
+                repos_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("bookmark.") {
+                bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("start.") {
+                start_screen_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("recovery.") {
+                recovery_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("whatsnew.") {
+                whats_new_ran(mut s, tag, ok, stdout, stderr)
+            }
+        }
+        .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
+        .RepoChanged => auto_refresh_check(mut s),
+        .OpOutput { command, lines } => command_log_streamed(mut s, command, lines),
+        .RepoState { state } => auto_refresh_answer(mut s, state),
+        .Do { act } => perform(mut s, act),
+        .FocusPanel { focus } => s.focus = focus,
+        .ScrollTo { panel, num, den } => {
+            s.drag = .Some(panel)
+            scroll_panel_to(mut s, panel, num, den)
+        }
+        .PickTab { tab } => {
+            s.focus = Focus.Log
+            s.log_tab = tab
+        }
+        .PickCommit { index } => {
+            if s.files_open {
+                s.focus = Focus.Bookmarks
+            } else {
+                s.focus = Focus.Log
+            }
+            if index < s.commits.len() { s.log_sel = index }
+            log_reveal_selection(mut s)
+            if s.files_open {
+                log_files_follow_revision(mut s)
+            } else {
+                s.request_detail(false)
+            }
+        }
+        .PickFile { index } => log_pick_file(mut s, index),
+        .PickOp { index } => {
+            s.focus = Focus.Log
+            if index < s.ops.len() { s.op_sel = index }
+            log_reveal_selection(mut s)
+        }
+        .PickBookmark { index } => {
+            s.focus = Focus.Bookmarks
+            if index < s.bookmarks.len() { s.bookmark_sel = index }
+        }
+        .PickModalItem { index } => modal_pick(mut s, index),
+    }
+    action_of(s)
+}
+
+/// Handles a key, a mouse wheel turn or a paste that no widget took.
+pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if ev is terminal.Event.Background { light, rgb } {
+        s.term_light = light
+        // A report without a color (a light/dark switch) makes the last color stale.
+        s.term_bg = rgb
+        s.pal = Palette.resolve(s.theme_mode, s.term_light, s.term_bg)
+        return tui.Action.Redraw
+    }
+    if s.screen != AppScreen.Main {
+        match s.screen {
+            .Start => return start_screen_event(mut s, ev, bytes),
+            .Recovery => return recovery_event(mut s, ev, bytes),
+            .WhatsNew => return whats_new_event(mut s, ev, bytes),
+            .Main => {},
+        }
+    }
+    if s.modal.kind != ModalKind.None {
+        return if modal_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
+    }
+    if ev is terminal.Event.Mouse { kind, col, row, mods, .. } {
+        if kind == terminal.MOUSE_RELEASE {
+            s.drag = .None
+            return tui.Action.None
+        }
+        if kind == terminal.MOUSE_DRAG {
+            let .Some(panel) = s.drag else { return tui.Action.None }
+            let r = match panel {
+                .Log => s.layout.log,
+                .Bookmarks => s.layout.bookmarks,
+                .Detail => s.layout.detail,
+                .CommandLog => s.layout.command_log,
+            }
+            // The list starts under the panel's title row.
+            let first = r.y.to_u64() + 1
+            let den: u64 = if r.h > 2 { r.h.to_u64() - 2 } else { 1 }
+            let num: u64 = if row.to_u64() > first { row.to_u64() - first } else { 0 }
+            scroll_panel_to(mut s, panel, num, den)
+            return tui.Action.Redraw
+        }
+        // A sideways wheel, or the wheel with shift held, scrolls sideways.
+        let shift = (mods & terminal.MOD_SHIFT) != 0
+        let sideways = kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT
+            || (shift && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN))
+        if sideways {
+            let right = kind == terminal.MOUSE_SCROLL_RIGHT || kind == terminal.MOUSE_SCROLL_DOWN
+            let .Some(over) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+            match over {
+                .Log => if !s.files_open { log_hwheel(mut s, s.layout.log, s.log_tab == LogTab.Oplog, right) },
+                .Bookmarks => if s.files_open { log_hwheel(mut s, s.layout.bookmarks, false, right) } else { bookmarks_hwheel(mut s, right) },
+                .Detail => detail_hwheel(mut s, right),
+                .CommandLog => {},
+            }
+            return tui.Action.Redraw
+        }
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if !down && kind != terminal.MOUSE_SCROLL_UP { return tui.Action.None }
+        let .Some(panel) = layout_panel_at(s.layout, col, row) else { return tui.Action.None }
+        match panel {
+            .Log => log_wheel(mut s, down),
+            .Bookmarks => if s.files_open { log_revisions_wheel(mut s, down) } else { bookmarks_wheel(mut s, down) },
+            .Detail => detail_wheel(mut s, down),
+            .CommandLog => command_log_wheel(mut s, down),
+        }
+        return tui.Action.Redraw
+    }
+    if s.filter_panel is .Some(_) {
+        return if filter_bar_event(mut s, ev, bytes) { action_of(s) } else { tui.Action.None }
+    }
+    let .Some(act) = s.command_for_event(ev) else { return tui.Action.None }
+    perform(mut s, act)
+    action_of(s)
+}

@@ -1,0 +1,397 @@
+/// The revisions list: rows, footers, selection and marks.
+namespace kajji
+
+/// Mouse wheel over the revisions list under Files in the files layout.
+pub fn log_revisions_wheel(mut s: State, down: bool) {
+    let height = log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
+    let delta: i64 = if down { 3i64 } else { -3i64 }
+    s.log_top = kit_scroll(s.log_top, delta, log_commits_total(s.commits), height)
+}
+
+/// Scrolls the current list just enough that a mouse pick is fully visible. Call it after a
+/// click selects a revision or an operation.
+pub fn log_reveal_selection(mut s: State) {
+    let height = log_height(s)
+    if s.files_open && s.focus != Focus.Bookmarks {
+        log_file_sync_top(mut s, log_files_height(s))
+    } else if s.log_tab == LogTab.Oplog && !s.files_open {
+        s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
+    } else {
+        s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
+    }
+}
+
+priv fn log_rev_footer_rows(s: State) -> u64 {
+    if filter_bar_is_open(s, Focus.Log) { return 2 }
+    if s.revset.is_empty() { return 0 }
+    if s.log_error.is_empty() { 2 } else { 3 }
+}
+
+priv fn log_rev_more_rows(s: State) -> u64 {
+    // More is fetched ahead of the scroll position, so only say so when the user got there first.
+    if !s.log_more { return 0 }
+    let lines = log_commits_total(s.commits)
+    if s.log_top + s.layout.log.h.to_u64() >= lines { 1 } else { 0 }
+}
+
+/// The first non-empty line of a jj error without its leading severity word, as the revset
+/// error line shows it.
+priv fn log_error_first(msg: str) -> str {
+    let cleaned = ""
+    for line in msg.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            cleaned = t.clone()
+            break
+        }
+    }
+    if cleaned.is_empty() { cleaned = msg.trim() }
+    let again = true
+    while again {
+        again = false
+        if cleaned.starts_with("jj log failed: ") {
+            let part: view str = cleaned[15..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("Error: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("error: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        } else if cleaned.starts_with("fatal: ") {
+            let part: view str = cleaned[7..cleaned.len()]
+            cleaned = part.to_owned()
+            again = true
+        }
+    }
+    let out = cleaned.trim()
+    if out.is_empty() { "Failed to load log" } else { out.clone() }
+}
+
+priv fn log_short_rev(rev: str) -> str {
+    let n = if rev.len() > 8 { 8 } else { rev.len() }
+    let part: view str = rev[0..n]
+    part.clone()
+}
+
+priv fn log_marked_bg(pal: Palette, focused: bool) -> tui.Color {
+    let alpha: u8 = if focused { 115u8 } else { 58u8 }
+    tui.Color.tint(pal.background, pal.selection_background, alpha)
+}
+
+priv fn log_marked_sel_bg(pal: Palette, focused: bool) -> tui.Color {
+    let base = if focused {
+        pal.selection_background
+    } else {
+        tui.Color.tint(pal.background, pal.selection_background, 128u8)
+    }
+    tui.Color.tint(base, pal.text, 38u8)
+}
+
+priv fn log_rev_options(pal: Palette, focused: bool, selected: bool, marked: bool) -> tui.TextOptions {
+    if selected {
+        if marked {
+            let fg = if focused { pal.selection_text } else { pal.text }
+            return tui.TextOptions { width: .Fill, foreground: fg, background: log_marked_sel_bg(pal, focused) }
+        }
+        return log_sel_options(pal, focused, true)
+    }
+    if marked {
+        return tui.TextOptions { width: .Fill, foreground: pal.text, background: log_marked_bg(pal, focused) }
+    }
+    kit_row_options(pal, false)
+}
+
+priv fn log_commits_total(commits: Vec<Commit>) -> u64 {
+    let total = 0u64
+    for c in commits { total += c.lines.len() }
+    total
+}
+
+priv fn log_commit_first(commits: Vec<Commit>, idx: u64) -> u64 {
+    let off = 0u64
+    for i in 0..idx {
+        if i < commits.len() { off += commits[i].lines.len() }
+    }
+    off
+}
+
+priv fn log_rev_window(commits: Vec<Commit>, sel: u64, top: u64, height: u64) -> u64 {
+    let total = log_commits_total(commits)
+    if commits.len() == 0 { return 0 }
+    let idx = if sel >= commits.len() { commits.len() - 1 } else { sel }
+    let first = log_commit_first(commits, idx)
+    log_span_window(first, commits[idx].lines.len(), top, total, height)
+}
+
+// ---- revisions view ----
+
+priv fn log_draw_revisions(mut s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    kit_title(mut v, s.pal, "1", ["Revisions", "Oplog"], 0, focused, "")
+    log_draw_revisions_body(mut s, mut v, r, focused, Focus.Log)
+}
+
+/// Panel 2 in the files layout: the revisions list under Files.
+pub fn log_draw_revisions_panel(mut s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+    v.col_keyed("revisions", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        kit_title(mut v, s.pal, "2", ["Revisions"], 0, focused, "")
+        log_draw_revisions_body(mut s, mut v, r, focused, Focus.Bookmarks)
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.Bookmarks })
+}
+
+priv fn log_draw_revisions_body(mut s: State, mut v: tui.View<Msg>, r: Rect, focused: bool, panel: Focus) {
+    let footer_rows = log_rev_footer_rows(s)
+    let more_rows = log_rev_more_rows(s)
+    // In the files layout the revset bar belongs to the revisions panel below Files, but its
+    // filter state is still the log's.
+    let bar_open = if s.files_open { filter_bar_is_open(s, Focus.Log) } else { filter_bar_is_open(s, panel) }
+    let h = log_list_height(r, footer_rows + more_rows)
+    let total = log_commits_total(s.commits)
+    if h > 0 && r.w > 0 {
+        let top = kit_scroll(s.log_top, 0, total, h)
+        let list_w = log_list_width(r)
+        v.row(tui.Box { width: .Fill, height: .fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
+                if !s.revset.is_empty() && !s.log_error.is_empty() {
+                    kit_empty(mut v, s.pal, "nothing matching")
+                } else if !s.log_error.is_empty() && s.revset.is_empty() {
+                    v.text_untrusted("Error: ${log_error_first(s.log_error)}", tui.TextOptions { width: .Fill, foreground: s.pal.error, wrap: true })
+                } else if s.commits.len() == 0 {
+                    if s.log_loading {
+                        kit_empty(mut v, s.pal, "Loading…")
+                    } else if !s.revset.is_empty() {
+                        kit_empty(mut v, s.pal, "No matching revisions")
+                    } else {
+                        kit_empty(mut v, s.pal, "No revisions")
+                    }
+                } else {
+                    log_draw_commit_rows(s, mut v, top, h, focused, list_w.to_u64())
+                }
+            }
+            if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(panel), top, total, h) }
+        }
+    }
+    if more_rows > 0 && r.h > footer_rows + 1 { log_draw_more_hint(mut v, s.pal) }
+    if (bar_open || !s.revset.is_empty()) && r.h.to_u64() >= 1 + footer_rows {
+        if !bar_open && !s.log_error.is_empty() {
+            let err = text_plain(log_error_first(s.log_error))
+            kit_text_row_clipped(mut v, err, tui.TextOptions { width: .Fill, foreground: s.pal.error }, r.w.to_u64())
+        }
+        filter_bar_rule(mut v, s.pal, r.w.to_u64())
+        if bar_open {
+            let input_opts = tui.TextInputOptions {
+                width: .Fill,
+                height: .fixed(1),
+                foreground: s.pal.text,
+                background: s.pal.background,
+                placeholder_color: s.pal.text_muted,
+            }
+            v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
+                v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
+                tui.text_input(mut v, "log-filter", mut s.filter_input, "Revset", input_opts)
+            }
+        } else {
+            let rest: u16 = if r.w > 1 { r.w - 1 } else { 0 }
+            let rev = text_plain(s.revset)
+            v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
+                v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
+                kit_text_row_clipped(mut v, rev, tui.TextOptions { width: .Fill, foreground: s.pal.text, background: s.pal.background }, rest.to_u64())
+            }
+        }
+    }
+}
+
+priv fn log_draw_commit_rows(s: State, mut v: tui.View<Msg>, top: u64, height: u64, focused: bool, width: u64) {
+    let bottom = top + height
+    let offset = 0u64
+    for i in 0..s.commits.len() {
+        let n = s.commits[i].lines.len()
+        let start = offset
+        let end = offset + n
+        offset = end
+        if n > 0 && end > top && start < bottom {
+            let from = if top > start { top - start } else { 0 }
+            let to = if bottom < end { bottom - start } else { n }
+            let selected = i == s.log_sel
+            let rev = s.commits[i].rev()
+            let marked = s.marked.contains(rev)
+            let opts = log_rev_options(s.pal, focused, selected, marked)
+            let row_h = (to - from).to_u16()
+            v.indexed(i) { mut v =>
+                v.col_keyed("commit", tui.Box { width: .Fill, height: .fixed(row_h) }) { mut v =>
+                    for li in from..to {
+                        if s.log_x > 0 {
+                            kit_text_row_clipped(mut v, kit_text_scrolled(s.commits[i].lines[li], s.commits[i].gutter, s.log_x), opts, width)
+                        } else {
+                            kit_text_row_clipped(mut v, s.commits[i].lines[li], opts, width)
+                        }
+                    }
+                }
+                v.on_click(Msg.PickCommit { index: i })
+            }
+        }
+    }
+}
+
+priv fn log_sync_visual(mut s: State) {
+    if !s.visual { return }
+    let n = s.commits.len()
+    if n == 0 {
+        s.marked.clear()
+        return
+    }
+    let a = if s.visual_anchor >= n { n - 1 } else { s.visual_anchor }
+    let b = if s.log_sel >= n { n - 1 } else { s.log_sel }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    s.marked.clear()
+    for i in lo..=hi {
+        s.marked.push(s.commits[i].rev())
+    }
+}
+
+priv fn log_revs_move(mut s: State, down: bool, count: u64, height: u64) {
+    let n = s.commits.len()
+    if n == 0 {
+        s.log_sel = 0
+        s.log_top = 0
+        log_sync_visual(mut s)
+        if !s.files_open { s.request_detail(false) }
+        return
+    }
+    if s.log_sel >= n { s.log_sel = n - 1 }
+    if down {
+        if count > (n - 1) - s.log_sel { s.log_sel = n - 1 } else { s.log_sel += count }
+    } else {
+        if count >= s.log_sel { s.log_sel = 0 } else { s.log_sel -= count }
+    }
+    s.log_top = log_rev_window(s.commits, s.log_sel, s.log_top, height)
+    log_sync_visual(mut s)
+    if s.files_open {
+        log_files_follow_revision(mut s)
+    } else {
+        s.request_detail(false)
+    }
+}
+
+priv fn log_revisions_act(mut s: State, act: Act) -> bool {
+    match act {
+        .NavDown => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, 1, h)
+            true
+        }
+        .NavUp => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, 1, h)
+            true
+        }
+        .PageDown => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, log_page_step(h), h)
+            true
+        }
+        .PageUp => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, log_page_step(h), h)
+            true
+        }
+        .NavTop => {
+            let h = log_height(s)
+            log_revs_move(mut s, false, s.commits.len(), h)
+            true
+        }
+        .NavBottom => {
+            let h = log_height(s)
+            log_revs_move(mut s, true, s.commits.len(), h)
+            true
+        }
+        .Visual => {
+            if s.visual {
+                s.visual = false
+            } else {
+                s.visual = true
+                s.visual_anchor = s.log_sel
+                s.marked.clear()
+                if s.log_sel < s.commits.len() {
+                    s.marked.push(s.commits[s.log_sel].rev())
+                }
+            }
+            true
+        }
+        .SelectToggle => {
+            if s.log_sel < s.commits.len() {
+                let rev = s.commits[s.log_sel].rev()
+                let at = -1i64
+                for i in 0..s.marked.len() {
+                    if s.marked[i] == rev { at = i.to_i64() }
+                }
+                if at >= 0 {
+                    let kept: Vec<str> = []
+                    let drop = at.to_u64()
+                    for i in 0..s.marked.len() {
+                        if i != drop { kept.push(s.marked[i].clone()) }
+                    }
+                    s.marked = kept
+                } else {
+                    s.marked.push(rev)
+                }
+            }
+            let h = log_height(s)
+            log_revs_move(mut s, true, 1, h)
+            true
+        }
+        .Enter => {
+            if s.log_sel < s.commits.len() {
+                let rev = s.commits[s.log_sel].rev()
+                s.files_open = true
+                s.focus = Focus.Log
+                s.files_rev = rev.clone()
+                s.files.clear()
+                s.file_sel = 0
+                s.file_top = 0
+                s.collapsed.clear()
+                s.outbox.push(Req.Files { rev })
+                s.request_detail(true)
+            }
+            true
+        }
+        .Escape => {
+            if s.files_open {
+                log_exit_files(mut s)
+                true
+            } else if s.visual || s.marked.len() > 0 {
+                s.visual = false
+                s.marked.clear()
+                true
+            } else if !s.revset.is_empty() {
+                s.revset = ""
+                s.request_log()
+                true
+            } else {
+                false
+            }
+        }
+        .NextTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
+            true
+        }
+        .PrevTab => {
+            s.log_tab = if s.log_tab == LogTab.Oplog { LogTab.Revisions } else { LogTab.Oplog }
+            if s.log_tab == LogTab.Oplog { s.request_oplog() }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Scrollbar drag for the revisions list under Files in the files layout.
+pub fn log_revisions_scroll_to(mut s: State, num: u64, den: u64) {
+    let height = log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
+    s.log_top = kit_scroll_to(log_commits_total(s.commits), height, num, den)
+}

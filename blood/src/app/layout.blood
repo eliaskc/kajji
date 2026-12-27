@@ -1,0 +1,66 @@
+/// Where the panels go on the screen, and which panel a click lands in.
+namespace kajji
+
+/// Where the panels go on a `cols` by `rows` screen. The last two rows are a blank line and the
+/// status bar. A vertical divider takes one column and each horizontal divider one row.
+pub fn layout_compute(cols: u16, rows: u16, s: State) -> Layout {
+    let body_h: u16 = if rows > 2 { rows - 2 } else { 0 }
+    let inner_w: u16 = if cols > 1 { cols - 1 } else { 0 }
+    if s.files_open {
+        // The files layout: Files over Revisions in a narrow left column, the diff alone on the
+        // right. The column weights follow the TypeScript app's getFilesLayoutWeights.
+        let left_w = files_left_width(cols)
+        let right_w = inner_w - left_w
+        let right_x = left_w + 1
+        let avail: u16 = if body_h > 1 { body_h - 1 } else { 0 }
+        let files_h = (avail * 3 + 2) / 4
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: files_h },
+            bookmarks: Rect { x: 0, y: files_h + 1, w: left_w, h: avail - files_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    // Diff focus mode: the detail panel takes most of the width and the two lower panels are
+    // hidden.
+    let wide = s.focus_mode
+    let left_w: u16 = if !wide { (inner_w + 1) / 2 } else {
+        let third = inner_w * 3 / 10
+        let min_w: u16 = 32
+        if third < min_w && inner_w > min_w * 2 { min_w } else { third }
+    }
+    let right_w = inner_w - left_w
+    let right_x = left_w + 1
+    if wide || body_h < 12 {
+        return Layout {
+            cols, rows,
+            log: Rect { x: 0, y: 0, w: left_w, h: body_h },
+            detail: Rect { x: right_x, y: 0, w: right_w, h: body_h },
+        }
+    }
+    let avail = body_h - 1
+    // The TS flex layout rounds fractional flex heights to the nearest row.
+    let log_h = (avail * 3 + 2) / 4
+    let command_focused = s.focus == Focus.CommandLog
+    let detail_h = if command_focused { (avail * 4 + 3) / 7 } else { (avail * 4 + 2) / 5 }
+    Layout {
+        cols, rows,
+        log: Rect { x: 0, y: 0, w: left_w, h: log_h },
+        bookmarks: Rect { x: 0, y: log_h + 1, w: left_w, h: avail - log_h },
+        detail: Rect { x: right_x, y: 0, w: right_w, h: detail_h },
+        command_log: Rect { x: right_x, y: detail_h + 1, w: right_w, h: avail - detail_h },
+    }
+}
+
+priv fn rect_contains(r: Rect, col: u32, row: u32) -> bool {
+    r.w > 0 && r.h > 0 && col >= r.x.to_u32() && col < (r.x + r.w).to_u32() && row >= r.y.to_u32() && row < (r.y + r.h).to_u32()
+}
+
+/// The panel at a screen cell, if any.
+pub fn layout_panel_at(l: Layout, col: u32, row: u32) -> Option<Focus> {
+    if rect_contains(l.log, col, row) { return .Some(Focus.Log) }
+    if rect_contains(l.bookmarks, col, row) { return .Some(Focus.Bookmarks) }
+    if rect_contains(l.detail, col, row) { return .Some(Focus.Detail) }
+    if rect_contains(l.command_log, col, row) { return .Some(Focus.CommandLog) }
+    .None
+}

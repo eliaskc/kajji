@@ -1,0 +1,342 @@
+/// Keys, scrolling, and keeping the diff in step with the selected file.
+namespace kajji
+
+priv fn detail_live_height(mut s: State) -> u64 {
+    detail_panel_height(s.layout.detail)
+}
+
+priv fn detail_live_width(mut s: State) -> u64 {
+    detail_content_width(s.layout.detail)
+}
+
+priv fn detail_clamp_top(mut s: State) {
+    let height = detail_panel_height(s.layout.detail)
+    let width = detail_content_width(s.layout.detail)
+    detail_ensure_cache(mut s, width)
+    let total = s.detail_cache.rows.len()
+    s.detail_top = kit_scroll(s.detail_top, 0, total, height)
+}
+
+pub fn detail_toggle_style(mut s: State) {
+    if detail_effective_split(s) {
+        s.diff_layout = ConfigDiffLayout.Unified
+        s.diff_split = false
+    } else {
+        s.diff_layout = ConfigDiffLayout.Split
+        s.diff_split = true
+    }
+    detail_clamp_top(mut s)
+}
+
+pub fn detail_toggle_wrap(mut s: State) {
+    s.diff_wrap = !s.diff_wrap
+    s.detail_x = 0
+    detail_clamp_top(mut s)
+}
+
+priv fn detail_max_scroll_left(s: State, width: u64) -> u64 {
+    if s.diff_wrap { return 0 }
+    let c = s.detail_cache
+    let num_w = c.num_w
+    let prefix = num_w + 5
+    let diff_w = detail_diff_width(width)
+    let split = detail_effective_split(s)
+    if split {
+        let col_w = detail_split_column_width(width)
+        let split_content = if col_w > prefix { col_w - prefix } else { 1 }
+        let unified_content = if diff_w > prefix { diff_w - prefix } else { 1 }
+        let lr = if c.max_left > c.max_right { c.max_left } else { c.max_right }
+        let mut_v: u64 = 0
+        let best = mut_v
+        if lr > split_content {
+            let a = lr - split_content
+            if a > best { mut_v = a }
+        }
+        if c.max_one_sided > unified_content {
+            let b = c.max_one_sided - unified_content
+            if b > mut_v { mut_v = b }
+        }
+        return mut_v
+    }
+    let content = if diff_w > prefix { diff_w - prefix } else { 1 }
+    if c.max_unified > content { c.max_unified - content } else { 0 }
+}
+
+priv fn detail_page_step(height: u64) -> i64 {
+    let step = if height > 0 { std.num.max<u64>(1, height / 2) } else { 1 }
+    step.to_i64()
+}
+
+/// Handles `act` when the detail panel has the focus. False when the panel doesn't handle it.
+pub fn detail_act(mut s: State, act: Act) -> bool {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    match act {
+        .NavDown => {
+            detail_ensure_cache(mut s, width)
+            let total = s.detail_cache.rows.len()
+            let old = s.detail_top
+            s.detail_top = kit_scroll(s.detail_top, 1, total, height)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .NavUp => {
+            detail_ensure_cache(mut s, width)
+            let total = s.detail_cache.rows.len()
+            let old = s.detail_top
+            s.detail_top = kit_scroll(s.detail_top, -1, total, height)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .PageDown => {
+            detail_ensure_cache(mut s, width)
+            let total = s.detail_cache.rows.len()
+            let old = s.detail_top
+            s.detail_top = kit_scroll(s.detail_top, detail_page_step(height), total, height)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .PageUp => {
+            detail_ensure_cache(mut s, width)
+            let total = s.detail_cache.rows.len()
+            let old = s.detail_top
+            s.detail_top = kit_scroll(s.detail_top, 0 - detail_page_step(height), total, height)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .NavTop => {
+            let old = s.detail_top
+            s.detail_top = 0
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .NavBottom => {
+            detail_ensure_cache(mut s, width)
+            let total = s.detail_cache.rows.len()
+            let old = s.detail_top
+            s.detail_top = if total > height { total - height } else { 0 }
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .ScrollLeft => {
+            if !s.diff_wrap {
+                s.detail_x = if s.detail_x > 5 { s.detail_x - 5 } else { 0 }
+            }
+            true
+        }
+        .ScrollRight => {
+            if !s.diff_wrap {
+                detail_ensure_cache(mut s, width)
+                let max_x = detail_max_scroll_left(s, width)
+                let next = s.detail_x + 5
+                s.detail_x = if next > max_x { max_x } else { next }
+            }
+            true
+        }
+        .ToggleDiffStyle => {
+            let old = s.detail_top
+            detail_toggle_style(mut s)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .ToggleDiffWrap => {
+            let old = s.detail_top
+            detail_toggle_wrap(mut s)
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .PrevHunk => {
+            detail_ensure_cache(mut s, width)
+            let old = s.detail_top
+            let target = detail_prev_hunk(s.detail_cache.rows, s.detail_top)
+            s.detail_top = target
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .NextHunk => {
+            detail_ensure_cache(mut s, width)
+            let old = s.detail_top
+            let target = detail_next_hunk(s.detail_cache.rows, s.detail_top)
+            s.detail_top = target
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .PrevFile => {
+            detail_ensure_cache(mut s, width)
+            let old = s.detail_top
+            let target = detail_prev_file(s.detail_cache.rows, s.detail_top)
+            s.detail_top = target
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .NextFile => {
+            detail_ensure_cache(mut s, width)
+            let old = s.detail_top
+            let target = detail_next_file(s.detail_cache.rows, s.detail_top)
+            s.detail_top = target
+            detail_scroll_synced(mut s, old)
+            true
+        }
+        .Escape => {
+            if s.files_open {
+                log_exit_files(mut s)
+                true
+            } else if !s.bookmark_diff.is_empty() {
+                s.bookmark_diff = ""
+                s.request_detail(true)
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Sideways wheel over the diff. Does nothing while long lines wrap.
+pub fn detail_hwheel(mut s: State, right: bool) {
+    if s.diff_wrap { return }
+    let width = detail_live_width(mut s)
+    detail_ensure_cache(mut s, width)
+    let max_x = detail_max_scroll_left(s, width)
+    let next = if right { s.detail_x + 3 } else if s.detail_x > 3 { s.detail_x - 3 } else { 0 }
+    s.detail_x = if next > max_x { max_x } else { next }
+}
+
+pub fn detail_wheel(mut s: State, down: bool) {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let total = s.detail_cache.rows.len()
+    let delta: i64 = if down { 3 } else { -3 }
+    let old = s.detail_top
+    s.detail_top = kit_scroll(s.detail_top, delta, total, height)
+    detail_scroll_synced(mut s, old)
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn detail_scroll_to(mut s: State, num: u64, den: u64) {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let old = s.detail_top
+    s.detail_top = kit_scroll_to(s.detail_cache.rows.len(), height, num, den)
+    detail_scroll_synced(mut s, old)
+}
+
+/// In the files layout, scrolls the diff so the file at `path` starts at the top when it fits.
+pub fn detail_scroll_to_file(mut s: State, path: str) {
+    if s.detail.files.len() == 0 || path.is_empty() { return }
+    let mut_fi: i64 = -1i64
+    for i in 0..s.detail.files.len() {
+        if s.detail.files[i].path == path || s.detail.files[i].old_path == path {
+            mut_fi = i.to_i64()
+            break
+        }
+    }
+    if mut_fi < 0 { return }
+    let fi = mut_fi.to_u32()
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let rows = s.detail_cache.rows
+    let target = for i in 0..rows.len() {
+        if rows[i].kind == DetailRowKind.FileHeader && rows[i].file == fi { break i }
+    } else { rows.len() }
+    if target < rows.len() { s.detail_top = kit_scroll(target, 0, rows.len(), height) }
+}
+
+/// The line number at the top of the diff for `path`, for opening the editor; 0 when unknown.
+pub fn detail_current_line(mut s: State, path: str) -> u64 {
+    if s.detail.files.len() == 0 || path.is_empty() { return 0 }
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let rows = s.detail_cache.rows
+    if rows.len() == 0 { return 0 }
+    let top = kit_scroll(s.detail_top, 0, rows.len(), height)
+    let mut_fi: i64 = -1i64
+    if rows[top].kind == DetailRowKind.Blank {
+        for i in top..rows.len() {
+            if rows[i].kind == DetailRowKind.FileHeader {
+                mut_fi = rows[i].file.to_i64()
+                break
+            }
+        }
+    } else {
+        mut_fi = rows[top].file.to_i64()
+    }
+    if mut_fi < 0 { return 0 }
+    let fi = mut_fi.to_u32().to_u64()
+    if fi >= s.detail.files.len() { return 0 }
+    let f = s.detail.files[fi]
+    if f.path != path && f.old_path != path { return 0 }
+    let file_i = fi.to_u32()
+    // Prefer the first line at or after the top row.
+    for i in top..rows.len() {
+        if rows[i].kind == DetailRowKind.Line && rows[i].file == file_i {
+            let hi = rows[i].hunk.to_u64()
+            let li = rows[i].line.to_u64()
+            if hi < f.hunks.len() && li < f.hunks[hi].lines.len() {
+                let line = f.hunks[hi].lines[li]
+                if line.new_no > 0 { return line.new_no.to_u64() }
+                if line.old_no > 0 { return line.old_no.to_u64() }
+            }
+        }
+        if rows[i].kind == DetailRowKind.FileHeader && rows[i].file != file_i { break }
+    }
+    // Otherwise the nearest line above the top row.
+    let i = std.num.min<u64>(top, rows.len())
+    let k = i
+    while k > 0 {
+        k -= 1
+        if rows[k].kind == DetailRowKind.Line && rows[k].file == file_i {
+            let hi = rows[k].hunk.to_u64()
+            let li = rows[k].line.to_u64()
+            if hi < f.hunks.len() && li < f.hunks[hi].lines.len() {
+                let line = f.hunks[hi].lines[li]
+                if line.new_no > 0 { return line.new_no.to_u64() }
+                if line.old_no > 0 { return line.old_no.to_u64() }
+            }
+        }
+        if rows[k].kind == DetailRowKind.FileHeader && rows[k].file != file_i { break }
+    }
+    0
+}
+
+/// After a scroll in the files layout, the selected file follows the file at the top.
+priv fn detail_scroll_synced(mut s: State, old_top: u64) {
+    if !s.files_open || s.detail_top == old_top { return }
+    if s.files.len() == 0 || s.detail.files.len() == 0 { return }
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let rows = s.detail_cache.rows
+    if rows.len() == 0 { return }
+    let top = kit_scroll(s.detail_top, 0, rows.len(), height)
+    let mut_fi: i64 = -1i64
+    if rows[top].kind == DetailRowKind.Blank {
+        for i in top..rows.len() {
+            if rows[i].kind == DetailRowKind.FileHeader {
+                mut_fi = rows[i].file.to_i64()
+                break
+            }
+        }
+    } else {
+        mut_fi = rows[top].file.to_i64()
+    }
+    if mut_fi < 0 { return }
+    let fi = mut_fi.to_u32().to_u64()
+    if fi >= s.detail.files.len() { return }
+    let path = s.detail.files[fi].path.clone()
+    let old_path = s.detail.files[fi].old_path.clone()
+    for j in 0..s.files.len() {
+        if s.files[j].path == path || (!old_path.is_empty() && s.files[j].path == old_path) {
+            if s.file_sel != j {
+                s.file_sel = j
+                log_sel_sync_top(mut s)
+            }
+            break
+        }
+    }
+}

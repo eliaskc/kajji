@@ -1,0 +1,125 @@
+/// Syntax highlighting of diff lines.
+namespace kajji
+
+pub fn detail_tone_color(pal: Palette, tone: syntax.Tone) -> tui.Color {
+    match tone {
+        .Keyword => pal.warning,
+        .StringLit => pal.success,
+        .Comment => pal.text_muted,
+        .Number => pal.highlight,
+        .Type => pal.accent,
+        .Function => pal.accent,
+        _ => pal.text,
+    }
+}
+
+/// Extension mapping from `diff/parse.blood`.
+priv fn detail_path_lang(path: str) -> str {
+    diff_lang_for_path(path)
+}
+
+priv struct DetailLexLine {
+    spans: Vec<syntax.Span> = []
+}
+
+pub struct DetailLexCache {
+    active: bool = false
+    file: u32 = 0
+    hunk: u32 = 0
+    lang: str = ""
+    lexer: syntax.Lexer
+    /// First hunk line index held in `lines`.
+    base: u64 = 0
+    next: u64 = 0
+    lines: Vec<DetailLexLine> = []
+}
+
+priv fn detail_lex_new() -> DetailLexCache {
+    DetailLexCache { lexer: syntax.start("") }
+}
+
+priv fn detail_line_tokens(mut c: DetailLexCache, d: Detail, file: u32, hunk: u32, line: u64) -> Vec<syntax.Span> {
+    let fi = file.to_u64()
+    let hi = hunk.to_u64()
+    if fi >= d.files.len() || hi >= d.files[fi].hunks.len() { return [] }
+    let lang = detail_path_lang(d.files[fi].path)
+    if lang.is_empty() { return [] }
+    if !c.active || c.file != file || c.hunk != hunk || c.lang != lang {
+        c.active = true
+        c.file = file
+        c.hunk = hunk
+        c.lang = lang.clone()
+        c.lexer = syntax.start(lang)
+        // When a deep scroll starts a new lexer, resume near the visible line instead of
+        // re-lexing the whole hunk every frame. Multi-line constructs longer than the window
+        // are rare and only affect colors.
+        c.base = if line > 256 { line - 256 } else { 0 }
+        c.next = c.base
+        c.lines.clear()
+    }
+    if line < c.base {
+        // Scrolling back above the resume window: restart from the top of the hunk.
+        c.base = 0
+        c.next = 0
+        c.lines.clear()
+        c.lexer = syntax.start(c.lang)
+    }
+    let n = d.files[fi].hunks[hi].lines.len()
+    while c.next <= line && c.next < n {
+        let li = c.next
+        let out: Vec<syntax.Span> = []
+        syntax.lex_line(mut c.lexer, d.files[fi].hunks[hi].lines[li].text, mut out)
+        c.lines.push(DetailLexLine { spans: out })
+        c.next += 1
+    }
+    let rel = line - c.base
+    if rel < c.lines.len() { c.lines[rel].spans.clone() } else { [] }
+}
+
+/// Builds the visible slice of one line's text with syntax colors and emphasis background.
+priv fn detail_visible_text(
+    text: str,
+    tokens: Vec<syntax.Span>,
+    ranges: Vec<DiffEmph>,
+    pal: Palette,
+    base_fg: tui.Color,
+    base_bg: tui.Color,
+    emph_bg: tui.Color,
+    from_col: u64,
+    max_cols: u64,
+) -> Text {
+    let out = detail_text_new()
+    let n = text.len()
+    if n == 0 { return Text { s: out.s, spans: out.spans } }
+    let i: u64 = 0
+    let col: u64 = 0
+    let ti: u64 = 0
+    let ri: u64 = 0
+    while i < n {
+        let blen = detail_utf8_len(text.byte(i))
+        let j = std.num.min<u64>(i + blen, n)
+        let piece: view str = text[i..j]
+        let w = piece.str_width()
+        let end_col = col + w
+        if max_cols > 0 && end_col > from_col + max_cols { break }
+        if col >= from_col {
+            while ti < tokens.len() && tokens[ti].end <= i { ti += 1 }
+            let fg = if ti < tokens.len() && tokens[ti].start <= i && i < tokens[ti].end {
+                detail_tone_color(pal, tokens[ti].tone)
+            } else {
+                base_fg
+            }
+            while ri < ranges.len() && ranges[ri].off.to_u64() + ranges[ri].len.to_u64() <= i {
+                ri += 1
+            }
+            let in_emph = ri < ranges.len()
+                && i >= ranges[ri].off.to_u64()
+                && i < ranges[ri].off.to_u64() + ranges[ri].len.to_u64()
+            let bg = if in_emph { emph_bg } else { base_bg }
+            detail_text_push(mut out, piece, fg, bg, 0)
+        }
+        col = end_col
+        i = j
+    }
+    Text { s: out.s, spans: out.spans }
+}

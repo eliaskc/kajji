@@ -1,0 +1,212 @@
+/// Text helpers for the diff: building, cutting and truncating styled text.
+namespace kajji
+
+priv struct DetailText {
+    s: str = ""
+    spans: Vec<Span> = []
+}
+
+priv fn detail_text_new() -> DetailText {
+    DetailText { s: "", spans: [] }
+}
+
+priv fn detail_text_push(mut b: DetailText, text: str, fg: tui.Color, bg: tui.Color, attrs: u16) {
+    if text.is_empty() { return }
+    let off = b.s.len().to_u32()
+    let len = text.len().to_u32()
+    b.s.push(text)
+    let n = b.spans.len()
+    if n > 0 {
+        let last = b.spans[n - 1]
+        if last.off + last.len == off && last.fg == fg && last.bg == bg && last.attrs == attrs {
+            b.spans[n - 1] = Span { off: last.off, len: last.len + len, fg, bg, attrs }
+            return
+        }
+    }
+    b.spans.push(Span { off, len, fg, bg, attrs })
+}
+
+priv fn detail_text_append(mut b: DetailText, t: Text) {
+    for sp in t.spans {
+        let a = sp.off.to_u64()
+        let e = a + sp.len.to_u64()
+        if e <= t.s.len() && a < e {
+            let part: view str = t.s[a..e]
+            detail_text_push(mut b, part, sp.fg, sp.bg, sp.attrs)
+        }
+    }
+}
+
+priv fn detail_utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 }
+    else if (b & 0xE0) == 0xC0 { 2 }
+    else if (b & 0xF0) == 0xE0 { 3 }
+    else if (b & 0xF8) == 0xF0 { 4 }
+    else { 1 }
+}
+
+/// Drops the first `from_col` cells of `t`, keeping at most `max_cols` cells (0 = unlimited).
+priv fn detail_text_slice_cols(t: Text, from_col: u64, max_cols: u64) -> Text {
+    if t.spans.len() == 0 {
+        let n = t.s.len()
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        let col: u64 = 0
+        while i < n {
+            let blen = detail_utf8_len(t.s.byte(i))
+            let j = std.num.min<u64>(i + blen, n)
+            let piece: view str = t.s[i..j]
+            let w = piece.str_width()
+            let end_col = col + w
+            if max_cols > 0 && end_col > from_col + max_cols { break }
+            if col >= from_col {
+                let k = i
+                while k < j {
+                    out.push_byte(t.s.byte(k))
+                    k += 1
+                }
+            }
+            col = end_col
+            i = j
+        }
+        return text_plain(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if max_cols == 0 { return ansi_text_slice(t, from_col) }
+    let out = detail_text_new()
+    if t.s.is_empty() {
+        return Text { s: out.s, spans: out.spans }
+    }
+    let n = t.s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    let si: u64 = 0
+    while i < n {
+        let blen = detail_utf8_len(t.s.byte(i))
+        let j = std.num.min<u64>(i + blen, n)
+        let piece: view str = t.s[i..j]
+        let w = piece.str_width()
+        let end_col = col + w
+        if max_cols > 0 && end_col > from_col + max_cols { break }
+        if col >= from_col {
+            while si + 1 < t.spans.len() && t.spans[si].off.to_u64() + t.spans[si].len.to_u64() <= i {
+                si += 1
+            }
+            let sp = t.spans[si]
+            detail_text_push(mut out, piece, sp.fg, sp.bg, sp.attrs)
+        }
+        col = end_col
+        i = j
+    }
+    Text { s: out.s, spans: out.spans }
+}
+
+priv fn detail_first_chars(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let cut = n
+    while cut > 0 && !std.text.is_char_boundary(s, cut) { cut -= 1 }
+    let part: view str = s[0..cut]
+    part.clone()
+}
+
+/// A plain-text `Text`, clipped to `max_cols` cells from cell 0.
+priv fn detail_clip_plain(s: str, max_cols: u64) -> str {
+    if max_cols == 0 { return s.clone() }
+    let n = s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let blen = detail_utf8_len(s.byte(i))
+        let j = std.num.min<u64>(i + blen, n)
+        let piece: view str = s[i..j]
+        let w = piece.str_width()
+        if col + w > max_cols { break }
+        col += w
+        i = j
+    }
+    let part: view str = s[0..i]
+    part.to_owned()
+}
+
+priv fn detail_padded_num(num: u32, width: u64) -> str {
+    let raw = "${num}"
+    let pad = if width > raw.len() { width - raw.len() } else { 0 }
+    let out = std.text.repeat(" ", pad)
+    out.push(raw)
+    out
+}
+
+priv fn detail_blank_num(width: u64) -> str {
+    std.text.repeat(" ", width)
+}
+
+priv fn detail_hard_trunc(text: str, max_len: u64, keep_end: bool) -> str {
+    if text.len() <= max_len { return text.clone() }
+    if max_len == 0 { return "" }
+    if keep_end {
+        let start = text.len() - max_len
+        let s = start
+        while s < text.len() && !std.text.is_char_boundary(text, s) { s += 1 }
+        let part: view str = text[s..text.len()]
+        return part.to_owned()
+    }
+    let e = max_len
+    let end = e
+    while end > 0 && !std.text.is_char_boundary(text, end) { end -= 1 }
+    let part: view str = text[0..end]
+    part.to_owned()
+}
+
+/// Keeps the start of the first path segment and the end of the last, like the TS app's
+/// `truncatePathMiddle`.
+pub fn detail_truncate_path_middle(path: str, max_len: u64) -> str {
+    if path.len() <= max_len { return path.clone() }
+    if max_len <= 3 { return "..." }
+    let parts = path.split("/")
+    if parts.len() <= 1 { return detail_hard_trunc(path, max_len, true) }
+    let first = parts[0].clone()
+    let last = parts[parts.len() - 1].clone()
+    let fixed = "/.../"
+    if max_len <= fixed.len() { return "..." }
+    let avail = max_len - fixed.len()
+    let min_end_raw = (avail * 3 + 4) / 5
+    let min_end_cap = if last.len() > 1 { last.len() } else { 1 }
+    let min_end_cap2 = if min_end_raw > 1 { min_end_raw } else { 1 }
+    let min_end = if min_end_cap2 < min_end_cap { min_end_cap2 } else { min_end_cap }
+    let min_start_raw = if avail > min_end { avail - min_end } else { 0 }
+    let min_start = if min_start_raw > 1 { min_start_raw } else { 1 }
+    let start = detail_hard_trunc(first, min_start, false)
+    let end_budget = if avail > start.len() { avail - start.len() } else { 0 }
+    let end = detail_hard_trunc(last, end_budget, true)
+    "${start}${fixed}${end}"
+}
+
+priv fn detail_basename(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i].clone()
+        if !p.is_empty() { return p }
+    }
+    path.clone()
+}
+
+/// Truncates a filename in the middle with an ellipsis, like the binary preview card.
+priv fn detail_truncate_middle(value: str, max: u64) -> str {
+    if value.len() <= max { return value.clone() }
+    if max == 0 { return "" }
+    if max <= 1 {
+        let end = max
+        while end > 0 && !std.text.is_char_boundary(value, end) { end -= 1 }
+        let p: view str = value[0..end]
+        return p.to_owned()
+    }
+    let keep = max - 1
+    let left_len = (keep + 1) / 2
+    let right_len = keep / 2
+    let le = left_len
+    while le > 0 && !std.text.is_char_boundary(value, le) { le -= 1 }
+    let mut_rs = value.len() - right_len
+    while mut_rs < value.len() && !std.text.is_char_boundary(value, mut_rs) { mut_rs += 1 }
+    let left: view str = value[0..le]
+    let right: view str = value[mut_rs..value.len()]
+    "${left}…${right}"
+}

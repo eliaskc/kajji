@@ -1,0 +1,201 @@
+/// The modal that picks a revision from a list of commits.
+namespace kajji
+
+priv fn modal_commit_line_count(commits: Vec<Commit>) -> u64 {
+    let total: u64 = 0
+    for c in commits {
+        if c.lines.len() == 0 { total += 1 } else { total += c.lines.len() }
+    }
+    total
+}
+
+/// Scrolls the revision picker to keep the selected commit visible with the two-row margin,
+/// like the TypeScript selectable list.
+priv fn modal_picker_scrolled(mut s: State, height: u64) {
+    if s.modal.sel >= s.commits.len() { return }
+    let offset: u64 = 0
+    for i in 0..s.modal.sel {
+        let n = s.commits[i].lines.len()
+        offset += if n == 0 { 1 } else { n }
+    }
+    let n = s.commits[s.modal.sel].lines.len()
+    let size = if n == 0 { 1 } else { n }
+    let item_end = offset + size - 1
+    let cur = s.modal.top
+    let margin: u64 = 2
+    let visible_end = cur + height - 1
+    let safe_start = cur + margin
+    let safe_end = visible_end - margin
+    let mut_next = cur
+    if offset < safe_start {
+        mut_next = if offset > margin { offset - margin } else { 0 }
+    } else if item_end > safe_end {
+        let want = item_end + margin + 1
+        mut_next = if want > height { want - height } else { 0 }
+    }
+    let total = modal_commit_line_count(s.commits)
+    let max_top = if total > height { total - height } else { 0 }
+    if mut_next > max_top { mut_next = max_top }
+    s.modal.top = mut_next
+}
+
+/// Draws `height` rows of the revision picker, keeping the selected commit in view.
+priv fn modal_draw_commit_picker(mut v: tui.View<Msg>, s: State, pal: Palette, height: u64) {
+    let total_commits = s.commits.len()
+    if total_commits == 0 {
+        v.text("No commits", tui.TextOptions {
+            width: .Fill,
+            foreground: pal.text_muted,
+            background: pal.background,
+        })
+        for _ in 1..height { modal_blank(mut v, pal) }
+        return
+    }
+    let sel = if s.modal.sel < total_commits { s.modal.sel } else { total_commits - 1 }
+    let sel_start: u64 = 0
+    for i in 0..sel {
+        let n = s.commits[i].lines.len()
+        sel_start += if n == 0 { 1 } else { n }
+    }
+    let total_lines = modal_commit_line_count(s.commits)
+    let max_top = if total_lines > height { total_lines - height } else { 0 }
+    let view_start = if s.modal.top > max_top { max_top } else { s.modal.top }
+    let used: u64 = 0
+    // Compute the global line offset of each commit and draw the visible window.
+    let base: u64 = 0
+    for i in 0..total_commits {
+        let commit = s.commits[i].clone()
+        let n = if commit.lines.len() == 0 { 1 } else { commit.lines.len() }
+        let start = base
+        let end = base + n
+        base = end
+        if end <= view_start { continue }
+        if start >= view_start + height { break }
+        let first_local = if view_start > start { view_start - start } else { 0 }
+        let last_local = std.num.min<u64>(n, view_start + height - start)
+        if first_local >= last_local { continue }
+        let selected = i == sel
+        let opts = if selected {
+            tui.TextOptions { width: .Fill, foreground: pal.selection_text, background: pal.selection_background }
+        } else {
+            tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background }
+        }
+        let count = last_local - first_local
+        v.indexed(i) { mut v =>
+            v.col_keyed("modal-commit", tui.Box { width: .Fill, height: .Hug }) { mut v =>
+                if commit.lines.len() == 0 {
+                    modal_blank(mut v, pal)
+                } else {
+                    let wc = commit.is_working_copy
+                    for l in first_local..last_local {
+                        kit_text_row(mut v, modal_text_attrs(commit.lines[l].clone(), wc), opts)
+                    }
+                }
+            }
+            v.on_click(Msg.PickModalItem { index: i })
+        }
+        used += count
+    }
+    if used < height {
+        for _ in used..height { modal_blank(mut v, pal) }
+    }
+}
+
+priv fn modal_picker_hints(s: State) -> Vec<Hint> {
+    let hints: Vec<Hint> = []
+    let purpose = s.modal.purpose
+    for j in 0..s.modal.items.len() {
+        let key = s.modal.items[j].key.clone()
+        let label = s.modal.items[j].label.clone()
+        let mapped = if purpose == Purpose.Squash {
+            if key == "u" { "destination message" }
+            else if key == "K" { "keep emptied" }
+            else if key == "i" { "interactive" }
+            else { label }
+        } else if purpose == Purpose.Rebase {
+            if key == "s" { "descendants" }
+            else if key == "b" { "branch" }
+            else if key == "e" { "skip emptied" }
+            else if key == "A" { "insert after" }
+            else if key == "B" { "insert before" }
+            else { label }
+        } else {
+            label
+        }
+        hints.push(hint(key, mapped))
+    }
+    let action = if purpose == Purpose.Squash {
+        "squash"
+    } else if purpose == Purpose.Rebase {
+        "rebase"
+    } else if purpose == Purpose.BookmarkMove {
+        "select"
+    } else {
+        "confirm"
+    }
+    hints.push(hint("enter", action))
+    hints
+}
+
+priv fn modal_draw_picker(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let purpose = s.modal.purpose
+    let subject = s.modal.subject.clone()
+    let cols = v.width()
+    let picker_h: u64 = if purpose == Purpose.BookmarkMove { 12 } else { 18 }
+    let max_w: u16 = if purpose == Purpose.BookmarkMove { 90 } else { 100 }
+    let w = modal_width(cols, 90, max_w)
+    let hints = modal_picker_hints(s)
+    let segs = modal_title_segs(purpose, title, subject)
+    let height = (picker_h + 6).to_u16()
+    kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
+        modal_draw_segs(mut v, pal, segs)
+        modal_blank(mut v, pal)
+        modal_draw_commit_picker(mut v, s, pal, picker_h)
+    }
+}
+
+priv fn modal_event_picker(mut s: State, ev: terminal.Event) -> bool {
+    if s.modal.purpose == Purpose.BookmarkMove {
+        if key_matches("j,down", ev) {
+            let total = s.commits.len()
+            if s.modal.sel + 1 < total { s.modal.sel += 1 }
+            modal_picker_scrolled(mut s, 12)
+            return true
+        }
+        if key_matches("k,up", ev) {
+            if s.modal.sel > 0 { s.modal.sel -= 1 }
+            modal_picker_scrolled(mut s, 12)
+            return true
+        }
+        if key_matches("enter", ev) {
+            modal_submit(mut s)
+            return true
+        }
+        return false
+    }
+    if key_matches("j,down", ev) {
+        let total = s.commits.len()
+        if s.modal.sel + 1 < total { s.modal.sel += 1 }
+        modal_picker_scrolled(mut s, 18)
+        return true
+    }
+    if key_matches("k,up", ev) {
+        if s.modal.sel > 0 { s.modal.sel -= 1 }
+        modal_picker_scrolled(mut s, 18)
+        return true
+    }
+    for i in 0..s.modal.items.len() {
+        let key = s.modal.items[i].key.clone()
+        if key_matches(key, ev) {
+            let code = s.modal.items[i].code
+            s.modal.flags = s.modal.flags ^ code
+            return true
+        }
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    false
+}

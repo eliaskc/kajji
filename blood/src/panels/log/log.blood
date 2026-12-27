@@ -1,0 +1,183 @@
+/// Panel 1: shows the revisions, the files of a revision, or the operation log.
+namespace kajji
+
+pub fn log_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
+    let focused = s.focus == Focus.Log
+    v.col_keyed("log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
+        if s.files_open {
+            log_draw_files(s, mut v, r, focused)
+        } else if s.log_tab == LogTab.Oplog {
+            log_draw_oplog(s, mut v, r, focused)
+        } else {
+            log_draw_revisions(mut s, mut v, r, focused)
+        }
+    }
+    v.on_click(Msg.FocusPanel { focus: Focus.Log })
+}
+
+/// Handles `act` when the log panel has the focus. False when the panel doesn't handle it.
+pub fn log_act(mut s: State, act: Act) -> bool {
+    if s.files_open {
+        if s.focus == Focus.Bookmarks { return log_revisions_act(mut s, act) }
+        return log_files_act(mut s, act)
+    }
+    if s.log_tab == LogTab.Oplog { return log_oplog_act(mut s, act) }
+    log_revisions_act(mut s, act)
+}
+
+/// The mouse wheel turned over the panel: scroll by three display lines, keeping the selection.
+pub fn log_wheel(mut s: State, down: bool) {
+    let delta: i64 = if down { 3i64 } else { -3i64 }
+    if s.files_open && s.focus != Focus.Bookmarks {
+        let height = log_files_height(s)
+        let rows = log_tree_rows(s)
+        s.file_top = kit_scroll(s.file_top, delta, rows.len(), height)
+    } else if s.files_open {
+        log_revisions_wheel(mut s, down)
+    } else if s.log_tab == LogTab.Oplog {
+        let height = log_height(s)
+        s.op_top = kit_scroll(s.op_top, delta, log_ops_total(s.ops), height)
+    } else {
+        let height = log_height(s)
+        s.log_top = kit_scroll(s.log_top, delta, log_commits_total(s.commits), height)
+    }
+}
+
+/// Sideways wheel over the panel at `r` showing the revisions, or the operations when
+/// `ops`. The whole list moves as one, and the graph stays where it is.
+pub fn log_hwheel(mut s: State, r: Rect, ops: bool, right: bool) {
+    let width = log_list_width(r).to_u64()
+    let widest: u64 = 0
+    if ops {
+        for o in s.ops {
+            for l in o.lines { widest = std.num.max<u64>(widest, text_width(l)) }
+        }
+        s.op_x = kit_scroll_x(s.op_x, right, widest, width)
+    } else {
+        for c in s.commits {
+            for l in c.lines { widest = std.num.max<u64>(widest, text_width(l)) }
+        }
+        s.log_x = kit_scroll_x(s.log_x, right, widest, width)
+    }
+}
+
+/// New commits, files or operations arrived: keep the selection inside the lists.
+pub fn log_loaded(mut s: State) {
+    let n = s.commits.len()
+    if n == 0 { s.log_sel = 0 } else if s.log_sel >= n { s.log_sel = n - 1 }
+    let m = s.ops.len()
+    if m == 0 { s.op_sel = 0 } else if s.op_sel >= m { s.op_sel = m - 1 }
+    let f = s.files.len()
+    if f == 0 { s.file_sel = 0 } else if s.file_sel >= f { s.file_sel = f - 1 }
+    if s.commits.len() == 0 {
+        s.visual_anchor = 0
+    } else if s.visual_anchor >= s.commits.len() {
+        s.visual_anchor = s.commits.len() - 1
+    }
+    let kept: Vec<str> = []
+    for i in 0..s.marked.len() {
+        let rev = s.marked[i].clone()
+        let found = false
+        for j in 0..s.commits.len() {
+            if s.commits[j].rev() == rev { found = true }
+        }
+        if found { kept.push(rev) }
+    }
+    s.marked = kept
+    let height = log_height(s)
+    if s.files_open {
+        log_file_sync_top(mut s, log_files_height(s))
+        if s.focus == Focus.Bookmarks {
+            let rev_h = log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
+            s.log_top = kit_scroll(s.log_top, 0, log_commits_total(s.commits), rev_h)
+        }
+    } else if s.log_tab == LogTab.Oplog {
+        s.op_top = log_op_window(s.ops, s.op_sel, s.op_top, height)
+    } else {
+        // Keep the scroll position: more revisions may have arrived while the user was scrolled
+        // away from the selection, and jumping back to it would undo their scrolling.
+        s.log_top = kit_scroll(s.log_top, 0, log_commits_total(s.commits), height)
+    }
+    s.request_detail(false)
+}
+
+// ---- shared geometry and helpers ----
+
+priv fn log_list_height(r: Rect, footer: u64) -> u64 {
+    if r.h <= 1 { return 0 }
+    let h = r.h.to_u64() - 1
+    if h > footer { h - footer } else { 0 }
+}
+
+priv fn log_list_width(r: Rect) -> u16 {
+    if r.w > 1 { r.w - 1 } else { r.w }
+}
+
+priv fn log_height(s: State) -> u64 {
+    if s.files_open {
+        if s.focus == Focus.Bookmarks {
+            return log_list_height(s.layout.bookmarks, log_rev_footer_rows(s) + log_rev_more_rows(s))
+        }
+        return log_files_height(s)
+    }
+    let r = s.layout.log
+    if s.log_tab == LogTab.Oplog {
+        log_list_height(r, log_op_more_rows(s))
+    } else {
+        log_list_height(r, log_rev_footer_rows(s) + log_rev_more_rows(s))
+    }
+}
+
+priv fn log_draw_more_hint(mut v: tui.View<Msg>, pal: Palette) {
+    v.text("Loading more…", tui.TextOptions { width: .Fill, foreground: pal.text_muted })
+}
+
+priv fn log_page_step(height: u64) -> u64 {
+    let half = height / 2
+    if half > 0 { half } else { 1 }
+}
+
+priv fn log_sel_options(pal: Palette, focused: bool, selected: bool) -> tui.TextOptions {
+    if !selected { return kit_row_options(pal, false) }
+    if focused { return kit_row_options(pal, true) }
+    tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background_element }
+}
+
+/// The `top` that keeps the whole selected item visible in a list of `total` lines. Uses
+/// `kit_window` twice so both the first and last line of the item land on screen when it fits.
+priv fn log_span_window(first: u64, count: u64, top: u64, total: u64, height: u64) -> u64 {
+    if height == 0 || total <= height { return 0 }
+    let max_top = total - height
+    let t = if top > max_top { max_top } else { top }
+    if count == 0 { return t }
+    let last = first + count - 1
+    let w = kit_window(last, t, total, height)
+    if first < w {
+        if first > max_top { max_top } else { first }
+    } else {
+        w
+    }
+}
+
+/// Keeps the files list scrolled to its selected file.
+pub fn log_sel_sync_top(mut s: State) {
+    if !s.files_open { return }
+    log_file_sync_top(mut s, log_files_height(s))
+}
+
+/// The scrollbar was dragged to `num` / `den` of the way down.
+pub fn log_scroll_to(mut s: State, num: u64, den: u64) {
+    let height = log_height(s)
+    if s.files_open {
+        if s.focus == Focus.Bookmarks {
+            log_revisions_scroll_to(mut s, num, den)
+        } else {
+            let rows = log_tree_rows(s)
+            s.file_top = kit_scroll_to(rows.len(), log_files_height(s), num, den)
+        }
+    } else if s.log_tab == LogTab.Oplog {
+        s.op_top = kit_scroll_to(log_ops_total(s.ops), height, num, den)
+    } else {
+        s.log_top = kit_scroll_to(log_commits_total(s.commits), height, num, den)
+    }
+}

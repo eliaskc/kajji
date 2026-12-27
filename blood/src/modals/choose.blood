@@ -1,0 +1,380 @@
+/// Modals that filter a list as you type, and the recent repositories.
+namespace kajji
+
+priv fn modal_recent_body_height(items: u64) -> u64 {
+    let n = if items == 0 { 2 } else { items + 2 }
+    if n > 12 { 12 } else { n }
+}
+
+priv fn modal_draw_recent(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let title = s.modal.title.clone()
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let hints: Vec<Hint> = [hint("1-9 / enter", "open")]
+    let item_count = s.modal.items.len()
+    let body_h = modal_recent_body_height(item_count)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let sel = s.modal.sel
+    let top = s.modal.top
+    let matches = s.modal.matches.clone()
+    let height = (body_h + 6).to_u16()
+    kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+        if matches.len() == 0 {
+            v.text("No recent repositories", tui.TextOptions {
+                width: .Fill,
+                foreground: pal.text_muted,
+                background: pal.background,
+            })
+            let used: u64 = 1
+            for _ in used..body_h { modal_blank(mut v, pal) }
+        } else {
+            let used: u64 = 0
+            let k = top
+            while k < matches.len() && used < body_h {
+                let idx = matches[k]
+                if idx >= s.modal.items.len() { break }
+                let item = s.modal.items[idx].clone()
+                let selected = k == sel
+                let num = "${k + 1}. "
+                let label = item.label.clone()
+                let detail = item.detail.clone()
+                let num_w = num.str_width()
+                let label_w = label.str_width()
+                let left_w = num_w + label_w
+                let detail_w = detail.str_width()
+                let want_h: u64 = if left_w + detail_w > inner_w { 2 } else { 1 }
+                let room = body_h - used
+                let h = if want_h > room { room } else { want_h }
+                let bg = if selected { pal.selection_background } else { pal.background }
+                let num_fg = if selected { pal.brand } else { pal.text_muted }
+                let path_fg = if selected { pal.text } else { pal.text_muted }
+                let detail_start: u64 = if detail_w < inner_w { inner_w - detail_w } else { 0 }
+                let left = "${num}${label}"
+                let kk = k
+                v.col_keyed("modal-recent", tui.Box {
+                    width: .Fill,
+                    height: .fixed(h.to_u16()),
+                    background: bg,
+                }) { mut v =>
+                    v.rich(tui.TextOptions { width: .Fill, foreground: path_fg, background: bg }) { mut v =>
+                        if detail_w >= inner_w && detail_w > 0 {
+                            v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                        } else if left_w <= detail_start {
+                            v.span(num.clone(), tui.Style { foreground: num_fg, background: bg })
+                            v.span(label.clone(), tui.Style { foreground: path_fg, background: bg })
+                            let gap = detail_start - left_w
+                            if gap > 0 {
+                                let pad = ""
+                                for _ in 0..gap { pad.push(" ") }
+                                v.span(pad, tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                            if !detail.is_empty() {
+                                v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                        } else {
+                            let shown: str = if detail_start >= left.len() {
+                                left.clone()
+                            } else {
+                                let cut: view str = left[0..detail_start]
+                                cut.to_owned()
+                            }
+                            if detail_start <= num_w {
+                                v.span(shown.clone(), tui.Style { foreground: num_fg, background: bg })
+                            } else {
+                                v.span(num.clone(), tui.Style { foreground: num_fg, background: bg })
+                                let rest_start: u64 = num_w
+                                let cut: view str = shown[rest_start..]
+                                v.span(cut.to_owned(), tui.Style { foreground: path_fg, background: bg })
+                            }
+                            if !detail.is_empty() {
+                                v.span(detail.clone(), tui.Style { foreground: pal.text_muted, background: bg })
+                            }
+                        }
+                    }
+                    if h > 1 {
+                        v.text(" ", tui.TextOptions { width: .Fill, background: bg })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: kk })
+                used += h
+                k += 1
+            }
+            for _ in used..body_h { modal_blank(mut v, pal) }
+        }
+    }
+}
+
+priv fn modal_draw_choose(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
+    let purpose = s.modal.purpose
+    if purpose == Purpose.Palette {
+        modal_draw_palette(mut s, mut v, pal)
+        return
+    }
+    if purpose == Purpose.RecentRepos {
+        modal_draw_recent(mut s, mut v, pal)
+        return
+    }
+    if purpose == Purpose.BookmarkSet {
+        modal_draw_set_bookmark(mut s, mut v, pal)
+        return
+    }
+    // Generic chooser, used by tests and unassigned callers.
+    let title = s.modal.title.clone()
+    let body = s.modal.body.clone()
+    let placeholder = modal_placeholder(purpose)
+    let hints: Vec<Hint> = [hint("enter", "select"), hint("esc", "cancel")]
+    let options = modal_field_options(pal, 1)
+    let sel = s.modal.sel
+    let total = s.modal.matches.len()
+    let top = kit_window(sel, s.modal.top, total, 12)
+    let selection_bg = pal.selection_background
+    let selection_fg = pal.selection_text
+    let text_fg = pal.text
+    let muted = pal.text_muted
+    let cols = v.width()
+    let w = modal_width(cols, 90, 90)
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let body_rows: u64 = if !body.is_empty() { 1 + modal_wrap_rows(body, inner_w) } else { 0 }
+    let shown_rows: u64 = if total == 0 { 1 } else if total > 12 { 12 } else { total }
+    let title_rows: u64 = if title.is_empty() { 0 } else { 2 }
+    let height = (2 + title_rows + body_rows + 1 + 1 + shown_rows + 2).to_u16()
+    kit_modal(mut v, pal, "modal", title, w, height, hints) { mut v =>
+        modal_draw_body(pal, body, mut v)
+        if !body.is_empty() { modal_blank(mut v, pal) }
+        tui.text_input(mut v, "modal-input", mut s.modal.input, placeholder, options)
+        if total == 0 {
+            modal_blank(mut v, pal)
+            v.text("No matches", tui.TextOptions {
+                width: .Fill,
+                foreground: muted,
+                background: pal.background,
+            })
+        } else {
+            modal_blank(mut v, pal)
+            let end = std.num.min<u64>(total, top + 12)
+            for k in top..end {
+                let item_index = s.modal.matches[k]
+                if item_index >= s.modal.items.len() { continue }
+                let selected = k == sel
+                let bg = if selected { selection_bg } else { pal.background }
+                let fg = if selected { selection_fg } else { text_fg }
+                let label = s.modal.items[item_index].label.clone()
+                let detail = s.modal.items[item_index].detail.clone()
+                v.row_keyed("modal-item", tui.Box {
+                    width: .Fill,
+                    height: .fixed(1),
+                    gap: 1,
+                    background: bg,
+                }) { mut v =>
+                    v.text_untrusted(label, tui.TextOptions { width: .Fill, foreground: fg, background: bg })
+                    if !detail.is_empty() {
+                        v.text_untrusted(detail, tui.TextOptions { foreground: muted, background: bg, dim: true })
+                    }
+                }
+                v.on_click(Msg.PickModalItem { index: k })
+            }
+        }
+    }
+}
+
+priv fn modal_event_choose(mut s: State, ev: terminal.Event) -> bool {
+    let purpose = s.modal.purpose
+    if purpose == Purpose.RecentRepos {
+        if key_matches("down,ctrl+n", ev) {
+            if s.modal.sel + 1 < s.modal.matches.len() { s.modal.sel += 1 }
+            return true
+        }
+        if key_matches("up,ctrl+p", ev) {
+            if s.modal.sel > 0 { s.modal.sel -= 1 }
+            return true
+        }
+        if ev is terminal.Event.Key { code, mods, .. } {
+            if mods == 0 && code >= '1' && code <= '9' {
+                let idx = (code - '1').to_u64()
+                if idx < s.modal.matches.len() {
+                    s.modal.sel = idx
+                    modal_submit(mut s)
+                }
+                return true
+            }
+        }
+        if key_matches("enter", ev) {
+            modal_submit(mut s)
+            return true
+        }
+        return false
+    }
+    if key_matches("down,ctrl+n", ev) {
+        if purpose == Purpose.BookmarkSet {
+            let n = s.modal.sel + 1
+            while n < s.modal.matches.len() {
+                let idx = s.modal.matches[n]
+                let selectable = idx >= s.modal.items.len() || s.modal.items[idx].code == 0
+                if selectable {
+                    s.modal.sel = n
+                    let list_h: u64 = 10
+                    s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+                    break
+                }
+                n += 1
+            }
+            return true
+        }
+        if s.modal.matches.len() > 0 {
+            if purpose == Purpose.Palette {
+                let active = modal_palette_active_count(s)
+                if active > 0 {
+                    if s.modal.sel + 1 >= active { s.modal.sel = 0 } else { s.modal.sel += 1 }
+                }
+            } else {
+                if s.modal.sel + 1 < s.modal.matches.len() { s.modal.sel += 1 }
+            }
+        }
+        if purpose == Purpose.Palette {
+            let list_h = modal_palette_list_height(s)
+            modal_palette_fix_scroll(mut s, list_h)
+        } else if purpose != Purpose.BookmarkSet {
+            let list_h: u64 = 12
+            s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+        }
+        return true
+    }
+    if key_matches("up,ctrl+p", ev) {
+        if purpose == Purpose.BookmarkSet {
+            if s.modal.sel > 0 {
+                let n = s.modal.sel
+                while n > 0 {
+                    n -= 1
+                    let idx = s.modal.matches[n]
+                    let selectable = idx >= s.modal.items.len() || s.modal.items[idx].code == 0
+                    if selectable {
+                        s.modal.sel = n
+                        let list_h: u64 = 10
+                        s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+                        break
+                    }
+                }
+            }
+            return true
+        }
+        if s.modal.matches.len() > 0 {
+            if purpose == Purpose.Palette {
+                let active = modal_palette_active_count(s)
+                if active > 0 {
+                    if s.modal.sel == 0 { s.modal.sel = active - 1 } else { s.modal.sel -= 1 }
+                }
+            } else if s.modal.sel > 0 {
+                s.modal.sel -= 1
+            }
+        }
+        if purpose == Purpose.Palette {
+            let list_h = modal_palette_list_height(s)
+            modal_palette_fix_scroll(mut s, list_h)
+        } else if purpose != Purpose.BookmarkSet {
+            let list_h: u64 = 12
+            s.modal.top = kit_window(s.modal.sel, s.modal.top, s.modal.matches.len(), list_h)
+        }
+        return true
+    }
+    if key_matches("enter", ev) {
+        modal_submit(mut s)
+        return true
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return false }
+    let action = s.modal.input.handle_key(tui.KeyEvent { code, mods, kind })
+    match action {
+        .Submit => {
+            modal_submit(mut s)
+            true
+        }
+        .Cancel => {
+            s.close_modal()
+            true
+        }
+        .Changed => {
+            modal_refilter(mut s)
+            true
+        }
+        .None => true,
+    }
+}
+
+/// Recomputes a `Choose` modal's matching item indices from its filter text, best score first,
+/// and puts the selection back at the top. The command palette keeps its group order instead.
+pub fn modal_refilter(mut s: State) {
+    let query = s.modal.input.text()
+    s.modal.error = ""
+    s.modal.matches.clear()
+    s.modal.sel = 0
+    s.modal.top = 0
+    if s.modal.purpose == Purpose.Palette {
+        let order = modal_palette_match_order(s)
+        let q = query.trim()
+        if q.is_empty() {
+            for idx in order { s.modal.matches.push(idx) }
+            return
+        }
+        for idx in order {
+            if idx < s.modal.items.len() {
+                let score = tui.fuzzy_score(q, s.modal.items[idx].label)
+                if score is .Some(v) { let _ = v; s.modal.matches.push(idx) }
+            }
+        }
+        return
+    }
+    if s.modal.purpose == Purpose.BookmarkSet {
+        let q = query.trim()
+        let items_len = s.modal.items.len()
+        // Bookmarks already on the target revision are shown first and cannot be picked.
+        for i in 0..items_len {
+            if s.modal.items[i].code == 1 { s.modal.matches.push(i) }
+        }
+        let bookmarks = false
+        let exact = false
+        if q.is_empty() {
+            for i in 0..items_len {
+                if s.modal.items[i].code == 0 {
+                    s.modal.matches.push(i)
+                    bookmarks = true
+                }
+            }
+        } else {
+            let ranked = Vec.with_capacity(items_len)
+            for i in 0..items_len {
+                if s.modal.items[i].code != 0 { continue }
+                if s.modal.items[i].label == q { exact = true }
+                let score = tui.fuzzy_score(q, s.modal.items[i].label)
+                if score is .Some(v) { ranked.push((v, i)) }
+            }
+            ranked.sort_by { a, b => b.0.cmp(a.0) }
+            for p in ranked { s.modal.matches.push(p.1) }
+        }
+        let show_create = if q.is_empty() { !bookmarks } else { !exact }
+        if show_create { s.modal.matches.push(items_len) }
+        let first: i64 = -1
+        for p in 0..s.modal.matches.len() {
+            let idx = s.modal.matches[p]
+            let selectable = idx >= items_len || s.modal.items[idx].code == 0
+            if selectable { first = p.to_i64(); break }
+        }
+        s.modal.sel = if first >= 0 { first.to_u64() } else { 0 }
+        return
+    }
+    if query.is_empty() {
+        for i in 0..s.modal.items.len() {
+            s.modal.matches.push(i)
+        }
+        return
+    }
+    let ranked = Vec.with_capacity(s.modal.items.len())
+    for i in 0..s.modal.items.len() {
+        let score = tui.fuzzy_score(query, s.modal.items[i].label)
+        if score is .Some(v) {
+            ranked.push((v, i))
+        }
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    for p in ranked {
+        s.modal.matches.push(p.1)
+    }
+}
