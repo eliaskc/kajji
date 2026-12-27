@@ -304,6 +304,17 @@ test "langs for extensions" {
     assert diff_lang_for_path("a.hpp") == "c"
     assert diff_lang_for_path("a.sql") == "sql"
     assert diff_lang_for_path("a.blood") == "blood"
+    assert diff_lang_for_path("App/View.swift") == "swift"
+    assert diff_lang_for_path("a.kt") == "kotlin"
+    assert diff_lang_for_path("build.gradle.kts") == "kotlin"
+    assert diff_lang_for_path(".github/workflows/ci.yml") == "yaml"
+    assert diff_lang_for_path("Cargo.toml") == "toml"
+    assert diff_lang_for_path("a.m") == "c"
+    assert diff_lang_for_path("main.go") == "generic"
+    // Every name must be one the syntax package knows, or the file would silently stay plain.
+    for path in ["a.swift", "a.kt", "a.yaml", "a.toml", "a.rs", "a.ts", "a.py", "a.sh", "a.json", "a.c", "a.sql", "a.blood", "a.go"] {
+        assert syntax.lang_from_name(diff_lang_for_path(path)) != syntax.Lang.Plain
+    }
     assert diff_lang_for_path("Makefile") == ""
     assert diff_lang_for_path("a.txt") == ""
     assert diff_lang_for_path("dir.rs/README") == ""
