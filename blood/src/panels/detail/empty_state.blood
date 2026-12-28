@@ -98,7 +98,7 @@ priv fn empty_state_row(
     frame: EmptyDots,
     y: u64,
     text: str,
-    text_color: tui.Color,
+    text_color: ui.tokens.PackedColor,
 ) {
     let pal = s.pal.clone()
     let width = frame.width
@@ -136,7 +136,7 @@ priv fn empty_state_row(
                 } else {
                     let ch = if kind == 1 { "+" } else { "−" }
                     let base = if kind == 1 { pal.diff_add_text } else { pal.diff_del_text }
-                    let color = tui.Color.tint(pal.background, base, frame.alphas[y * width + x])
+                    let color = ui.tokens.PackedColor.tint(pal.background, base, frame.alphas[y * width + x])
                     v.span(ch, tui.Style { foreground: color })
                     x += 1
                 }

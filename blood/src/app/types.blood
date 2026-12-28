@@ -1,21 +1,25 @@
 /// Data shared by the jj layer, the parsers and the panels.
 namespace kajji
 
-/// One styled run of a `Text`: bytes `off..off + len` of `Text.s`. An unset color is `tui.Color {}`.
+/// One styled run of a `Text`: bytes `off..off + len` of `Text.s`. An unset color is `ui.tokens.PackedColor.default()`.
 /// `attrs` holds `ui.tokens.ATTR_*` bits.
 @derive(Copy)
 pub struct Span {
     off: u32
     len: u32
-    fg: tui.Color = tui.Color {}
-    bg: tui.Color = tui.Color {}
+    fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     attrs: u16 = 0
+    /// Clicking the span in the terminal opens the `link` of its `Text`.
+    linked: bool = false
 }
 
 /// One line of styled text. `spans` are in order, don't overlap and cover all of `s`.
 pub struct Text {
     s: str = ""
     spans: Vec<Span> = []
+    /// The address that the `linked` spans open.
+    link: str = ""
 }
 
 /// A screen rectangle in cells.

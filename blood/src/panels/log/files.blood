@@ -47,7 +47,7 @@ priv fn log_status_char(st: FileStatus) -> str {
     }
 }
 
-priv fn log_status_color(st: FileStatus, pal: Palette) -> tui.Color {
+priv fn log_status_color(st: FileStatus, pal: Palette) -> ui.tokens.PackedColor {
     match st {
         .Added => pal.success,
         .Modified => pal.warning,
@@ -254,7 +254,7 @@ priv fn log_draw_file_row(
     let bg = if selected {
         if focused { pal.selection_background } else { pal.background_element }
     } else {
-        tui.Color {}
+        ui.tokens.PackedColor.default()
     }
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: bg }) { mut v =>
         v.rich(tui.TextOptions { width: .Fill, background: bg }) { mut v =>

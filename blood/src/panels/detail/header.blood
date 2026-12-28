@@ -134,7 +134,7 @@ priv fn detail_draw_description_body(mut v: tui.View<Msg>, s: State, row: Detail
     })
 }
 
-fn detail_status_color(pal: Palette, status: FileStatus) -> tui.Color {
+fn detail_status_color(pal: Palette, status: FileStatus) -> ui.tokens.PackedColor {
     match status {
         .Added => pal.success,
         .Deleted => pal.error,

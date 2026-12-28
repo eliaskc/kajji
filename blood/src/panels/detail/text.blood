@@ -10,7 +10,7 @@ priv fn detail_text_new() -> DetailText {
     DetailText { s: "", spans: [] }
 }
 
-priv fn detail_text_push(mut b: DetailText, text: str, fg: tui.Color, bg: tui.Color, attrs: u16) {
+priv fn detail_text_push(mut b: DetailText, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, attrs: u16) {
     if text.is_empty() { return }
     let off = b.s.len().to_u32()
     let len = text.len().to_u32()

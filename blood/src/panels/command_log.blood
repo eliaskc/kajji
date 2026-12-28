@@ -62,7 +62,7 @@ pub fn command_log_line(e: CmdEntry, pal: Palette, now_ms: u64) -> Text {
                 // Ease out: most of the change happens early.
                 let left = command_log_fade_ms - t
                 let keep = left * left * left * 255 / (command_log_fade_ms * command_log_fade_ms * command_log_fade_ms)
-                color = tui.Color.tint(pal.text_muted, pal.status_bar_key, keep.to_u8())
+                color = ui.tokens.PackedColor.tint(pal.text_muted, pal.status_bar_key, keep.to_u8())
             }
         }
         let len = line.len().to_u32()
@@ -82,7 +82,7 @@ pub fn command_log_line(e: CmdEntry, pal: Palette, now_ms: u64) -> Text {
         let d = if k > phase { k - phase } else { phase - k }
         let wrapped = std.num.min<u64>(d, count - d)
         let alpha: u64 = if wrapped * 28 >= 85 { 38 } else { (100 - wrapped * 28) * 255 / 100 }
-        spans.push(Span { off: from.to_u32(), len: (to - from).to_u32(), fg: tui.Color.tint(pal.text_muted, pal.status_bar_key, alpha.to_u8()) })
+        spans.push(Span { off: from.to_u32(), len: (to - from).to_u32(), fg: ui.tokens.PackedColor.tint(pal.text_muted, pal.status_bar_key, alpha.to_u8()) })
     }
     Text { s: line, spans }
 }

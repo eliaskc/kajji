@@ -452,7 +452,7 @@ test "github PR query mirrors the TS GraphQL query and sorts heads" {
     assert q.starts_with("query PullRequestsByHead($$owner: String!, $$name: String!)")
     assert q.contains("h0: ref(qualifiedName: \"refs/heads/feature/greeting\")")
     assert q.contains("p0: pullRequests(first: 20, states: OPEN, headRefName: \"feature/greeting\")")
-    assert q.contains("nodes { number headRefName baseRefName state merged updatedAt createdAt }")
+    assert q.contains("nodes { number url headRefName baseRefName state merged updatedAt createdAt }")
     let qq = github_prs_query(["a\"b"])
     assert qq.contains("\"a\\\"b\"")
 }
@@ -471,6 +471,35 @@ test "github PR marker is #N in the row content colour" {
     let deleted = Bookmark { name: "feature", change_id: "" }
     let gone = bookmarks_row_text_with_prs(deleted, pal, [deleted.clone()], false, prs)
     assert gone.s == "feature –deleted "
+}
+
+test "the PR marker links to the pull request, also when the row is cut or scrolled" {
+    let node = "{\"number\":42,\"url\":\"https://github.com/acme/repo/pull/42\",\"headRefName\":\"feature\",\"state\":\"OPEN\"}"
+    let prs = github_parse_prs(true, "{\"data\":{\"repository\":{\"h0\":{\"nodes\":[${node}]}}}}")
+    assert prs.len() == 1 && prs[0].url == "https://github.com/acme/repo/pull/42"
+    let bm = Bookmark { name: "feature", change_id: "abc", change_short: "abc", description: "work" }
+    let row = bookmarks_row_text_with_prs(bm, Palette.dark(), [bm.clone()], false, prs)
+    assert github_test_linked(row) == "#42"
+    assert row.link == "https://github.com/acme/repo/pull/42"
+    let cut = kit_text_clip(row, 10)
+    assert github_test_linked(cut) == "#4" && cut.link == row.link
+    let scrolled = kit_text_scrolled(row, 0, 3)
+    assert github_test_linked(scrolled) == "#42" && scrolled.link == row.link
+
+    let unknown: Vec<GithubPr> = [GithubPr { branch: "feature", number: 42 }]
+    assert github_test_linked(bookmarks_row_text_with_prs(bm, Palette.dark(), [bm.clone()], false, unknown)).is_empty()
+}
+
+/// The text of the linked spans of `t`.
+priv fn github_test_linked(t: Text) -> str {
+    let out = ""
+    for sp in t.spans {
+        if sp.linked {
+            let part: view str = t.s[sp.off.to_u64()..(sp.off + sp.len).to_u64()]
+            out.push(part)
+        }
+    }
+    out
 }
 
 test "github PR refresh enqueues the remote, repo and GraphQL commands" {

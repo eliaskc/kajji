@@ -43,7 +43,7 @@ priv fn modal_field_options(pal: Palette, height: u16) -> tui.TextInputOptions {
 
 /// The same field options with an explicit placeholder color, for the OpenTUI default
 /// placeholder grey the Describe modal's plain textarea inherits.
-priv fn modal_field_options_ph(pal: Palette, height: u16, placeholder_color: tui.Color) -> tui.TextInputOptions {
+priv fn modal_field_options_ph(pal: Palette, height: u16, placeholder_color: ui.tokens.PackedColor) -> tui.TextInputOptions {
     tui.TextInputOptions {
         width: .Fill,
         height: .fixed(height),
@@ -76,7 +76,7 @@ priv fn modal_draw_input(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
     if purpose == Purpose.Describe {
         let w = modal_width(cols, 90, 64)
         let hints: Vec<Hint> = [hint("tab", "next field"), hint("enter", "save")]
-        let placeholder = tui.Color.hex(0x666666)
+        let placeholder = ui.tokens.PackedColor.hex(0x666666)
         let subject_opts = modal_field_options_ph(pal, 1, placeholder)
         let body_opts = modal_field_options_ph(pal, 8, placeholder)
         let count = s.modal.input.text().len()

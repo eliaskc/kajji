@@ -94,7 +94,7 @@ priv fn bookmarks_empty_text(s: State) -> str {
     }
 }
 
-priv fn bookmarks_append(mut t: Text, piece: str, fg: tui.Color) {
+priv fn bookmarks_append(mut t: Text, piece: str, fg: ui.tokens.PackedColor) {
     if piece.is_empty() { return }
     let off = t.s.len().to_u32()
     t.s.push(piece)
@@ -103,14 +103,14 @@ priv fn bookmarks_append(mut t: Text, piece: str, fg: tui.Color) {
 
 /// Appends `parsed` to `t`, giving spans without a color `fallback`. Returns the color of the
 /// last span, for markers that follow the name.
-priv fn bookmarks_append_parsed(mut t: Text, parsed: Text, fallback: tui.Color) -> tui.Color {
+priv fn bookmarks_append_parsed(mut t: Text, parsed: Text, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
     let base = t.s.len().to_u32()
     let last_fg = fallback
     t.s.push(parsed.s)
     for sp in parsed.spans {
         let fg = if sp.fg.is_default() { fallback } else { sp.fg }
         last_fg = fg
-        t.spans.push(Span { off: base + sp.off, len: sp.len, fg, bg: sp.bg, attrs: sp.attrs })
+        t.spans.push(Span { off: base + sp.off, len: sp.len, fg, bg: sp.bg, attrs: sp.attrs, linked: sp.linked })
     }
     last_fg
 }
@@ -137,6 +137,7 @@ priv fn bookmarks_row_text_with_prs(b: Bookmark, pal: Palette, all: Vec<Bookmark
     if github_pr_marker(prs, b.name, active, pal) is .Some(marker) {
         bookmarks_append(mut t, " ", pal.text_muted)
         let _ = bookmarks_append_parsed(mut t, marker, plain_fg)
+        t.link = marker.link.clone()
     }
     bookmarks_append(mut t, " ", pal.text_muted)
     if !b.change_display.is_empty() {
