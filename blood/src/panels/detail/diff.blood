@@ -1,7 +1,7 @@
 /// The rows of the diff itself, unified and split.
 namespace kajji
 
-priv fn detail_line_bg(pal: Palette, kind: LineKind) -> tui.Color {
+priv fn detail_line_bg(pal: Palette, kind: LineKind) -> ui.tokens.PackedColor {
     match kind {
         .Add => pal.diff_add_background,
         .Del => pal.diff_del_background,
@@ -9,7 +9,7 @@ priv fn detail_line_bg(pal: Palette, kind: LineKind) -> tui.Color {
     }
 }
 
-priv fn detail_line_emph_bg(pal: Palette, kind: LineKind) -> tui.Color {
+priv fn detail_line_emph_bg(pal: Palette, kind: LineKind) -> ui.tokens.PackedColor {
     match kind {
         .Del => pal.diff_del_emphasis,
         _ => pal.diff_add_emphasis,
@@ -24,7 +24,7 @@ priv fn detail_line_bar_char(kind: LineKind) -> str {
     }
 }
 
-priv fn detail_line_bar_color(pal: Palette, kind: LineKind) -> tui.Color {
+priv fn detail_line_bar_color(pal: Palette, kind: LineKind) -> ui.tokens.PackedColor {
     match kind {
         .Add => pal.diff_add_text,
         .Del => pal.diff_del_text,
@@ -32,7 +32,7 @@ priv fn detail_line_bar_color(pal: Palette, kind: LineKind) -> tui.Color {
     }
 }
 
-priv fn detail_line_num_color(pal: Palette, kind: LineKind) -> tui.Color {
+priv fn detail_line_num_color(pal: Palette, kind: LineKind) -> ui.tokens.PackedColor {
     match kind {
         .Add => pal.diff_add_text,
         .Del => pal.diff_del_text,
@@ -168,7 +168,7 @@ priv fn detail_draw_binary_row(mut v: tui.View<Msg>, s: State, row: DetailRow, w
     } else {
         ""
     }
-    let color: tui.Color = if idx == 3 { s.pal.brand } else if idx == 4 { s.pal.text } else if idx == 5 { s.pal.text_muted } else { s.pal.text }
+    let color: ui.tokens.PackedColor = if idx == 3 { s.pal.brand } else if idx == 4 { s.pal.text } else if idx == 5 { s.pal.text_muted } else { s.pal.text }
     // The TS card centers within maxHeaderWidth + 4 columns, one wider than our content width.
     let center_w = width + 1
     let tw = text.str_width()

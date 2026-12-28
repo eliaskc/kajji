@@ -1,8 +1,8 @@
 namespace kajji
 
 test "a row scrolled sideways keeps its gutter and its colors" {
-    let red = tui.Color.hex(0xff0000)
-    let blue = tui.Color.hex(0x0000ff)
+    let red = ui.tokens.PackedColor.hex(0xff0000)
+    let blue = ui.tokens.PackedColor.hex(0x0000ff)
     let t = Text { s: "│ ○ abcdefgh", spans: [Span { off: 0, len: 8, fg: red }, Span { off: 8, len: 8, fg: blue }] }
     // "│ ○ " is 4 cells but 8 bytes.
     let out = kit_text_scrolled(t, 4, 3)

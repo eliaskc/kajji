@@ -9,6 +9,8 @@ pub struct GithubPr {
     /// The branch name (`headRefName`), the key `github_prs` is looked up by.
     branch: str = ""
     number: u64 = 0
+    /// The page of the pull request, which its `#N` marker links to.
+    url: str = ""
     state: str = ""
     base: str = ""
     merged: bool = false
@@ -41,8 +43,8 @@ pub fn github_prs_query(heads: Vec<str>) -> str {
     let body = ""
     for i in 0..heads.len() {
         let head = github_pr_quote(heads[i])
-        body.push("    h${i}: ref(qualifiedName: ${github_pr_quote("refs/heads/${heads[i]}")}) { associatedPullRequests(first: 20, states: OPEN) { nodes { number headRefName baseRefName state merged updatedAt createdAt } } }\n")
-        body.push("    p${i}: pullRequests(first: 20, states: OPEN, headRefName: ${head}) { nodes { number headRefName baseRefName state merged updatedAt createdAt } }\n")
+        body.push("    h${i}: ref(qualifiedName: ${github_pr_quote("refs/heads/${heads[i]}")}) { associatedPullRequests(first: 20, states: OPEN) { nodes { number url headRefName baseRefName state merged updatedAt createdAt } } }\n")
+        body.push("    p${i}: pullRequests(first: 20, states: OPEN, headRefName: ${head}) { nodes { number url headRefName baseRefName state merged updatedAt createdAt } }\n")
     }
     let query = "query PullRequestsByHead($$owner: String!, $$name: String!) {\n"
     query.push("  repository(owner: $$owner, name: $$name) {\n")
@@ -115,6 +117,10 @@ priv fn github_pr_parse_node(node: std.json.Value, mut out: Vec<GithubPr>) {
             state = s.clone()
         }
     }
+    let url: str = ""
+    if github_pr_json_get(node, "url") is .Some(lv) {
+        if lv.as_str() is .Some(s) { url = s.clone() }
+    }
     let base: str = ""
     if github_pr_json_get(node, "baseRefName") is .Some(bv) {
         if bv.as_str() is .Some(s) { base = s.clone() }
@@ -134,6 +140,7 @@ priv fn github_pr_parse_node(node: std.json.Value, mut out: Vec<GithubPr>) {
     let pr = GithubPr {
         branch: head,
         number,
+        url,
         state,
         base,
         merged,
@@ -199,13 +206,14 @@ pub fn github_pr_number(prs: Vec<GithubPr>, branch: str) -> Option<u64> {
 }
 
 /// The `#N` marker the bookmarks row shows right after the bookmark name, in the same colour
-/// as the row's content: `selection_text` when selected, else `text_muted`.
+/// as the row's content: `selection_text` when selected, else `text_muted`. It links to the
+/// pull request when its address is known.
 pub fn github_pr_marker(prs: Vec<GithubPr>, branch: str, active: bool, pal: Palette) -> Option<Text> {
-    let .Some(number) = github_pr_number(prs, branch) else { return .None }
-    let text = "#${number}"
+    let .Some(pr) = github_pr_for_branch(prs, branch) else { return .None }
+    let text = "#${pr.number}"
     let fg = if active { pal.selection_text } else { pal.text_muted }
-    let t = Text { s: text.clone() }
-    t.spans.push(Span { off: 0, len: text.len().to_u32(), fg })
+    let t = Text { s: text.clone(), link: pr.url.clone() }
+    t.spans.push(Span { off: 0, len: text.len().to_u32(), fg, linked: !pr.url.is_empty() })
     .Some(t)
 }
 

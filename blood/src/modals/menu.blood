@@ -2,7 +2,7 @@
 namespace kajji
 
 /// Draws a menu row's left command text, split into the muted command name and its argument.
-priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, pal: Palette, bg: tui.Color) {
+priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, pal: Palette, bg: ui.tokens.PackedColor) {
     let prefix = ""
     let suffix = ""
     if purpose == Purpose.NewMenu {

@@ -381,7 +381,7 @@ priv fn recovery_error_text(
     mut v: tui.View<Msg>,
     pal: Palette,
     text: str,
-    fg: tui.Color,
+    fg: ui.tokens.PackedColor,
     wrap: bool,
 ) {
     v.text_untrusted(text, tui.TextOptions {

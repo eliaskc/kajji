@@ -77,18 +77,18 @@ priv fn log_short_rev(rev: str) -> str {
     part.clone()
 }
 
-priv fn log_marked_bg(pal: Palette, focused: bool) -> tui.Color {
+priv fn log_marked_bg(pal: Palette, focused: bool) -> ui.tokens.PackedColor {
     let alpha: u8 = if focused { 115u8 } else { 58u8 }
-    tui.Color.tint(pal.background, pal.selection_background, alpha)
+    ui.tokens.PackedColor.tint(pal.background, pal.selection_background, alpha)
 }
 
-priv fn log_marked_sel_bg(pal: Palette, focused: bool) -> tui.Color {
+priv fn log_marked_sel_bg(pal: Palette, focused: bool) -> ui.tokens.PackedColor {
     let base = if focused {
         pal.selection_background
     } else {
-        tui.Color.tint(pal.background, pal.selection_background, 128u8)
+        ui.tokens.PackedColor.tint(pal.background, pal.selection_background, 128u8)
     }
-    tui.Color.tint(base, pal.text, 38u8)
+    ui.tokens.PackedColor.tint(base, pal.text, 38u8)
 }
 
 priv fn log_rev_options(pal: Palette, focused: bool, selected: bool, marked: bool) -> tui.TextOptions {

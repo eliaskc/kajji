@@ -64,13 +64,13 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
 
     v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
         v.text(mode_text, tui.TextOptions { foreground: s.pal.text_muted })
-        kit_hints(mut v, s.pal, hints, tui.Color {})
+        kit_hints(mut v, s.pal, hints, ui.tokens.PackedColor.default())
         v.spacer(.Fill, .fixed(1))
         if !s.notice.is_empty() {
             v.text_untrusted(s.notice, tui.TextOptions { foreground: if s.notice_error { s.pal.error } else { s.pal.highlight } })
             v.text("  ")
         }
-        kit_hints(mut v, s.pal, globals, tui.Color {})
+        kit_hints(mut v, s.pal, globals, ui.tokens.PackedColor.default())
         v.text("  v${s.version} ", tui.TextOptions { foreground: s.pal.text_muted })
     }
 }

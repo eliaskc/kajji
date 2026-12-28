@@ -6,7 +6,7 @@ test "ansi plain text is one unstyled span" {
     assert t.spans.len() == 1
     assert t.spans[0].off == 0
     assert t.spans[0].len == 11
-    assert t.spans[0].fg == tui.Color {}
+    assert t.spans[0].fg == ui.tokens.PackedColor.default()
     assert t.spans[0].attrs == 0
     assert ansi_strip("hello world") == "hello world"
 }
@@ -30,7 +30,7 @@ test "ansi parses bold and color then reset" {
     assert t.spans[0].fg == ansi_color(2)
     assert t.spans[1].off == 1
     assert t.spans[1].len == 5
-    assert t.spans[1].fg == tui.Color {}
+    assert t.spans[1].fg == ui.tokens.PackedColor.default()
     assert t.spans[1].attrs == 0
 }
 
@@ -38,11 +38,11 @@ test "ansi parses 256 colors and truecolor backgrounds" {
     let t = ansi_parse("\u{1b}[38;5;196mx\u{1b}[48;5;21my\u{1b}[38;2;1;2;3mz\u{1b}[48;2;4;5;6mw")
     assert t.s == "xyzw"
     assert t.spans.len() == 4
-    assert t.spans[0].fg == tui.Color.palette(196)
-    assert t.spans[1].bg == tui.Color.palette(21)
-    assert t.spans[2].fg == tui.Color.rgb(1, 2, 3)
-    assert t.spans[3].bg == tui.Color.rgb(4, 5, 6)
-    assert t.spans[3].fg == tui.Color.rgb(1, 2, 3)
+    assert t.spans[0].fg == ui.tokens.PackedColor.palette(196)
+    assert t.spans[1].bg == ui.tokens.PackedColor.palette(21)
+    assert t.spans[2].fg == ui.tokens.PackedColor.rgb(1, 2, 3)
+    assert t.spans[3].bg == ui.tokens.PackedColor.rgb(4, 5, 6)
+    assert t.spans[3].fg == ui.tokens.PackedColor.rgb(1, 2, 3)
 }
 
 test "ansi keeps text after reset and covers the whole string" {

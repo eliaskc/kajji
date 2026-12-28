@@ -144,13 +144,13 @@ test "bookmarks panel shows empty states" {
     assert app2.contains("No matching bookmarks")
 }
 
-priv fn bookmarks_test_fg(t: Text, needle: str) -> tui.Color {
+priv fn bookmarks_test_fg(t: Text, needle: str) -> ui.tokens.PackedColor {
     let pos = t.s.find(needle) ?? 0
     for sp in t.spans {
         let a = sp.off.to_u64()
         if pos >= a && pos < a + sp.len.to_u64() { return sp.fg }
     }
-    tui.Color {}
+    ui.tokens.PackedColor.default()
 }
 
 test "bookmarks remote and deleted views filter like the TypeScript panel" {

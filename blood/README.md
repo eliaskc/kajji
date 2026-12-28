@@ -8,7 +8,7 @@ Install Blood (see its repository), then:
 
 ```sh
 cd blood
-blood toolchain install 0.0.25   # once; the version is pinned in package.blood
+blood toolchain install 0.0.26   # once; the version is pinned in package.blood
 blood build -o kajji
 ./kajji                          # in a jj repository, or anywhere for the start screen
 ./kajji PATH_TO_REPO
@@ -18,7 +18,7 @@ It reads the same config file and recent-repositories file as the TypeScript app
 
 ## What it has, and what it lacks
 
-It covers the panels, the jj commands, the modals, the files view, both diff engines (line diff and Difftastic), pull request numbers with open and create, the start, recovery and what's-new screens, reloading when the repository changes, and the `changes`, `comment` and `uninstall` subcommands.
+It covers the panels, the jj commands, the modals, the files view, both diff engines (line diff and Difftastic), pull request numbers (links in terminals that support them) with open and create, the start, recovery and what's-new screens, reloading when the repository changes, and the `changes`, `comment` and `uninstall` subcommands.
 
 Not there, compared with the TypeScript app:
 

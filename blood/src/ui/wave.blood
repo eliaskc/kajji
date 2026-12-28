@@ -8,7 +8,7 @@ pub const start_screen_tick_ns: u64 = 66_666_667
 
 /// Whether the palette's background is light, so the wave uses the light-mode peak opacity.
 pub fn start_screen_light(pal: Palette) -> bool {
-    let raw = tui.Color.raw(pal.background)
+    let raw = ui.tokens.PackedColor.raw(pal.background)
     if (raw >> 24) != ui.tokens.COLOR_TAG_RGB { return false }
     let r = (raw >> 16) & 255u32
     let g = (raw >> 8) & 255u32
@@ -71,22 +71,22 @@ pub fn start_screen_wave_intensity(x: u64, y: u64, cols: u64, rows: u64, time_ms
 pub fn start_screen_wave_color_peak(
     pal: Palette,
     intensity: f64,
-    peak: tui.Color,
+    peak: ui.tokens.PackedColor,
     opacity: f64,
-) -> tui.Color {
+) -> ui.tokens.PackedColor {
     let alpha = std.f64.to_u8(
         std.f64.round(std.f64.clamp(intensity * opacity, 0.0, 1.0) * 255.0),
     )
-    tui.Color.tint(pal.background, peak, alpha)
+    ui.tokens.PackedColor.tint(pal.background, peak, alpha)
 }
 
 /// The background color of a wave cell with the given intensity, blended toward the brand peak.
-pub fn start_screen_wave_color(pal: Palette, intensity: f64) -> tui.Color {
+pub fn start_screen_wave_color(pal: Palette, intensity: f64) -> ui.tokens.PackedColor {
     let opacity = if start_screen_light(pal) { 0.85 } else { 0.5 }
     let alpha = std.f64.to_u8(
         std.f64.round(std.f64.clamp(intensity * opacity, 0.0, 1.0) * 255.0),
     )
-    tui.Color.tint(pal.background, pal.brand, alpha)
+    ui.tokens.PackedColor.tint(pal.background, pal.brand, alpha)
 }
 
 /// In monochrome terminals (`NO_COLOR`), colors are gone, so the wave shows its brightness
@@ -105,11 +105,11 @@ pub fn wave_draw(
     cols: u64,
     rows: u64,
     time_ms: u64,
-    peak: tui.Color,
+    peak: ui.tokens.PackedColor,
     opacity: f64,
     mut v: tui.View<Msg>,
 ) {
-    let mono = v.color_depth() is terminal.ColorDepth.Mono
+    let mono = v.color_depth() is std.sys.ColorDepth.Mono
     for y in 0..rows {
         v.rich(tui.TextOptions {
             width: .Fill,
@@ -148,7 +148,7 @@ pub fn wave_screen(
     cols: u64,
     rows: u64,
     time_ms: u64,
-    peak: tui.Color,
+    peak: ui.tokens.PackedColor,
     opacity: f64,
     key: str,
     width: u16,
@@ -214,7 +214,7 @@ pub fn wave_fit(text: str, max_cells: u64) -> str {
 }
 
 /// Draws untrusted text as one row on the panel background.
-pub fn wave_text_row(mut v: tui.View<Msg>, text: str, pal: Palette, fg: tui.Color) {
+pub fn wave_text_row(mut v: tui.View<Msg>, text: str, pal: Palette, fg: ui.tokens.PackedColor) {
     v.text_untrusted(text, tui.TextOptions {
         width: .Fill,
         foreground: fg,

@@ -8,7 +8,7 @@ pub fn text_plain(s: str) -> Text {
 }
 
 /// A `Text` in one color.
-pub fn text_colored(s: str, fg: tui.Color) -> Text {
+pub fn text_colored(s: str, fg: ui.tokens.PackedColor) -> Text {
     Text { s: s.clone(), spans: [Span { off: 0, len: s.len().to_u32(), fg }] }
 }
 
@@ -53,7 +53,12 @@ pub fn kit_text_row(mut v: tui.View<Msg>, t: Text, options: tui.TextOptions = tu
             let to = from + sp.len.to_u64()
             if to <= t.s.len() && from < to {
                 let part: view str = t.s[from..to]
-                v.span(part, tui.Style { foreground: sp.fg, background: sp.bg, attributes: sp.attrs })
+                let style = tui.Style { foreground: sp.fg, background: sp.bg, attributes: sp.attrs }
+                if sp.linked {
+                    v.link_span(part, t.link, style)
+                } else {
+                    v.span(part, style)
+                }
             }
         }
     }
@@ -93,10 +98,10 @@ pub fn kit_text_clip(t: Text, width: u64) -> Text {
         let to = from + sp.len.to_u64()
         let end = if to > cut { cut } else { to }
         if end > from {
-            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs, linked: sp.linked })
         }
     }
-    Text { s: text, spans }
+    Text { s: text, spans, link: t.link.clone() }
 }
 
 /// `t` scrolled sideways: its first `keep` cells stay, the next `skip` cells are left out.
@@ -117,14 +122,14 @@ pub fn kit_text_scrolled(t: Text, keep: u64, skip: u64) -> Text {
         // The part before the gap, then the part after it, moved left.
         if from < a {
             let end = if to > a { a } else { to }
-            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            spans.push(Span { off: sp.off, len: (end - from).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs, linked: sp.linked })
         }
         if to > b {
             let start = if from > b { from } else { b }
-            spans.push(Span { off: (start - cut).to_u32(), len: (to - start).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs })
+            spans.push(Span { off: (start - cut).to_u32(), len: (to - start).to_u32(), fg: sp.fg, bg: sp.bg, attrs: sp.attrs, linked: sp.linked })
         }
     }
-    Text { s: text, spans }
+    Text { s: text, spans, link: t.link.clone() }
 }
 
 /// A sideways scroll position moved by one wheel step, kept within what the widest row needs:
@@ -158,7 +163,7 @@ pub fn kit_row_options(pal: Palette, selected: bool) -> tui.TextOptions {
 /// The title row of a panel: its hotkey, its tabs (one name for a panel without tabs) and an
 /// optional note at the right edge. A focused panel has the brand color behind its title.
 pub fn kit_title(mut v: tui.View<Msg>, pal: Palette, hotkey: str, tabs: Vec<str>, active: u64, focused: bool, right: str) {
-    let bg = if focused { pal.title_bar_focused } else { tui.Color {} }
+    let bg = if focused { pal.title_bar_focused } else { ui.tokens.PackedColor.default() }
     let fg = if focused { pal.title_text_focused } else { pal.text_muted }
     let dim = if focused { pal.title_text_muted } else { pal.text_muted }
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: bg }) { mut v =>
@@ -246,7 +251,7 @@ pub fn hint(key: str, label: str) -> Hint {
 }
 
 /// A row of key hints: "y confirm • n cancel". Modals and the status bar both use it.
-pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color) {
+pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: ui.tokens.PackedColor) {
     v.rich(tui.TextOptions { foreground: pal.text_muted, background }) { mut v =>
         for i in 0..hints.len() {
             if i > 0 { v.span(" • ") }
@@ -260,7 +265,7 @@ pub fn kit_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, backgroun
 /// Centred, grouped key hints for a modal: hints with the same label share one entry, with
 /// their keys joined by " / ", like the TypeScript DialogHints. `inner_w` is the width of the
 /// modal's content area; odd spare cells go to the left, matching the TypeScript app.
-pub fn kit_modal_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: tui.Color, inner_w: u16) {
+pub fn kit_modal_hints(mut v: tui.View<Msg>, pal: Palette, hints: Vec<Hint>, background: ui.tokens.PackedColor, inner_w: u16) {
     let labels: Vec<str> = []
     let keys: Vec<str> = []
     for i in 0..hints.len() {

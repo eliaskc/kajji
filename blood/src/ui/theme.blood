@@ -3,42 +3,42 @@ namespace kajji
 
 pub struct Palette {
     /// kajji's own color: focused titles, status bar keys.
-    brand: tui.Color
+    brand: ui.tokens.PackedColor
     /// Secondary highlight, for example author names.
-    accent: tui.Color
-    background: tui.Color
-    background_secondary: tui.Color
+    accent: ui.tokens.PackedColor
+    background: ui.tokens.PackedColor
+    background_secondary: ui.tokens.PackedColor
     /// Dividers and the surface of modals.
-    background_element: tui.Color
-    text: tui.Color
-    text_muted: tui.Color
-    border: tui.Color
-    selection_background: tui.Color
-    selection_text: tui.Color
-    success: tui.Color
+    background_element: ui.tokens.PackedColor
+    text: ui.tokens.PackedColor
+    text_muted: ui.tokens.PackedColor
+    border: ui.tokens.PackedColor
+    selection_background: ui.tokens.PackedColor
+    selection_text: ui.tokens.PackedColor
+    success: ui.tokens.PackedColor
     /// Warnings only. Use `highlight` for actions.
-    warning: tui.Color
-    error: tui.Color
-    info: tui.Color
+    warning: ui.tokens.PackedColor
+    error: ui.tokens.PackedColor
+    info: ui.tokens.PackedColor
     /// Highlights actions in status messages and dialogs.
-    highlight: tui.Color
-    title_bar_focused: tui.Color
-    title_text_focused: tui.Color
-    title_text_muted: tui.Color
-    status_bar_key: tui.Color
-    scrollbar_track: tui.Color
-    scrollbar_thumb: tui.Color
-    diff_add_background: tui.Color
-    diff_del_background: tui.Color
-    diff_add_emphasis: tui.Color
-    diff_del_emphasis: tui.Color
-    diff_add_text: tui.Color
-    diff_del_text: tui.Color
-    diff_line_number: tui.Color
+    highlight: ui.tokens.PackedColor
+    title_bar_focused: ui.tokens.PackedColor
+    title_text_focused: ui.tokens.PackedColor
+    title_text_muted: ui.tokens.PackedColor
+    status_bar_key: ui.tokens.PackedColor
+    scrollbar_track: ui.tokens.PackedColor
+    scrollbar_thumb: ui.tokens.PackedColor
+    diff_add_background: ui.tokens.PackedColor
+    diff_del_background: ui.tokens.PackedColor
+    diff_add_emphasis: ui.tokens.PackedColor
+    diff_del_emphasis: ui.tokens.PackedColor
+    diff_add_text: ui.tokens.PackedColor
+    diff_del_text: ui.tokens.PackedColor
+    diff_line_number: ui.tokens.PackedColor
     /// The `│` between the line number gutter and the text.
-    diff_separator: tui.Color
+    diff_separator: ui.tokens.PackedColor
     /// The hatched `╱` pattern of hunk gaps and missing split sides.
-    diff_gap_pattern: tui.Color
+    diff_gap_pattern: ui.tokens.PackedColor
 }
 
 /// Picks the palette for the configured theme mode. `System` starts dark until the terminal
@@ -65,9 +65,9 @@ pub fn Palette.resolve(mode: ConfigThemeMode, term_light: bool, term_bg: Option<
     // A mode forced against the terminal's own (dark colors on a light terminal) keeps the
     // palette's background, or the text would not be readable.
     if term_bg is .Some(bg) && light == term_light {
-        pal.background = tui.Color.hex(bg)
-        pal.background_secondary = tui.Color.hex(theme_shift(bg, 10, light))
-        pal.background_element = tui.Color.hex(theme_shift(bg, 20, light))
+        pal.background = ui.tokens.PackedColor.hex(bg)
+        pal.background_secondary = ui.tokens.PackedColor.hex(theme_shift(bg, 10, light))
+        pal.background_element = ui.tokens.PackedColor.hex(theme_shift(bg, 20, light))
         if !light { pal.title_text_focused = pal.background }
     }
     pal
@@ -87,70 +87,70 @@ pub fn theme_shift(rgb: u32, amount: u32, light: bool) -> u32 {
 
 pub fn Palette.dark() -> Palette {
     Palette {
-        brand: tui.Color.hex(0x7FD962),
-        accent: tui.Color.hex(0x56b6c2),
-        background: tui.Color.hex(0x0a0a0a),
-        background_secondary: tui.Color.hex(0x141414),
-        background_element: tui.Color.hex(0x1e1e1e),
-        text: tui.Color.hex(0xbfbdb6),
-        text_muted: tui.Color.hex(0x808080),
-        border: tui.Color.hex(0xbfbdb6),
-        selection_background: tui.Color.hex(0x323264),
-        selection_text: tui.Color.hex(0xeeeeee),
-        success: tui.Color.hex(0x7FD962),
-        warning: tui.Color.hex(0xf0a35e),
-        error: tui.Color.hex(0xe06c75),
-        info: tui.Color.hex(0x56b6c2),
-        highlight: tui.Color.hex(0xe5c07b),
-        title_bar_focused: tui.Color.hex(0x7FD962),
-        title_text_focused: tui.Color.hex(0x0a0a0a),
-        title_text_muted: tui.Color.hex(0x2a5a20),
-        status_bar_key: tui.Color.hex(0x7FD962),
-        scrollbar_track: tui.Color.hex(0x303030),
-        scrollbar_thumb: tui.Color.hex(0x606060),
-        diff_add_background: tui.Color.hex(0x0d2818),
-        diff_del_background: tui.Color.hex(0x2d1215),
-        diff_add_emphasis: tui.Color.hex(0x1a5a2a),
-        diff_del_emphasis: tui.Color.hex(0x5a1a1a),
-        diff_add_text: tui.Color.hex(0x3fb950),
-        diff_del_text: tui.Color.hex(0xf85149),
-        diff_line_number: tui.Color.hex(0x6e7681),
-        diff_separator: tui.Color.hex(0x30363d),
-        diff_gap_pattern: tui.Color.hex(0x2a2a2a),
+        brand: ui.tokens.PackedColor.hex(0x7FD962),
+        accent: ui.tokens.PackedColor.hex(0x56b6c2),
+        background: ui.tokens.PackedColor.hex(0x0a0a0a),
+        background_secondary: ui.tokens.PackedColor.hex(0x141414),
+        background_element: ui.tokens.PackedColor.hex(0x1e1e1e),
+        text: ui.tokens.PackedColor.hex(0xbfbdb6),
+        text_muted: ui.tokens.PackedColor.hex(0x808080),
+        border: ui.tokens.PackedColor.hex(0xbfbdb6),
+        selection_background: ui.tokens.PackedColor.hex(0x323264),
+        selection_text: ui.tokens.PackedColor.hex(0xeeeeee),
+        success: ui.tokens.PackedColor.hex(0x7FD962),
+        warning: ui.tokens.PackedColor.hex(0xf0a35e),
+        error: ui.tokens.PackedColor.hex(0xe06c75),
+        info: ui.tokens.PackedColor.hex(0x56b6c2),
+        highlight: ui.tokens.PackedColor.hex(0xe5c07b),
+        title_bar_focused: ui.tokens.PackedColor.hex(0x7FD962),
+        title_text_focused: ui.tokens.PackedColor.hex(0x0a0a0a),
+        title_text_muted: ui.tokens.PackedColor.hex(0x2a5a20),
+        status_bar_key: ui.tokens.PackedColor.hex(0x7FD962),
+        scrollbar_track: ui.tokens.PackedColor.hex(0x303030),
+        scrollbar_thumb: ui.tokens.PackedColor.hex(0x606060),
+        diff_add_background: ui.tokens.PackedColor.hex(0x0d2818),
+        diff_del_background: ui.tokens.PackedColor.hex(0x2d1215),
+        diff_add_emphasis: ui.tokens.PackedColor.hex(0x1a5a2a),
+        diff_del_emphasis: ui.tokens.PackedColor.hex(0x5a1a1a),
+        diff_add_text: ui.tokens.PackedColor.hex(0x3fb950),
+        diff_del_text: ui.tokens.PackedColor.hex(0xf85149),
+        diff_line_number: ui.tokens.PackedColor.hex(0x6e7681),
+        diff_separator: ui.tokens.PackedColor.hex(0x30363d),
+        diff_gap_pattern: ui.tokens.PackedColor.hex(0x2a2a2a),
     }
 }
 
 pub fn Palette.light() -> Palette {
     Palette {
-        brand: tui.Color.hex(0x6fcf57),
-        accent: tui.Color.hex(0x5fa8b8),
-        background: tui.Color.hex(0xf7f7f7),
-        background_secondary: tui.Color.hex(0xeeeeee),
-        background_element: tui.Color.hex(0xe6e6e6),
-        text: tui.Color.hex(0x4f4f4f),
-        text_muted: tui.Color.hex(0x7a7a7a),
-        border: tui.Color.hex(0xdddddd),
-        selection_background: tui.Color.hex(0xe4e0f2),
-        selection_text: tui.Color.hex(0x262631),
-        success: tui.Color.hex(0x62bd4a),
-        warning: tui.Color.hex(0xcf7a2f),
-        error: tui.Color.hex(0xc94c57),
-        info: tui.Color.hex(0x5fa8b8),
-        highlight: tui.Color.hex(0xd9ae55),
-        title_bar_focused: tui.Color.hex(0x7FD962),
-        title_text_focused: tui.Color.hex(0x111111),
-        title_text_muted: tui.Color.hex(0x3d672e),
-        status_bar_key: tui.Color.hex(0x62bd4a),
-        scrollbar_track: tui.Color.hex(0xe3e3e3),
-        scrollbar_thumb: tui.Color.hex(0xb8b8b8),
-        diff_add_background: tui.Color.hex(0xe7f4e8),
-        diff_del_background: tui.Color.hex(0xf8e4e6),
-        diff_add_emphasis: tui.Color.hex(0xc9e9cf),
-        diff_del_emphasis: tui.Color.hex(0xf0c8cd),
-        diff_add_text: tui.Color.hex(0x4fae52),
-        diff_del_text: tui.Color.hex(0xd84d4a),
-        diff_line_number: tui.Color.hex(0x6f7782),
-        diff_separator: tui.Color.hex(0x30363d),
-        diff_gap_pattern: tui.Color.hex(0xdddddd),
+        brand: ui.tokens.PackedColor.hex(0x6fcf57),
+        accent: ui.tokens.PackedColor.hex(0x5fa8b8),
+        background: ui.tokens.PackedColor.hex(0xf7f7f7),
+        background_secondary: ui.tokens.PackedColor.hex(0xeeeeee),
+        background_element: ui.tokens.PackedColor.hex(0xe6e6e6),
+        text: ui.tokens.PackedColor.hex(0x4f4f4f),
+        text_muted: ui.tokens.PackedColor.hex(0x7a7a7a),
+        border: ui.tokens.PackedColor.hex(0xdddddd),
+        selection_background: ui.tokens.PackedColor.hex(0xe4e0f2),
+        selection_text: ui.tokens.PackedColor.hex(0x262631),
+        success: ui.tokens.PackedColor.hex(0x62bd4a),
+        warning: ui.tokens.PackedColor.hex(0xcf7a2f),
+        error: ui.tokens.PackedColor.hex(0xc94c57),
+        info: ui.tokens.PackedColor.hex(0x5fa8b8),
+        highlight: ui.tokens.PackedColor.hex(0xd9ae55),
+        title_bar_focused: ui.tokens.PackedColor.hex(0x7FD962),
+        title_text_focused: ui.tokens.PackedColor.hex(0x111111),
+        title_text_muted: ui.tokens.PackedColor.hex(0x3d672e),
+        status_bar_key: ui.tokens.PackedColor.hex(0x62bd4a),
+        scrollbar_track: ui.tokens.PackedColor.hex(0xe3e3e3),
+        scrollbar_thumb: ui.tokens.PackedColor.hex(0xb8b8b8),
+        diff_add_background: ui.tokens.PackedColor.hex(0xe7f4e8),
+        diff_del_background: ui.tokens.PackedColor.hex(0xf8e4e6),
+        diff_add_emphasis: ui.tokens.PackedColor.hex(0xc9e9cf),
+        diff_del_emphasis: ui.tokens.PackedColor.hex(0xf0c8cd),
+        diff_add_text: ui.tokens.PackedColor.hex(0x4fae52),
+        diff_del_text: ui.tokens.PackedColor.hex(0xd84d4a),
+        diff_line_number: ui.tokens.PackedColor.hex(0x6f7782),
+        diff_separator: ui.tokens.PackedColor.hex(0x30363d),
+        diff_gap_pattern: ui.tokens.PackedColor.hex(0xdddddd),
     }
 }
