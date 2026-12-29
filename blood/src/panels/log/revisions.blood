@@ -181,27 +181,8 @@ priv fn log_draw_revisions_body(mut s: State, mut v: tui.View<Msg>, r: Rect, foc
             let err = text_plain(log_error_first(s.log_error))
             kit_text_row_clipped(mut v, err, tui.TextOptions { width: .Fill, foreground: s.pal.error }, r.w.to_u64())
         }
-        filter_bar_rule(mut v, s.pal, r.w.to_u64())
-        if bar_open {
-            let input_opts = tui.TextInputOptions {
-                width: .Fill,
-                height: .fixed(1),
-                foreground: s.pal.text,
-                background: s.pal.background,
-                placeholder_color: s.pal.text_muted,
-            }
-            v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
-                v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
-                tui.text_input(mut v, "log-filter", mut s.filter_input, "Revset", input_opts)
-            }
-        } else {
-            let rest: u16 = if r.w > 1 { r.w - 1 } else { 0 }
-            let rev = text_plain(s.revset)
-            v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
-                v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
-                kit_text_row_clipped(mut v, rev, tui.TextOptions { width: .Fill, foreground: s.pal.text, background: s.pal.background }, rest.to_u64())
-            }
-        }
+        let applied = s.revset.clone()
+        filter_bar_draw(mut v, mut s, bar_open, "log-filter", "Revset", applied, r.w)
     }
 }
 
@@ -249,9 +230,88 @@ priv fn log_sync_visual(mut s: State) {
     let lo = if a < b { a } else { b }
     let hi = if a < b { b } else { a }
     s.marked.clear()
-    for i in lo..=hi {
-        s.marked.push(s.commits[i].rev())
+    let (chain, connected) = log_connected_range(s.commits, lo, hi)
+    for i in chain { s.marked.push(s.commits[i].rev()) }
+    let span = if connected { "" } else { "${s.commits[hi].commit_id}::${s.commits[lo].commit_id}" }
+    if span == s.marked_span { return }
+    s.marked_span = span.clone()
+    s.marked_hidden.clear()
+    if span.is_empty() { return }
+    // Revisions the log leaves out are part of the range too: jj refuses to diff one with gaps.
+    s.outbox.push(Req.Run {
+        tag: "log.range",
+        program: "jj",
+        args: ["--no-pager", "--color", "never", "--ignore-working-copy", "log", "--no-graph", "--limit", "1000", "-r", span, "-T", "commit_id ++ \"\\n\""],
+    })
+}
+
+/// The answer to the lookup of a visual range that crosses revisions the log leaves out.
+pub fn log_ran(mut s: State, tag: str, ok: bool, stdout: str) {
+    if tag != "log.range" || !ok || s.marked_span.is_empty() { return }
+    let ids = stdout.lines()
+    // An answer for a range the cursor has left since doesn't end in this one's newest revision.
+    if ids.len() == 0 || !s.marked_span.ends_with(ids[0]) || !s.marked_span.starts_with(ids[ids.len() - 1]) { return }
+    s.marked.clear()
+    s.marked_hidden.clear()
+    let loaded: Vec<str> = []
+    for c in s.commits {
+        if ids.contains(c.commit_id) {
+            s.marked.push(c.rev())
+            loaded.push(c.commit_id.clone())
+        }
     }
+    for id in ids {
+        if !loaded.contains(id) { s.marked_hidden.push(id.clone()) }
+    }
+    log_shown_changed(mut s)
+}
+
+/// The marks changed: show the diff, and in the files layout the files, of what is marked now.
+priv fn log_shown_changed(mut s: State) {
+    if s.files_open { log_files_follow_revision(mut s) } else { s.request_detail(false) }
+}
+
+/// The rows from `lo` to `hi` that lie on a line of descent between the two: the log interleaves
+/// side branches, which don't belong to the range. False when the two aren't connected through
+/// loaded revisions; the rows are then the parts hanging off each end.
+pub fn log_connected_range(commits: Vec<Commit>, lo: u64, hi: u64) -> (Vec<u64>, bool) {
+    let n = hi - lo + 1
+    // Children come before their parents in the log, so one pass each way is enough.
+    let up: Vec<bool> = []
+    let down: Vec<bool> = []
+    for i in 0..n {
+        up.push(i == 0)
+        down.push(i + 1 == n)
+    }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..n { at.insert(commits[lo + i].commit_id.clone(), i) }
+    for i in 0..n {
+        if !up[i] { continue }
+        for p in commits[lo + i].parents {
+            if at.get_view(p) is .Some(k) { up[k] = true }
+        }
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for p in commits[lo + i].parents {
+            if at.get_view(p) is .Some(k) && down[k] { down[i] = true }
+        }
+    }
+    let connected = up[n - 1]
+    let rows: Vec<u64> = []
+    for i in 0..n {
+        let take = if connected { up[i] && down[i] } else { up[i] || down[i] }
+        if take { rows.push(lo + i) }
+    }
+    (rows, connected)
+}
+
+/// Forgets the marked revisions.
+pub fn log_clear_marks(mut s: State) {
+    s.visual = false
+    s.marked.clear()
+    s.marked_hidden.clear()
+    s.marked_span = ""
 }
 
 priv fn log_revs_move(mut s: State, down: bool, count: u64, height: u64) {
@@ -317,13 +377,17 @@ priv fn log_revisions_act(mut s: State, act: Act) -> bool {
                 s.visual = true
                 s.visual_anchor = s.log_sel
                 s.marked.clear()
+                s.marked_hidden.clear()
+                s.marked_span = ""
                 if s.log_sel < s.commits.len() {
                     s.marked.push(s.commits[s.log_sel].rev())
                 }
+                log_shown_changed(mut s)
             }
             true
         }
         .SelectToggle => {
+            if s.visual { return true }
             if s.log_sel < s.commits.len() {
                 let rev = s.commits[s.log_sel].rev()
                 let at = -1i64
@@ -341,23 +405,12 @@ priv fn log_revisions_act(mut s: State, act: Act) -> bool {
                     s.marked.push(rev)
                 }
             }
-            let h = log_height(s)
-            log_revs_move(mut s, true, 1, h)
+            if s.marked.len() == 0 { s.marked_hidden.clear() }
+            log_shown_changed(mut s)
             true
         }
         .Enter => {
-            if s.log_sel < s.commits.len() {
-                let rev = s.commits[s.log_sel].rev()
-                s.files_open = true
-                s.focus = Focus.Log
-                s.files_rev = rev.clone()
-                s.files.clear()
-                s.file_sel = 0
-                s.file_top = 0
-                s.collapsed.clear()
-                s.outbox.push(Req.Files { rev })
-                s.request_detail(true)
-            }
+            if s.files_open { s.focus = Focus.Log } else { log_enter_files(mut s, "") }
             true
         }
         .Escape => {
@@ -365,11 +418,12 @@ priv fn log_revisions_act(mut s: State, act: Act) -> bool {
                 log_exit_files(mut s)
                 true
             } else if s.visual || s.marked.len() > 0 {
-                s.visual = false
-                s.marked.clear()
+                log_clear_marks(mut s)
+                s.request_detail(false)
                 true
             } else if !s.revset.is_empty() {
                 s.revset = ""
+                s.log_select = if s.filter_prev_rev.is_empty() { "first" } else { s.filter_prev_rev.clone() }
                 s.request_log()
                 true
             } else {

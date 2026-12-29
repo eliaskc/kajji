@@ -14,6 +14,7 @@ priv fn log_test_state(n: u64) -> State {
             change_id: id.clone(),
             commit_id: id.clone(),
             description: "r${i}",
+            parents: ["c${i + 1}"],
             lines: [text_plain("rev ${i}")],
         })
     }
@@ -134,23 +135,54 @@ test "visual mode marks the selected range" {
     assert s.marked[1] == "c1"
 }
 
-test "select toggle adds, removes, and moves down" {
+test "select toggle marks and unmarks without moving" {
     let s = log_test_state(4)
     s.layout = layout_compute(100, 30, s)
     assert log_act(mut s, Act.SelectToggle)
+    assert s.log_sel == 0
+    assert s.marked.len() == 1
+    // One marked revision is not a selection yet: actions and the diff follow the cursor.
+    assert log_act(mut s, Act.NavDown)
+    assert s.shown_rev() == "c1"
+    assert s.target_revs().len() == 1 && s.target_revs()[0] == "c1"
+    assert log_act(mut s, Act.SelectToggle)
     assert s.log_sel == 1
+    assert s.shown_rev() == "c0 | c1"
+    assert s.target_revs().len() == 2
+    assert s.unavailable(Act.JjDescribe) == "only works for a single revision"
+    assert log_act(mut s, Act.SelectToggle)
     assert s.marked.len() == 1
     assert s.marked[0] == "c0"
-    assert log_act(mut s, Act.SelectToggle)
-    assert s.log_sel == 2
+    assert s.unavailable(Act.JjDescribe).is_empty()
+}
+
+test "a visual range leaves out side branches" {
+    let s = log_test_state(4)
+    s.layout = layout_compute(100, 30, s)
+    // c1 is on a branch of its own: c0 -> c2 -> c3.
+    s.commits[0].parents = ["c2"]
+    s.commits[1].parents = ["c3"]
+    assert log_act(mut s, Act.Visual)
+    assert log_act(mut s, Act.NavDown)
+    assert log_act(mut s, Act.NavDown)
     assert s.marked.len() == 2
-    assert s.marked[1] == "c1"
-    assert log_act(mut s, Act.NavUp)
-    assert s.log_sel == 1
-    assert log_act(mut s, Act.SelectToggle)
-    assert s.log_sel == 2
-    assert s.marked.len() == 1
     assert s.marked[0] == "c0"
+    assert s.marked[1] == "c2"
+    assert s.marked_span.is_empty()
+}
+
+test "a visual range over elided revisions asks jj for them" {
+    let s = log_test_state(2)
+    s.layout = layout_compute(100, 30, s)
+    s.commits[0].parents = ["hidden"]
+    assert log_act(mut s, Act.Visual)
+    s.outbox.clear()
+    assert log_act(mut s, Act.NavDown)
+    assert s.marked_span == "c1::c0"
+    assert s.outbox[0] is Req.Run { tag: "log.range", .. }
+    log_ran(mut s, "log.range", true, "c0\nhidden\nc1\n")
+    assert s.marked.len() == 2
+    assert s.shown_rev() == "c0 | c1 | hidden"
 }
 
 test "enter opens files and queues a files request" {
@@ -187,6 +219,7 @@ test "escape clears marks then the revset" {
     assert log_act(mut s, Act.Escape)
     assert !s.visual
     assert s.marked.len() == 0
+    s.outbox.clear()
     s.revset = "::@"
     assert log_act(mut s, Act.Escape)
     assert s.revset.is_empty()
@@ -231,35 +264,65 @@ test "oplog navigation selects and clamps" {
     assert s.log_tab == LogTab.Revisions
 }
 
-test "files navigation skips folder and root rows and clamps" {
+test "files navigation moves over folders and clamps" {
+    // The rows are the repository, README.md, src, src/a.blood and src/b.blood.
     let s = log_files_state()
     assert s.file_sel == 0
     assert log_act(mut s, Act.NavDown)
-    assert s.file_sel == 1
     assert log_act(mut s, Act.NavDown)
     assert s.file_sel == 1
     assert log_act(mut s, Act.NavUp)
-    assert s.file_sel == 0
     assert log_act(mut s, Act.NavUp)
-    assert s.file_sel == 2
+    assert s.file_dir is .Some(d) && d == "src"
     assert log_act(mut s, Act.NavUp)
+    assert s.file_dir is .None
     assert s.file_sel == 2
-    assert log_act(mut s, Act.NavBottom)
-    assert s.file_sel == 1
     assert log_act(mut s, Act.NavTop)
-    assert s.file_sel == 2
+    assert s.file_dir is .Some(r) && r.is_empty()
+    assert log_act(mut s, Act.NavBottom)
+    assert s.file_dir is .None
+    assert s.file_sel == 1
 }
 
-test "enter on a file collapses its folder and expands it again" {
+test "enter folds and unfolds the folder under the cursor" {
     let s = log_files_state()
-    s.file_sel = 1
+    assert log_act(mut s, Act.Enter)
+    assert s.collapsed.len() == 0
+    assert log_act(mut s, Act.NavUp)
     assert log_act(mut s, Act.Enter)
     assert s.collapsed.len() == 1
     assert s.collapsed[0] == "src"
-    assert s.file_sel == 0
     assert log_act(mut s, Act.Enter)
     assert s.collapsed.len() == 0
-    assert s.file_sel == 0
+    // A click selects a folder, a second one folds it.
+    let _ = app_update(mut s, Msg.PickFolder { path: "" })
+    assert s.collapsed.len() == 0
+    let _ = app_update(mut s, Msg.PickFolder { path: "" })
+    assert s.collapsed.len() == 1
+}
+
+test "the files filter keeps matches and their folders" {
+    let s = log_files_state()
+    perform(mut s, Act.Search)
+    assert filter_bar_files_is_open(s)
+    assert !filter_bar_is_open(s, Focus.Log)
+    let _ = app_event(mut s, terminal.Event.Key { code: 'b', mods: 0, kind: terminal.KEY_PRESS }, b"")
+    let _ = app_event(mut s, terminal.Event.Key { code: '.', mods: 0, kind: terminal.KEY_PRESS }, b"")
+    assert s.file_filter == "b."
+    assert s.file_sel == 1
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("b.blood")
+    assert app.contains("▼ src")
+    assert !app.contains("a.blood")
+    assert !app.contains("README.md")
+    // Escape shows everything again, with the match still selected.
+    let _ = app_event(mut s, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, b"")
+    assert s.files_open
+    assert s.file_filter.is_empty()
+    assert s.file_sel == 1
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("README.md")
 }
 
 test "toggle file tree switches to flat mode" {

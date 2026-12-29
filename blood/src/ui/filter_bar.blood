@@ -10,20 +10,57 @@ pub fn filter_bar_rule(mut v: tui.View<Msg>, pal: Palette, width: u64) {
     v.text(rule, tui.TextOptions { width: .Fill, foreground: pal.text_muted })
 }
 
+/// The two rows at the bottom of a filtered list, `w` wide: a rule, then the text field while the
+/// bar is open or else the `applied` filter.
+pub fn filter_bar_draw(mut v: tui.View<Msg>, mut s: State, open: bool, id: str, placeholder: str, applied: str, w: u16) {
+    let pal = s.pal
+    filter_bar_rule(mut v, pal, w.to_u64())
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: pal.background }) { mut v =>
+        v.text("/", tui.TextOptions { foreground: pal.text_muted, background: pal.background })
+        if open {
+            tui.text_input(mut v, id, mut s.filter_input, placeholder, tui.TextInputOptions {
+                width: .Fill,
+                height: .fixed(1),
+                foreground: pal.text,
+                background: pal.background,
+                placeholder_color: pal.text_muted,
+            })
+        } else {
+            let rest: u64 = if w > 1 { (w - 1).to_u64() } else { 0 }
+            kit_text_row_clipped(mut v, text_plain(applied), tui.TextOptions { width: .Fill, foreground: pal.text, background: pal.background }, rest)
+        }
+    }
+}
+
 /// Whether `panel`'s inline filter bar is open.
 pub fn filter_bar_is_open(s: State, panel: Focus) -> bool {
     match s.filter_panel {
-        .Some(open) => open == panel,
+        .Some(open) => open == panel && !s.filter_files,
         .None => false,
     }
 }
 
+/// Whether the files list's inline filter bar is open.
+pub fn filter_bar_files_is_open(s: State) -> bool {
+    s.filter_files && s.filter_panel is .Some(_)
+}
+
+/// Opens the inline filter bar for the files list, prefilled with its current filter.
+pub fn filter_bar_open_files(mut s: State) {
+    s.filter_panel = .Some(Focus.Log)
+    s.filter_files = true
+    s.filter_input = tui.TextInputState.single_line().with_text(s.file_filter.clone())
+    log_sel_sync_top(mut s)
+}
+
 /// Opens the inline filter bar for `panel`, prefilled with its current filter.
 pub fn filter_bar_open(mut s: State, panel: Focus) {
+    s.filter_files = false
     match panel {
         .Log => {
             s.filter_panel = .Some(Focus.Log)
             s.filter_prev_revset = s.revset.clone()
+            if s.revset.is_empty() { s.filter_prev_rev = s.selected_rev() }
             s.filter_input = tui.TextInputState.single_line().with_text(s.revset.clone())
         },
         .Bookmarks => {
@@ -93,6 +130,13 @@ pub fn filter_bar_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> bool {
 /// Escape: close the bar. The revisions bar puts the previous revset back; the bookmarks bar
 /// clears its filter, as the TypeScript panel does.
 priv fn filter_bar_cancel(mut s: State) {
+    if s.filter_files {
+        // The file picked with the filter stays selected.
+        s.filter_panel = .None
+        s.filter_input.clear()
+        log_files_filter(mut s, "")
+        return
+    }
     let panel = s.filter_panel
     match panel {
         .Some(Focus.Log) => {
@@ -101,6 +145,7 @@ priv fn filter_bar_cancel(mut s: State) {
             s.filter_input.clear()
             if s.revset != prev {
                 s.revset = prev
+                s.log_select = if s.filter_prev_rev.is_empty() { "first" } else { s.filter_prev_rev.clone() }
                 s.log_error = ""
                 s.request_log()
             }
@@ -119,15 +164,24 @@ priv fn filter_bar_cancel(mut s: State) {
 
 /// Enter: commit the typed text as the panel's filter and close the bar.
 priv fn filter_bar_apply(mut s: State) {
+    if s.filter_files {
+        s.filter_panel = .None
+        s.filter_input.clear()
+        return
+    }
     let panel = s.filter_panel
     match panel {
         .Some(Focus.Log) => {
             let query = s.filter_input.text().trim()
-            s.revset = query
             s.filter_panel = .None
             s.filter_input.clear()
-            s.log_error = ""
-            s.request_log()
+            // The preview already asked for this revset: keep the revision picked in it.
+            if s.revset != query {
+                s.revset = query
+                s.log_select = "first"
+                s.log_error = ""
+                s.request_log()
+            }
         },
         .Some(Focus.Bookmarks) => {
             let query = s.filter_input.text().trim()
@@ -148,6 +202,11 @@ priv fn filter_bar_apply(mut s: State) {
 
 /// The text changed: preview the revset in the log, or refilter the bookmarks list.
 priv fn filter_bar_changed(mut s: State) {
+    if s.filter_files {
+        let typed = s.filter_input.text().trim()
+        log_files_filter(mut s, typed)
+        return
+    }
     let panel = s.filter_panel
     match panel {
         .Some(Focus.Log) => {
@@ -159,6 +218,7 @@ priv fn filter_bar_changed(mut s: State) {
             }
             if next != s.revset {
                 s.revset = next
+                s.log_select = "first"
                 s.log_error = ""
                 s.request_log()
             }

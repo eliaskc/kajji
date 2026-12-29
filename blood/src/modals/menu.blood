@@ -32,6 +32,7 @@ priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, 
             suffix = d
         }
     } else {
+        prefix = if purpose == Purpose.BookmarkResetOrigin { item.detail.clone() } else { "" }
         suffix = item.label.clone()
     }
     v.rich(tui.TextOptions { width: .Fill, foreground: pal.text, background: bg }) { mut v =>
@@ -45,7 +46,12 @@ priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
     let purpose = s.modal.purpose
     let subject = s.modal.subject.clone()
     let cols = v.width()
-    let w = modal_width(cols, 90, 48)
+    let w = modal_width(cols, 90, if purpose == Purpose.BookmarkResetOrigin { 64 } else { 48 })
+    let inner_w: u64 = if w > 4 { (w - 4).to_u64() } else { 1 }
+    let body = s.modal.body.clone()
+    let note = s.modal.note.clone()
+    let intro_rows: u64 = if body.is_empty() { 0 } else { modal_text_rows(body, inner_w) + 1 }
+    let note_rows: u64 = if note.is_empty() { 0 } else { modal_text_rows(note, inner_w) + 1 }
     let hints: Vec<Hint> = if purpose == Purpose.NewMenu {
         [hint("enter", "run"), hint("enter", "select")]
     } else {
@@ -53,13 +59,25 @@ priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
     }
     let segs = modal_title_segs(purpose, title, subject)
     let item_count = s.modal.items.len()
-    let body_rows = if item_count > 8 { item_count } else { 8 }
-    let height = (body_rows + 6).to_u16()
+    let least: u64 = if intro_rows + note_rows < 8 { 8 - intro_rows - note_rows } else { 0 }
+    let body_rows = if item_count > least { item_count } else { least }
+    let height = (body_rows + intro_rows + note_rows + 6).to_u16()
     let sel = s.modal.sel
     kit_modal(mut v, pal, "modal", "", w, height, hints) { mut v =>
         modal_draw_segs(mut v, pal, segs)
         modal_blank(mut v, pal)
+        if intro_rows > 0 {
+            // The count at the start stands out, like the target of a confirmation.
+            let count = if subject.len() > 1 { subject[1].clone() } else { "" }
+            let split = if body.starts_with(count) { count.len() } else { 0 }
+            modal_draw_segs_wrap(mut v, pal, [modal_seg(2, modal_slice(body, 0, split)), modal_seg(0, modal_tail(body, split))])
+            modal_blank(mut v, pal)
+        }
         for i in 0..body_rows {
+            if i == item_count && note_rows > 0 {
+                modal_blank(mut v, pal)
+                modal_draw_segs_wrap(mut v, pal, [modal_seg(0, note)])
+            }
             if i < item_count {
                 let selected = i == sel
                 let bg = if selected { pal.selection_background } else { pal.background }
@@ -82,6 +100,10 @@ priv fn modal_draw_menu(mut s: State, mut v: tui.View<Msg>, pal: Palette) {
             } else {
                 modal_blank(mut v, pal)
             }
+        }
+        if item_count == body_rows && note_rows > 0 {
+            modal_blank(mut v, pal)
+            modal_draw_segs_wrap(mut v, pal, [modal_seg(0, note)])
         }
     }
 }

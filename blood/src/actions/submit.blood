@@ -172,7 +172,8 @@ pub fn modal_submit(mut s: State) {
             if subject.len() < 2 { return }
             let rev = subject[0].clone()
             let path = subject[1].clone()
-            let args: Vec<str> = ["restore", "--changes-in", rev, path]
+            let args: Vec<str> = ["restore", "--changes-in", rev]
+            if !path.is_empty() { args.push(path) }
             s.run_op(move args)
         }
         .BookmarkDelete => {
@@ -323,7 +324,7 @@ pub fn modal_submit(mut s: State) {
             let .Some(item) = act_choose_item(items, matches, sel) else { return }
             repos_submit(mut s, item)
         }
-        .BookmarkResetOrigin => bookmark_reset_origin_submit(mut s, subject),
+        .BookmarkResetOrigin => bookmark_reset_origin_submit(mut s, subject, items.len() > 0 && sel == 0),
         .PrBookmark => github_submit(mut s, text, subject),
         .Palette => {
             let .Some(item) = act_choose_item(items, matches, sel) else { return }

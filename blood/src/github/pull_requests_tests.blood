@@ -350,7 +350,7 @@ test "a deleted or remote bookmark in the bookmarks panel is refused" {
     s.bookmarks = [Bookmark { name: "gone", remote: "", change_id: "" }]
     let before = github_test_run_count(s)
     perform(mut s, Act.OpenPr)
-    assert s.notice_error && s.notice == "Bookmark has no target change"
+    assert s.notice.ends_with("needs a bookmark that is not deleted")
     assert github_test_run_count(s) == before
 
     let r = github_test_state()

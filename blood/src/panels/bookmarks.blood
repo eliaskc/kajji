@@ -219,27 +219,9 @@ pub fn bookmarks_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
             }
         }
         if footer > 0 && r.h.to_u64() >= 1 + footer {
-            filter_bar_rule(mut v, s.pal, r.w.to_u64())
-            if filter_bar_is_open(s, Focus.Bookmarks) {
-                let input_opts = tui.TextInputOptions {
-                    width: .Fill,
-                    height: .fixed(1),
-                    foreground: s.pal.text,
-                    background: s.pal.background,
-                    placeholder_color: s.pal.text_muted,
-                }
-                v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
-                    v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
-                    tui.text_input(mut v, "bookmarks-filter", mut s.filter_input, "Filter", input_opts)
-                }
-            } else {
-                let rest: u16 = if r.w > 1 { r.w - 1 } else { 0 }
-                let filter_text = text_plain(s.bookmark_filter)
-                v.row(tui.Box { width: .Fill, height: .fixed(1), background: s.pal.background }) { mut v =>
-                    v.text("/", tui.TextOptions { foreground: s.pal.text_muted, background: s.pal.background })
-                    kit_text_row_clipped(mut v, filter_text, tui.TextOptions { width: .Fill, foreground: s.pal.text, background: s.pal.background }, rest.to_u64())
-                }
-            }
+            let open = filter_bar_is_open(s, Focus.Bookmarks)
+            let applied = s.bookmark_filter.clone()
+            filter_bar_draw(mut v, mut s, open, "bookmarks-filter", "Filter", applied, r.w)
         }
     }
     v.on_click(Msg.FocusPanel { focus: Focus.Bookmarks })
@@ -247,7 +229,11 @@ pub fn bookmarks_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
 
 priv fn bookmarks_move(mut s: State, delta: i64) -> bool {
     let vis = bookmarks_visible(s)
-    if vis.len() == 0 { return true }
+    if vis.len() == 0 {
+        // Keys pressed while the list loads count once it is there.
+        if s.bookmarks_loading { s.bookmark_pending_move += delta }
+        return true
+    }
     let pos = bookmarks_pos(vis, s.bookmark_sel)
     let next = if delta < 0 {
         let up = (0 - delta).to_u64()
@@ -285,6 +271,7 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
         }
         .BookmarkCycleView => {
             bookmarks_clear_pending(mut s)
+            s.bookmark_pending_move = 0
             s.bookmark_view = match s.bookmark_view {
                 .Local => BookmarkView.Remote,
                 .Remote => BookmarkView.Deleted,
@@ -306,6 +293,8 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
                 }
                 let name = b.name.clone()
                 let remote = b.remote.clone()
+                if s.revset.is_empty() { s.filter_prev_rev = s.selected_rev() }
+                s.log_select = "first"
                 s.revset = if remote.is_empty() { "::${name}" } else { "::${name}@${remote}" }
                 s.request_log()
                 s.focus = Focus.Log
@@ -316,10 +305,6 @@ pub fn bookmarks_act(mut s: State, act: Act) -> bool {
             if !s.bookmark_filter.is_empty() {
                 s.bookmark_filter = ""
                 bookmarks_loaded(mut s)
-                true
-            } else if !s.bookmark_diff.is_empty() {
-                s.bookmark_diff = ""
-                s.request_detail(true)
                 true
             } else if !s.bookmark_pending.is_empty() {
                 bookmarks_clear_pending(mut s)
@@ -404,6 +389,11 @@ pub fn bookmarks_loaded(mut s: State) {
             }
         }
         s.bookmark_sel = pick
+    }
+    if s.bookmark_pending_move != 0 {
+        let delta = s.bookmark_pending_move
+        s.bookmark_pending_move = 0
+        let _ = bookmarks_move(mut s, delta)
     }
     let pos = bookmarks_pos(vis, s.bookmark_sel)
     let height = bookmarks_list_height(s)

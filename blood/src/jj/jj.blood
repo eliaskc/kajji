@@ -24,7 +24,10 @@ pub fn jj_command(repo: str, args: Vec<str>, color: bool) -> std.sys.Command {
 }
 
 pub fn jj_run(repo: str, args: Vec<str>, color: bool) -> JjOutput needs { std.sys.Process } {
-    let cmd = jj_command(repo, args, color)
+    jj_run_command(jj_command(repo, args, color))
+}
+
+priv fn jj_run_command(cmd: std.sys.Command) -> JjOutput needs { std.sys.Process } {
     let out = try { std.sys.run_bytes(cmd, 0)? } catch {
         std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
     }
@@ -99,6 +102,7 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
                     author: ansi_strip(parts[10]).trim(),
                     email: ansi_strip(parts[11]).trim(),
                     timestamp: ansi_strip(parts[12]).trim(),
+                    committed: ansi_strip(parts[13]).trim(),
                     bookmarks,
                     working_copies,
                     immutable: ansi_strip(parts[4]).trim() == "true",
@@ -210,6 +214,12 @@ pub fn jj_parse_oplog(out: str) -> Vec<OpEntry> {
         }
     }
     list
+}
+
+/// Like `jj_files_args`, for the difference between `from` and `rev` unless `from` is "".
+pub fn jj_files_args_from(rev: str, from: str) -> Vec<str> {
+    if from.is_empty() { return jj_files_args(rev) }
+    ["diff", "--summary", "--from", from.clone(), "--to", rev.clone()]
 }
 
 pub fn jj_files_args(rev: str) -> Vec<str> {
@@ -396,10 +406,11 @@ priv fn jj_body_from_description(description: str) -> str {
     std.text.join(parts, "\n").trim()
 }
 
-/// Loads what the detail panel shows for `rev`, limited to `path` unless it is "".
-/// The error is "" on success.
-pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
+/// Loads the commit header for `rev`. Several revisions ("a | b") have none: the app builds that
+/// one from the log. The error is "" on success.
+priv fn jj_load_header(repo: str, rev: str) -> (Detail, str) needs { std.sys.Process } {
     let detail = Detail { rev: rev.clone() }
+    if rev.contains(" | ") { return (detail, "") }
     let log_args: Vec<str> = ["--ignore-working-copy", "log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
     let log_out = jj_run(repo, log_args, true)
     if !log_out.ok { return (detail, log_out.stderr.clone()) }
@@ -418,6 +429,14 @@ pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { s
         detail.subject = ansi_parse(jj_trim_end_ws(parts[9]))
         detail.body = jj_body_from_description(detail.description)
     }
+    (detail, "")
+}
+
+/// Loads what the detail panel shows for `rev`, limited to `path` unless it is "".
+/// The error is "" on success.
+pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
+    let (detail, error) = jj_load_header(repo, rev)
+    if !error.is_empty() { return (detail, error) }
     let git_args: Vec<str> = ["--ignore-working-copy", "diff", "--git", "-r", rev.clone()]
     if !path.is_empty() { git_args.push(path.clone()) }
     let git_out = jj_run(repo, git_args, false)
@@ -438,5 +457,34 @@ pub fn jj_load_detail_from(repo: str, from: str, to: str) -> (Detail, str) needs
     let git_out = jj_run(repo, git_args, false)
     if !git_out.ok { return (detail, git_out.stderr.clone()) }
     detail.files = diff_parse(git_out.stdout)
+    (detail, "")
+}
+
+/// Loads the detail for the jj-formatter engine: the commit header, and the diff as `jj diff`
+/// prints it for a terminal `cols` wide. The error is "" on success.
+pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64) -> (Detail, str) needs { std.sys.Process } {
+    let detail = Detail { rev: rev.clone() }
+    if from.is_empty() {
+        let (header, error) = jj_load_header(repo, rev)
+        if !error.is_empty() { return (header, error) }
+        detail = header
+    }
+    let args: Vec<str> = if from.is_empty() {
+        ["--ignore-working-copy", "diff", "-r", rev.clone()]
+    } else {
+        ["--ignore-working-copy", "diff", "--from", from.clone(), "--to", rev.clone()]
+    }
+    let cmd = jj_command(repo, args, true)
+    if cols > 0 {
+        // jj reads the width from COLUMNS when it doesn't print to a terminal.
+        let full: Vec<str> = ["COLUMNS=${cols}", "jj"]
+        for a in cmd.args { full.push(a.clone()) }
+        cmd.program = "env"
+        cmd.args = full
+    }
+    let out = jj_run_command(cmd)
+    if !out.ok { return (detail, out.stderr.clone()) }
+    detail.is_raw = true
+    detail.raw = ansi_parse_lines(out.stdout)
     (detail, "")
 }

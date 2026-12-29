@@ -31,11 +31,15 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, s
                 Msg.OplogLoaded { ops: [], more: false }
             }
         }
-        .Files { rev } => {
-            let out = jj_run(repo, jj_files_args(rev), false)
+        .Files { rev, from } => {
+            let out = jj_run(repo, jj_files_args_from(rev, from), false)
             Msg.FilesLoaded { rev: rev.clone(), files: if out.ok { jj_parse_files(out.stdout) } else { [] } }
         }
-        .Detail { gen, rev, path, from, engine } => {
+        .Detail { gen, rev, path, from, engine, cols } => {
+            if engine == ConfigDiffEngine.JjFormatter {
+                let (detail, error) = jj_load_detail_raw(repo, rev, from, cols)
+                return Msg.DetailLoaded { gen, detail, error }
+            }
             let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine)
             Msg.DetailLoaded { gen, detail, error, difft_missing }
         }

@@ -34,6 +34,16 @@ priv fn act_interactive(mut s: State, verb: str) {
 
 /// Runs `act`: the focused panel gets it first, then the global handlers.
 pub fn perform(mut s: State, act: Act) {
+    let reason = s.unavailable(act)
+    if !reason.is_empty() {
+        for c in s.commands() {
+            if c.act == act && c.ctx == s.ctx() {
+                s.set_notice("${modal_capitalize(c.title)} ${reason}", false)
+                break
+            }
+        }
+        return
+    }
     let handled = match s.focus {
         .Log => log_act(mut s, act),
         .Bookmarks => if s.files_open { log_act(mut s, act) } else { bookmarks_act(mut s, act) },
@@ -95,28 +105,18 @@ pub fn perform(mut s: State, act: Act) {
             if s.files_open {
                 log_exit_files(mut s)
             } else {
-                let rev = s.selected_rev()
-                if rev.is_empty() { return }
-                s.focus_mode = false
-                s.files_open = true
-                s.focus = Focus.Log
-                s.files_rev = rev.clone()
-                s.files.clear()
-                s.file_sel = 0
-                s.file_top = 0
-                s.collapsed.clear()
-                s.outbox.push(Req.Files { rev })
-                s.request_detail(true)
+                log_enter_files(mut s, "")
             }
         }
         .Palette => act_open_palette(mut s),
         .Search => match s.ctx() {
             .Revisions => filter_bar_open(mut s, Focus.Log),
             .Bookmarks => filter_bar_open(mut s, Focus.Bookmarks),
+            .Files => filter_bar_open_files(mut s),
             _ => {}
         },
-        .OpenEditor => if s.files_open { files_open_editor(mut s, false) },
-        .OpenEditorAll => if s.files_open { files_open_editor(mut s, true) },
+        .OpenEditor => files_open_editor(mut s, false),
+        .OpenEditorAll => files_open_editor(mut s, true),
         .Escape => if s.files_open {
             if s.filter_panel is .None { log_exit_files(mut s) }
         },
@@ -227,6 +227,10 @@ pub fn op_done(mut s: State, move entry: CmdEntry) {
         }
         s.set_notice(msg, true)
     }
+    let after = !s.after_command.is_empty() && entry.command == s.after_command
+    let next: Vec<str> = if after { std.mem.take(mut s.after_args) } else { [] }
+    if after { s.after_command = "" }
+    let reset = after && !s.bookmark_diff.is_empty()
     s.command_log.push(move entry)
     if s.command_log.len() > 200 {
         let start = s.command_log.len() - 200
@@ -237,8 +241,11 @@ pub fn op_done(mut s: State, move entry: CmdEntry) {
         s.command_log = kept
     }
     command_log_follow(mut s)
-    s.marked.clear()
-    s.visual = false
+    log_clear_marks(mut s)
+    if s.files_open && !files_rev_is_single(s) && s.bookmark_diff.is_empty() { s.files_rev = s.selected_rev() }
+    // The compared bookmark now matches its origin copy.
+    if ok && reset { log_exit_files(mut s) }
+    if ok && next.len() > 0 { s.run_op(move next) }
     s.request_refresh()
     auto_refresh_rebase(mut s)
     github_prs_refresh(mut s)

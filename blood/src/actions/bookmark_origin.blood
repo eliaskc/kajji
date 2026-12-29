@@ -92,15 +92,44 @@ pub fn bookmark_compare_origin(mut s: State) {
         s.set_notice("No changes compared to origin.", false)
         return
     }
+    if bookmark_find_origin(bookmark.name, s.bookmarks) is .None {
+        s.set_notice("Cannot compare ${bookmark.name}: has no origin bookmark.", false)
+        return
+    }
     if s.bookmark_diff == bookmark.name { return }
-    s.bookmark_diff = bookmark.name
-    // The comparison takes over the detail panel from the log's files view.
-    s.files_open = false
-    s.request_detail(true)
+    log_enter_files(mut s, bookmark.name)
 }
 
-/// Asks whether to move the selected bookmark back to where the remote has it.
+/// What a reset to origin would leave behind, found out before asking the user.
+pub struct BookmarkReset {
+    name: str = ""
+    /// The bookmark's own commit, or "" when it is deleted or conflicted.
+    local_id: str = ""
+    origin_id: str = ""
+    /// Commit ids that only the local bookmark reaches.
+    ids: Vec<str> = []
+    /// How many other commits are based on those.
+    descendants: u64 = 0
+    /// Whether the working copy is one of them or is based on them.
+    working_copy: bool = false
+}
+
+/// The revset of the commits a reset leaves behind: reachable from the bookmark but not from its
+/// origin copy, without immutable ones and those another bookmark also reaches.
+pub fn bookmark_local_only_revset(name: str, local_ids: Vec<str>, origin_id: str) -> str {
+    let q = bookmark_quote(name)
+    let others = "bookmarks(~exact:${q}) | remote_bookmarks(~exact:${q})"
+    "((::(${std.text.join(local_ids, "|")}) ~ ::${origin_id}) & mutable()) ~ ::(${others})"
+}
+
+/// Finds out what resetting a bookmark to its origin copy leaves behind, then asks (see
+/// `bookmark_extras_ran`). Acts on the compared bookmark, or else the selected one.
 pub fn bookmark_reset_origin(mut s: State) {
+    if !s.bookmark_diff.is_empty() {
+        for i in 0..s.bookmarks.len() {
+            if s.bookmarks[i].remote.is_empty() && s.bookmarks[i].name == s.bookmark_diff { s.bookmark_sel = i }
+        }
+    }
     if !bookmark_wait_for_remotes(mut s, "reset") { return }
     let selected: Option<Bookmark> = if s.bookmark_sel < s.bookmarks.len() {
         .Some(s.bookmarks[s.bookmark_sel].clone())
@@ -117,20 +146,107 @@ pub fn bookmark_reset_origin(mut s: State) {
         }
         return
     }
-    if s.bookmark_sel >= s.bookmarks.len() { return }
-    let name = s.bookmarks[s.bookmark_sel].name.clone()
-    open_confirm(mut s, Purpose.BookmarkResetOrigin, "Reset ${name} to origin?", "", [name])
+    let .Some(local) = selected else { return }
+    let .Some(origin) = bookmark_find_origin(local.name, s.bookmarks) else { return }
+    let ids: Vec<str> = []
+    for id in local.commit_id.split(",") {
+        if !id.trim().is_empty() { ids.push(id.trim()) }
+    }
+    s.bookmark_reset = BookmarkReset {
+        name: local.name.clone(),
+        origin_id: origin.commit_id.clone(),
+        local_id: if ids.len() == 1 { ids[0].clone() } else { "" },
+    }
+    if ids.len() == 0 {
+        bookmark_reset_ask(mut s, false)
+        return
+    }
+    let only = bookmark_local_only_revset(local.name, ids, origin.commit_id)
+    let template = "if(self.contained_in(${bookmark_quote(only)}), \"L\", \"D\") ++ if(self.current_working_copy(), \"@\", \"-\") ++ commit_id ++ \"\\n\""
+    s.outbox.push(Req.Run {
+        tag: "bookmark.plan",
+        program: "jj",
+        args: ["--no-pager", "--color", "never", "--ignore-working-copy", "log", "--no-graph", "-r", "(${only})::", "-T", template],
+    })
 }
 
-/// The user confirmed. `subject` is what `bookmark_reset_origin` put in `ModalState.subject`.
-pub fn bookmark_reset_origin_submit(mut s: State, subject: Vec<str>) {
+/// Asks before resetting: a plain question when nothing is left behind, otherwise what to do
+/// with the commits that aren't on origin.
+priv fn bookmark_reset_ask(mut s: State, same_content: bool) {
+    if s.modal.kind != ModalKind.None { return }
+    let r = s.bookmark_reset
+    let name = r.name.clone()
+    let n = r.ids.len()
+    if n == 0 {
+        open_confirm(mut s, Purpose.BookmarkResetOrigin, "Reset ${name} to origin?", "", [name])
+        return
+    }
+    let them = if n == 1 { "it" } else { "them" }
+    let are = if n == 1 { "is" } else { "are" }
+    let commits = if n == 1 { "1 local commit" } else { "${n} local commits" }
+    let same = if same_content { ", but the content is the same" } else { "" }
+    let body = "${commits} ${are} not on origin${same}. What do you want to do with ${them}?"
+    let note = if r.working_copy {
+        "Note: @ is based on ${them}, so abandoning ${them} rebases @."
+    } else if r.descendants == 1 {
+        "Note: 1 other commit is based on ${them}, so abandoning ${them} rebases them."
+    } else if r.descendants > 1 {
+        "Note: ${r.descendants} other commits are based on ${them}, so abandoning ${them} rebases them."
+    } else {
+        ""
+    }
+    let items: Vec<MenuItem> = [
+        act_item("a", "abandon ${them}", "reset and ", 0),
+        act_item("k", "keep ${them}", "reset and ", 1),
+    ]
+    open_menu(mut s, Purpose.BookmarkResetOrigin, "Reset ${name} to origin", move items, [name, commits])
+    s.modal.body = body
+    s.modal.note = note
+}
+
+/// The user confirmed. `subject` starts with the bookmark's name. `abandon` also abandons the
+/// commits the reset leaves behind, once the bookmark has moved.
+pub fn bookmark_reset_origin_submit(mut s: State, subject: Vec<str>, abandon: bool) {
     if subject.len() == 0 { return }
     let name = subject[0].clone()
     let rev = bookmark_remote_revset(name, "origin")
     let args: Vec<str> = ["bookmark", "set", name, "-r", rev, "--allow-backwards"]
     s.run_op(move args)
+    s.after_command = s.command_log[s.command_log.len() - 1].command.clone()
+    s.after_args.clear()
+    if abandon && s.bookmark_reset.name == subject[0] {
+        s.after_args.push("abandon")
+        for id in s.bookmark_reset.ids { s.after_args.push(id.clone()) }
+    }
 }
 
 /// The answer to a `Req.Run` whose tag starts with "bookmark.".
 pub fn bookmark_extras_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag == "bookmark.plan" {
+        if !ok {
+            let msg = ansi_strip(stderr).trim()
+            s.set_notice(if msg.is_empty() { "Reset to origin failed" } else { msg.lines()[0].clone() }, true)
+            return
+        }
+        for l in stdout.lines() {
+            if l.len() < 3 { continue }
+            let id: view str = l[2..]
+            if l.byte(0) == 'L' { s.bookmark_reset.ids.push(id.to_owned()) } else { s.bookmark_reset.descendants += 1 }
+            if l.byte(1) == '@' { s.bookmark_reset.working_copy = true }
+        }
+        if s.bookmark_reset.ids.len() == 0 || s.bookmark_reset.local_id.is_empty() {
+            bookmark_reset_ask(mut s, false)
+            return
+        }
+        s.outbox.push(Req.Run {
+            tag: "bookmark.same",
+            program: "jj",
+            args: [
+                "--no-pager", "--color", "never", "--ignore-working-copy", "diff", "--summary",
+                "--from", s.bookmark_reset.origin_id.clone(), "--to", s.bookmark_reset.local_id.clone(),
+            ],
+        })
+    } else if tag == "bookmark.same" {
+        bookmark_reset_ask(mut s, ok && stdout.trim().is_empty())
+    }
 }

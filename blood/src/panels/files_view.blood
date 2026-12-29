@@ -202,10 +202,15 @@ fn files_diff_is_binary(files: Vec<DiffFile>, path: str) -> bool {
     false
 }
 
+/// Whether the files layout shows one revision, not several or a bookmark comparison.
+pub fn files_rev_is_single(s: State) -> bool {
+    s.bookmark_diff.is_empty() && !s.files_rev.contains(" | ")
+}
+
 fn files_rev_is_working(s: State, rev: str) -> bool {
     if rev.is_empty() { return false }
     for c in s.commits {
-        if c.rev() == rev { return c.is_working_copy }
+        if c.rev() == rev || c.commit_id == rev { return c.is_working_copy }
     }
     false
 }
@@ -223,8 +228,10 @@ fn files_rev_commit_id(s: State, rev: str) -> str {
 /// Opens the selected file (`e`) or every openable file (`E`) in the user's editor, handing
 /// the terminal over until the editor exits.
 pub fn files_open_editor(mut s: State, all: bool) {
-    if !s.files_open { return }
-    let editor = if s.editor.trim().is_empty() { "vi" } else { s.editor.trim().clone() }
+    if !s.files_open || s.focus == Focus.Detail {
+        files_open_shown(mut s, all)
+        return
+    }
     let paths: Vec<str> = []
     let line: u64 = 0
     if all {
@@ -240,7 +247,7 @@ pub fn files_open_editor(mut s: State, all: bool) {
             return
         }
     } else {
-        if s.file_sel >= s.files.len() {
+        if s.file_sel >= s.files.len() || s.file_dir is .Some(_) {
             s.set_notice("No openable files in this diff", true)
             return
         }
@@ -256,7 +263,49 @@ pub fn files_open_editor(mut s: State, all: bool) {
         paths.push(path.clone())
         line = detail_current_line(mut s, path)
     }
-    let rev = s.files_rev.clone()
+    files_launch_editor(mut s, paths, line)
+}
+
+/// Opens the file at the top of the diff, or every text file in it, from the detail panel.
+priv fn files_open_shown(mut s: State, all: bool) {
+    let paths: Vec<str> = []
+    let line: u64 = 0
+    if all {
+        for f in s.detail.files {
+            if f.status != FileStatus.Deleted && !f.binary { paths.push(f.path.clone()) }
+        }
+    } else if detail_top_file(mut s) is .Some(fi) {
+        let path = s.detail.files[fi].path.clone()
+        if s.detail.files[fi].binary {
+            s.set_notice("Cannot open binary file: ${path}", true)
+            return
+        }
+        if s.detail.files[fi].status == FileStatus.Deleted {
+            s.set_notice("Cannot open deleted file: ${path}", true)
+            return
+        }
+        line = detail_current_line(mut s, path)
+        paths.push(path)
+    }
+    if paths.len() == 0 {
+        s.set_notice("No openable files in this diff", true)
+        return
+    }
+    files_launch_editor(mut s, paths, line)
+}
+
+/// Hands the terminal to the editor with `paths` as they are in the revision on screen.
+priv fn files_launch_editor(mut s: State, paths: Vec<str>, line: u64) {
+    let editor = if s.editor.trim().is_empty() { "vi" } else { s.editor.trim().clone() }
+    let rev = if !s.files_open && s.marked.len() < 2 {
+        s.selected_rev()
+    } else if s.files_open && files_rev_is_single(s) {
+        s.files_rev.clone()
+    } else {
+        // Several revisions, or a bookmark comparison: the newest version of the file.
+        let ids = s.multi_ids()
+        if !s.bookmark_diff.is_empty() { s.bookmark_diff.clone() } else if ids.len() > 0 { ids[0].clone() } else { s.files_rev.clone() }
+    }
     let working = files_rev_is_working(s, rev)
     let target = if working { rev.clone() } else { files_rev_commit_id(s, rev) }
     let script = files_editor_script(editor, s.repo, target, working, paths, line)
@@ -264,42 +313,18 @@ pub fn files_open_editor(mut s: State, all: bool) {
     s.run_interactive_program("sh", ["-lc", script], display)
 }
 
-priv fn files_order_rank(order: Vec<str>, path: str, old_path: str) -> u64 {
-    for i in 0..order.len() {
-        if order[i] == path { return i }
-    }
-    if !old_path.is_empty() {
-        for i in 0..order.len() {
-            if order[i] == old_path { return i }
-        }
-    }
-    order.len()
-}
-
-/// In the files layout, orders the diff's files like the files list (tree or flat order), so the
-/// detail shows them in the same order as the left column, as the TypeScript app does.
+/// Orders the diff's files like the files list does (tree or flat order), in both layouts, as
+/// the TypeScript app does.
 pub fn files_reorder_detail(mut s: State) {
-    if !s.files_open || s.files.len() == 0 || s.detail.files.len() < 2 { return }
-    let rows = tree_rows_with_root(s.files, [], s.file_tree, "")
-    let order: Vec<str> = []
-    for r in rows {
-        if !r.is_dir { order.push(r.path.clone()) }
+    let as_tree = s.file_tree
+    let sorted = true
+    for i in 1..s.detail.files.len() {
+        if tree_path_cmp(s.detail.files[i - 1].path, s.detail.files[i].path, as_tree) > 0 { sorted = false }
     }
-    if order.len() == 0 { return }
-    let before: Vec<str> = []
-    for f in s.detail.files { before.push(f.path.clone()) }
-    let sorted = s.detail.files.clone()
-    sorted.sort_by { a, b =>
-        let ra = files_order_rank(order, a.path, a.old_path)
-        let rb = files_order_rank(order, b.path, b.old_path)
-        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+    if sorted { return }
+    s.detail.files.sort_by { a, b =>
+        let c = tree_path_cmp(a.path, b.path, as_tree)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
     }
-    let changed = false
-    for i in 0..sorted.len() {
-        if sorted[i].path != before[i] { changed = true }
-    }
-    if changed {
-        s.detail.files = sorted
-        s.detail_cache.valid = false
-    }
+    s.detail_cache.valid = false
 }

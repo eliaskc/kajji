@@ -40,6 +40,14 @@ The scratch repository has five revisions, bookmarks `main` and `feature/greetin
 
 Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. `--svg FILE` saves the final screen with its colors (run with `env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor`). A `wait` never returns while an animation is on screen (the start screen, an empty revision, a running command). `bun blood/scripts/bench.ts --ts PATH_TO_TS_KAJJI --cwd REPO` measures startup, memory and CPU against the TypeScript build.
 
+The TypeScript app's end-to-end workflows also run against this build, and all of them pass. Run them from the repository root after a change to a workflow (about 40 seconds):
+
+```sh
+KAJJI_E2E_BIN=$PWD/blood/kajji bun test --path-ignore-patterns __never__ --max-concurrency 1 tests/e2e/workflows.test.ts
+```
+
+`blood/scripts/compare.py` compares two binaries through a pseudo-terminal: key latency, CPU, memory and output. Its header says how. Run it on copies of repositories, with nothing else heavy going on.
+
 Source of the packages we depend on is in the shared cache, `~/.cache/blood/v1/pkgs/*/` (read-only; other versions are there too, so match the hash in `package.lock`, or use `blood show NAME`): `tui` (`view.blood`, `leaves.blood`, `style.blood`, `input.blood`, `harness.blood`, `README.md`), `terminal`, `ui.tokens`, `syntax`, `fuzzy`. Read it when you need to know how something behaves. For the language itself, clone https://github.com/anomalyco/blood at the tag named by `toolchain` in `package.blood` into a temporary directory (`skills/blood/SKILL.md`, `skills/blood/references/language.md` and `traps.md`, `docs/guide/`, `std/`).
 
 ## Blood in two minutes
@@ -162,7 +170,7 @@ The flow:
 1. A key arrives in `app_event`. If a modal is open it goes to `modal_event`. Otherwise `command_for(s.ctx(), ev)` finds the `Act` and `perform(mut s, act)` runs it.
 2. `perform` offers the act to the focused panel first (`log_act`, `bookmarks_act`, `detail_act`, `command_log_act`). A panel returns `true` when it handled it. Panels handle moving around and changing the view. Everything else (jj commands, opening modals, focus, quit) is handled in `src/actions/`.
 3. Nothing on the UI thread runs `jj`. Code pushes a `Req` to `s.outbox` (use `s.request_log()`, `s.request_detail(false)`, `s.request_refresh()`, `s.run_op(args)`), the worker thread runs it and sends back a `Msg`, and `app_update` stores the result and calls the panel's `*_loaded(mut s)`.
-4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`) to that module's `*_ran` function.
+4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`, `log.`) to that module's `*_ran` function.
 5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.
 6. Animations redraw on `Msg.Tick`, sent by a ticker thread that only runs while `animation_active(s)` is true. Draw functions take the time from `s.anim_ms`. An idle screen must not tick.
 7. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.

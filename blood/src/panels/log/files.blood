@@ -1,16 +1,63 @@
 /// The files of a revision, as a tree or a flat list.
 namespace kajji
 
+priv fn log_files_footer_rows(s: State) -> u64 {
+    if filter_bar_files_is_open(s) || !s.file_filter.is_empty() { 2 } else { 0 }
+}
+
 priv fn log_files_height(s: State) -> u64 {
-    log_list_height(s.layout.log, 0)
+    log_list_height(s.layout.log, log_files_footer_rows(s))
 }
 
 priv fn log_tree_rows(s: State) -> Vec<TreeRow> {
-    if s.file_tree {
+    let rows = if s.file_tree {
         tree_rows_with_root(s.files, s.collapsed, s.file_tree, s.repo_name)
     } else {
         tree_rows(s.files, s.collapsed, s.file_tree)
     }
+    if s.file_filter.is_empty() { return rows }
+    // The rows that match, and the folders they are in.
+    let keep: Vec<bool> = []
+    for r in rows { keep.push(!r.path.is_empty() && tui.fuzzy_score(s.file_filter, r.path) is .Some(_)) }
+    let some = false
+    let inside: u16 = 0
+    for back in 0..rows.len() {
+        // Walking up, `inside` is the depth a folder needs to hold the kept row last seen.
+        let i = rows.len() - 1 - back
+        if some && rows[i].is_dir && rows[i].depth < inside { keep[i] = true }
+        if keep[i] {
+            some = true
+            inside = rows[i].depth
+        }
+    }
+    let out: Vec<TreeRow> = []
+    for i in 0..rows.len() {
+        if keep[i] { out.push(rows[i].clone()) }
+    }
+    out
+}
+
+/// Filters the files list by `query` and selects the best match.
+pub fn log_files_filter(mut s: State, query: str) {
+    if query == s.file_filter { return }
+    s.file_filter = query.clone()
+    let best: i64 = 0
+    let found: Option<u64> = .None
+    if !query.is_empty() {
+        for r in log_tree_rows(s) {
+            if r.is_dir { continue }
+            if tui.fuzzy_score(query, r.path) is .Some(score) && (found is .None || score > best) {
+                best = score
+                found = .Some(r.file)
+            }
+        }
+    }
+    if found is .Some(file) {
+        s.file_sel = file
+        s.file_dir = .None
+        log_files_scroll_detail(mut s)
+    }
+    log_sel_sync_top(mut s)
 }
 
 priv fn log_indent(depth: u16) -> str {
@@ -23,16 +70,42 @@ priv fn log_indent(depth: u16) -> str {
 
 /// In the files layout, moving in the revisions list shows the new revision's files.
 pub fn log_files_follow_revision(mut s: State) {
-    if !s.files_open { return }
-    let rev = s.selected_rev()
+    // Marked revisions and a bookmark comparison stay while the cursor moves.
+    if !s.files_open || !s.bookmark_diff.is_empty() { return }
+    let rev = s.shown_rev()
     if rev.is_empty() || rev == s.files_rev { return }
     s.files_rev = rev.clone()
     s.files.clear()
     s.file_sel = 0
+    s.file_dir = .None
     s.file_top = 0
     s.collapsed.clear()
+    s.file_filter = ""
     s.outbox.push(Req.Files { rev })
-    s.request_detail(true)
+    s.request_detail(false)
+}
+
+/// Opens the files layout for the selected or marked revisions, or for `bookmark` compared with
+/// its origin copy. The diff stays where it was scrolled to.
+pub fn log_enter_files(mut s: State, bookmark: str) {
+    let rev = s.shown_rev()
+    if rev.is_empty() && bookmark.is_empty() { return }
+    let anchor = detail_anchor(mut s)
+    s.bookmark_diff = bookmark.clone()
+    s.focus_mode = false
+    s.files_open = true
+    s.focus = Focus.Log
+    s.files_rev = rev
+    s.files.clear()
+    s.file_sel = 0
+    s.file_dir = .None
+    s.file_top = 0
+    s.collapsed.clear()
+    s.file_filter = ""
+    s.request_files()
+    s.request_detail(false)
+    s.layout = layout_compute(s.layout.cols, s.layout.rows, s)
+    detail_anchor_restore(mut s, anchor)
 }
 
 // ---- files view ----
@@ -57,8 +130,13 @@ priv fn log_status_color(st: FileStatus, pal: Palette) -> ui.tokens.PackedColor 
     }
 }
 
-priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64) -> Option<u64> {
+priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64, dir: Option<str>) -> Option<u64> {
     if rows.len() == 0 { return .None }
+    if dir is .Some(path) {
+        for i in 0..rows.len() {
+            if rows[i].is_dir && rows[i].path == path { return .Some(i) }
+        }
+    }
     if rows[0].is_dir && rows[0].path.is_empty() && rows[0].collapsed { return .Some(0) }
     for i in 0..rows.len() {
         if !rows[i].is_dir && rows[i].file == sel { return .Some(i) }
@@ -80,17 +158,6 @@ priv fn log_file_cursor_row(rows: Vec<TreeRow>, files: Vec<FileChange>, sel: u64
     .None
 }
 
-priv fn log_parent_path(path: str) -> str {
-    let found = -1i64
-    for i in 0..path.len() {
-        if path.byte(i) == '/' { found = i.to_i64() }
-    }
-    if found <= 0 { return "" }
-    let end = found.to_u64()
-    let part: view str = path[0..end]
-    part.clone()
-}
-
 priv fn log_remove_collapsed(mut s: State, path: str) {
     let kept: Vec<str> = []
     for i in 0..s.collapsed.len() {
@@ -110,17 +177,23 @@ pub fn log_first_file_index(s: State) -> u64 {
 
 /// Leaves the files layout back to the revisions list.
 pub fn log_exit_files(mut s: State) {
+    let anchor = detail_anchor(mut s)
     s.files_open = false
+    s.bookmark_diff = ""
     s.files.clear()
     s.file_sel = 0
+    s.file_dir = .None
     s.file_top = 0
     s.collapsed.clear()
+    s.file_filter = ""
     s.focus = Focus.Log
-    s.detail_top = 0
-    s.request_detail(true)
+    s.request_detail(false)
+    s.layout = layout_compute(s.layout.cols, s.layout.rows, s)
+    detail_anchor_restore(mut s, anchor)
 }
 
 priv fn log_files_scroll_detail(mut s: State) {
+    if s.file_dir is .Some(_) { return }
     if s.file_sel < s.files.len() {
         let path = s.files[s.file_sel].path.clone()
         detail_scroll_to_file(mut s, path)
@@ -130,9 +203,31 @@ priv fn log_files_scroll_detail(mut s: State) {
 /// A click on a file row in the files list.
 pub fn log_pick_file(mut s: State, index: u64) {
     s.focus = Focus.Log
-    if index < s.files.len() { s.file_sel = index }
+    if index < s.files.len() {
+        s.file_sel = index
+        s.file_dir = .None
+    }
     log_sel_sync_top(mut s)
     log_files_scroll_detail(mut s)
+}
+
+/// A click on a folder selects it, another one folds or unfolds it.
+pub fn log_pick_folder(mut s: State, path: str) {
+    let again = s.focus == Focus.Log && s.file_dir is .Some(p) && p == path
+    s.focus = Focus.Log
+    s.file_dir = .Some(path.clone())
+    if again { log_file_toggle(mut s) }
+    log_sel_sync_top(mut s)
+}
+
+/// Moves the cursor of the files list to `row`. Only a file scrolls the diff.
+priv fn log_files_select(mut s: State, row: TreeRow) {
+    if row.is_dir {
+        s.file_dir = .Some(row.path.clone())
+    } else {
+        s.file_dir = .None
+        s.file_sel = row.file
+    }
 }
 
 priv fn log_file_sync_top(mut s: State, height: u64) {
@@ -141,7 +236,7 @@ priv fn log_file_sync_top(mut s: State, height: u64) {
         s.file_top = 0
         return
     }
-    let .Some(pos) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+    let .Some(pos) = log_file_cursor_row(rows, s.files, s.file_sel, s.file_dir) else {
         s.file_top = 0
         return
     }
@@ -153,33 +248,20 @@ priv fn log_files_move(mut s: State, down: bool, count: u64, height: u64) {
     if rows.len() == 0 {
         return
     }
-    let .Some(start) = log_file_cursor_row(rows, s.files, s.file_sel) else {
+    let .Some(start) = log_file_cursor_row(rows, s.files, s.file_sel, s.file_dir) else {
         return
     }
-    let pos = start
-    let moved = 0u64
-    if down {
-        let i = pos
-        while i + 1 < rows.len() && moved < count {
-            i += 1
-            if !rows[i].is_dir {
-                pos = i
-                moved += 1
-            }
-        }
+    let last = rows.len() - 1
+    let pos = if down {
+        std.num.min<u64>(start + count, last)
+    } else if start > count {
+        start - count
     } else {
-        let i = pos
-        while i > 0 && moved < count {
-            i -= 1
-            if !rows[i].is_dir {
-                pos = i
-                moved += 1
-            }
-        }
+        0
     }
-    if moved > 0 { s.file_sel = rows[pos].file }
+    log_files_select(mut s, rows[pos])
     s.file_top = kit_window(pos, s.file_top, rows.len(), height)
-    if moved > 0 { log_files_scroll_detail(mut s) }
+    if pos != start { log_files_scroll_detail(mut s) }
 }
 
 priv fn log_files_jump(mut s: State, to_end: bool, height: u64) {
@@ -187,56 +269,22 @@ priv fn log_files_jump(mut s: State, to_end: bool, height: u64) {
     if rows.len() == 0 {
         return
     }
-    let target = 0u64
-    let found = false
-    if to_end {
-        let i = rows.len()
-        while i > 0 {
-            i -= 1
-            if !rows[i].is_dir {
-                target = i
-                found = true
-                break
-            }
-        }
-    } else {
-        for i in 0..rows.len() {
-            if !rows[i].is_dir {
-                target = i
-                found = true
-                break
-            }
-        }
-    }
-    if found {
-        s.file_sel = rows[target].file
-        s.file_top = kit_window(target, s.file_top, rows.len(), height)
-        log_files_scroll_detail(mut s)
-    }
+    let target = if to_end { rows.len() - 1 } else { 0 }
+    log_files_select(mut s, rows[target])
+    s.file_top = kit_window(target, s.file_top, rows.len(), height)
+    log_files_scroll_detail(mut s)
 }
 
+/// Folds or unfolds the folder under the cursor.
 priv fn log_file_toggle(mut s: State) {
-    if s.files.len() == 0 || s.file_sel >= s.files.len() { return }
-    let path = s.files[s.file_sel].path.clone()
-    let parent = log_parent_path(path)
-    if parent.is_empty() { return }
-    let collapsed = s.collapsed.contains(parent)
-    if collapsed {
-        log_remove_collapsed(mut s, parent)
-    } else {
-        s.collapsed.push(parent.clone())
-        let full_rows = tree_rows_with_root(s.files, [], true, s.repo_name)
-        let prefix = "${parent}/"
-        for i in 0..full_rows.len() {
-            if !full_rows[i].is_dir && full_rows[i].path.starts_with(prefix) {
-                s.file_sel = full_rows[i].file
-                break
-            }
-        }
-    }
+    let rows = log_tree_rows(s)
+    let .Some(at) = log_file_cursor_row(rows, s.files, s.file_sel, s.file_dir) else { return }
+    if !rows[at].is_dir { return }
+    let path = rows[at].path.clone()
+    s.file_dir = .Some(path.clone())
+    if rows[at].collapsed { log_remove_collapsed(mut s, path) } else { s.collapsed.push(path) }
     let height = log_files_height(s)
     log_file_sync_top(mut s, height)
-    log_files_scroll_detail(mut s)
 }
 
 priv fn log_draw_file_row(
@@ -322,19 +370,22 @@ priv fn log_file_row_stats(s: State, row: TreeRow) -> (u64, u64, bool) {
 }
 
 priv fn log_files_title(s: State) -> str {
+    let many = s.multi_ids().len()
+    if many > 1 && s.files_rev.contains(" | ") { return "Files (${many} revisions)" }
     if s.files_rev.is_empty() { "Files" } else { "Files (${log_short_rev(s.files_rev)})".clone() }
 }
 
-priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
+priv fn log_draw_files(mut s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
     let title = log_files_title(s)
     kit_title(mut v, s.pal, "1", [title], 0, focused, "")
-    let h = log_list_height(r, 0)
+    let footer = log_files_footer_rows(s)
+    let h = log_list_height(r, footer)
     if h > 0 && r.w > 0 {
         let rows = log_tree_rows(s)
         let total = rows.len()
         let top = kit_scroll(s.file_top, 0, total, h)
         let list_w = log_list_width(r)
-        let cursor = log_file_cursor_row(rows, s.files, s.file_sel)
+        let cursor = log_file_cursor_row(rows, s.files, s.file_sel, s.file_dir)
         let sel_row = 0u64
         let has_sel = false
         if cursor is .Some(c) {
@@ -345,6 +396,8 @@ priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
             v.col(tui.Box { width: .fixed(list_w), height: .fixed(h.to_u16()) }) { mut v =>
                 if s.files.len() == 0 {
                     kit_empty(mut v, s.pal, "No changed files")
+                } else if rows.len() == 0 {
+                    kit_empty(mut v, s.pal, "No matching files")
                 } else {
                     let end = std.num.min<u64>(rows.len(), top + h)
                     for row_i in top..end {
@@ -360,15 +413,18 @@ priv fn log_draw_files(s: State, mut v: tui.View<Msg>, r: Rect, focused: bool) {
                                 let show_stats = stats.2 && (stats.0 > 0 || stats.1 > 0) && (sr.path.is_empty() || hovered)
                                 log_draw_file_row(mut v, s.pal, sr, status, selected, focused, s.file_tree, stats.0, stats.1, show_stats)
                             }
-                            if !is_dir {
-                                v.on_click(Msg.PickFile { index: file_index })
-                            }
+                            v.on_click(if is_dir { Msg.PickFolder { path: sr.path.clone() } } else { Msg.PickFile { index: file_index } })
                         }
                     }
                 }
             }
             if r.w > 1 { kit_scrollbar_for(mut v, s.pal, .Some(Focus.Log), top, total, h) }
         }
+    }
+    if footer > 0 && r.h.to_u64() >= 1 + footer {
+        let open = filter_bar_files_is_open(s)
+        let applied = s.file_filter.clone()
+        filter_bar_draw(mut v, mut s, open, "files-filter", "Filter", applied, r.w)
     }
 }
 
@@ -411,8 +467,10 @@ priv fn log_files_act(mut s: State, act: Act) -> bool {
         .ToggleFileTree => {
             let h = log_height(s)
             s.file_tree = !s.file_tree
+            s.file_dir = .None
             log_file_sync_top(mut s, h)
             files_reorder_detail(mut s)
+            detail_clamp_top(mut s)
             log_files_scroll_detail(mut s)
             true
         }

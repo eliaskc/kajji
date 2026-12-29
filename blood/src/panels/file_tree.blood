@@ -85,6 +85,19 @@ priv fn tree_name_cmp(a: str, b: str) -> i64 {
     0
 }
 
+/// Compares two paths in the order the files view lists them: folder by folder in tree mode, by
+/// the whole path in flat mode.
+pub fn tree_path_cmp(a: str, b: str, as_tree: bool) -> i64 {
+    if !as_tree { return tree_name_cmp(a, b) }
+    let xs = a.split("/")
+    let ys = b.split("/")
+    for i in 0..std.num.min<u64>(xs.len(), ys.len()) {
+        let c = tree_name_cmp(xs[i], ys[i])
+        if c != 0 { return c }
+    }
+    if xs.len() == ys.len() { 0 } else if xs.len() < ys.len() { -1 } else { 1 }
+}
+
 priv fn tree_sort(mut node: TreeNode) {
     node.children.sort_by { a, b =>
         let c = tree_name_cmp(a.name, b.name)

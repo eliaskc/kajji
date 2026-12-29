@@ -93,7 +93,12 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             }
             s.bookmarks_loading = false
             s.bookmarks_all = all
+            // The list may have gained or lost rows: stay on the same bookmark.
+            let was = if s.bookmark_sel < s.bookmarks.len() { s.bookmarks[s.bookmark_sel].clone() } else { Bookmark {} }
             s.bookmarks = bookmarks
+            for i in 0..s.bookmarks.len() {
+                if s.bookmarks[i].name == was.name && s.bookmarks[i].remote == was.remote { s.bookmark_sel = i }
+            }
             bookmarks_loaded(mut s)
             github_prs_refresh(mut s)
         }
@@ -105,22 +110,28 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
         }
         .FilesLoaded { rev, files } => {
             if rev != s.files_rev { return tui.Action.None }
+            let was = if s.file_sel < s.files.len() { s.files[s.file_sel].path.clone() } else { "" }
             s.files = files
-            if s.files_open && s.files.len() > 0 { s.file_sel = log_first_file_index(s) }
-            files_reorder_detail(mut s)
-            log_loaded(mut s)
-            if s.files_open && s.file_sel < s.files.len() {
-                let path = s.files[s.file_sel].path.clone()
-                detail_scroll_to_file(mut s, path)
+            if s.files_open && s.files.len() > 0 {
+                s.file_sel = log_first_file_index(s)
+                for i in 0..s.files.len() {
+                    if s.files[i].path == was { s.file_sel = i }
+                }
             }
+            log_loaded(mut s)
+            // The diff keeps its place when the files layout opens or reloads.
+            if s.detail_top > 0 && !s.detail_loading { detail_sync_file(mut s) }
         }
         .DetailLoaded { gen, detail, error, difft_missing } => {
             if gen != s.detail_gen { return tui.Action.None }
             s.detail_loading = false
             s.detail_error = error
+            let same = !detail.rev.is_empty() && detail.rev == s.detail.rev && detail.is_raw == s.detail.is_raw
+            let keep = if same { detail_anchor(mut s) } else { DetailAnchor {} }
             s.detail = detail
+            if s.detail.rev.contains(" | ") { s.detail.range = detail_range_of(s) }
             if difft_missing { structural_notify_difft_missing(mut s) }
-            detail_loaded(mut s)
+            detail_loaded(mut s, keep)
             s.refresh_stale_detail()
         }
         .OpDone { entry } => op_done(mut s, move entry),
@@ -131,6 +142,8 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 repos_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("bookmark.") {
                 bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("log.") {
+                log_ran(mut s, tag, ok, stdout)
             } else if tag.starts_with("start.") {
                 start_screen_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("recovery.") {
@@ -168,6 +181,7 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             }
         }
         .PickFile { index } => log_pick_file(mut s, index),
+        .PickFolder { path } => log_pick_folder(mut s, path),
         .PickOp { index } => {
             s.focus = Focus.Log
             if index < s.ops.len() { s.op_sel = index }
@@ -184,6 +198,7 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
 
 /// Handles a key, a mouse wheel turn or a paste that no widget took.
 pub fn app_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    detail_check_width(mut s)
     if ev is terminal.Event.Background { light, rgb } {
         s.term_light = light
         // A report without a color (a light/dark switch) makes the last color stale.

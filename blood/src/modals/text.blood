@@ -147,6 +147,11 @@ priv fn modal_wrap_rows(text: str, width: u64) -> u64 {
     if rows == 0 { 1 } else { rows }
 }
 
+/// How many rows `text` takes when it wraps at words into `width` cells.
+priv fn modal_text_rows(text: str, width: u64) -> u64 {
+    detail_wrap_prose(text, width).len()
+}
+
 /// A title row indented by `indent` cells from the modal's inner edge.
 priv fn modal_draw_plain_title(mut v: tui.View<Msg>, pal: Palette, title: str, indent: u8) {
     v.row(tui.Box {
@@ -253,6 +258,7 @@ priv fn modal_title_segs(purpose: Purpose, title: str, subject: Vec<str>) -> Vec
         .Rebase => return modal_action_suffix_segs(title, "Rebase", " onto"),
         .Squash => return modal_action_suffix_segs(title, "Squash", " into"),
         .BookmarkMove => return modal_action_suffix_segs(title, "Move", " to"),
+        .BookmarkResetOrigin => return modal_action_suffix_segs(title, "Reset", " to origin"),
         .BookmarkSet => {
             if title.starts_with("Set bookmark") {
                 modal_seg_push(mut out, 1, "Set bookmark")

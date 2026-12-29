@@ -1,6 +1,59 @@
 /// Everything above the diff: the commit, its description and the diff stat.
 namespace kajji
 
+/// The first rows of a diff of several revisions: how many, whose and from when.
+priv fn detail_draw_range(mut v: tui.View<Msg>, s: State, kind: DetailRowKind) {
+    let r = s.detail.range
+    let b = detail_text_new()
+    let bg = s.pal.background
+    if kind == DetailRowKind.RangeCount {
+        detail_text_push(mut b, "${r.count} revisions", s.pal.accent, bg, 0)
+        if r.hidden > 0 { detail_text_push(mut b, " (${r.hidden} elided)", s.pal.text_muted, bg, 0) }
+        detail_text_push(mut b, "  ${r.span}", s.pal.text_muted, bg, 0)
+    } else if kind == DetailRowKind.RangeAuthors {
+        detail_text_push(mut b, r.authors_label, s.pal.text_muted, bg, 0)
+        detail_text_push(mut b, r.authors, s.pal.accent, bg, 0)
+    } else {
+        detail_text_push(mut b, "Committed: ", s.pal.text_muted, bg, 0)
+        detail_text_push(mut b, r.committed, s.pal.accent, bg, 0)
+    }
+    kit_text_row(mut v, Text { s: b.s, spans: b.spans }, tui.TextOptions { width: .Fill, foreground: s.pal.text, background: bg })
+}
+
+/// Describes the marked revisions for the header above their combined diff.
+pub fn detail_range_of(s: State) -> DetailRange {
+    let ids = s.multi_ids()
+    let out = DetailRange {}
+    if ids.len() < 2 { return out }
+    let people: Vec<str> = []
+    let newest = ""
+    let oldest = ""
+    let from = ""
+    let to = ""
+    for c in s.commits {
+        if !s.marked.contains(c.rev()) { continue }
+        let who = if c.email.is_empty() { c.author.clone() } else { "${c.author} <${c.email}>" }
+        if !people.contains(who) { people.push(who) }
+        let when = if c.committed.is_empty() { c.timestamp.clone() } else { c.committed.clone() }
+        if newest.is_empty() {
+            newest = detail_first_chars(c.change_id, 8)
+            to = when.clone()
+        }
+        oldest = detail_first_chars(c.change_id, 8)
+        from = when
+    }
+    out.count = ids.len()
+    out.hidden = s.marked_hidden.len()
+    out.span = "${oldest}..${newest}"
+    out.authors_label = if people.len() == 1 { "Author:    " } else { "Authors:   " }
+    let extra = if people.len() > 3 { people.len() - 3 } else { 0 }
+    people.truncate(3)
+    out.authors = std.text.join(people, ", ")
+    if extra > 0 { out.authors.push(" +${extra}") }
+    out.committed = "${from} — ${to}"
+    out
+}
+
 priv fn detail_draw_header_id(mut v: tui.View<Msg>, s: State, width: u64) {
     if !s.bookmark_diff.is_empty() {
         let bg = s.pal.background
