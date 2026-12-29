@@ -141,7 +141,7 @@ jobs:
           # Mac binaries, in one job so that only one Mac runner is needed.
           - target: darwin-arm64
             also: darwin-x64
-            runner: macos-15
+            runner: macos-26
           - target: linux-x64
             runner: ubuntu-22.04
           - target: linux-arm64
@@ -262,9 +262,9 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            runner: macos-15
+            runner: macos-26
           - target: darwin-x64
-            runner: macos-15-intel
+            runner: macos-26-intel
           - target: linux-x64
             runner: ubuntu-22.04
           - target: linux-arm64
