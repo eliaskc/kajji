@@ -9,7 +9,8 @@ home directory: no user config, no update check, no what's-new screen. The apps 
 that a busy moment hits both. The process never gets a hint about being measured.
 
 Only reads the repositories, but the apps snapshot the working copy like jj does: use copies.
-The selected revision must not be empty, since the empty-revision animation never stops drawing.
+The revisions it visits must not be empty, since the empty-revision animation never stops
+drawing: leave merges out of the log with --revset "ancestors(@) ~ merges()".
 
   first_frame    launch to the first panel title on screen
   log            launch to the first revision
@@ -139,14 +140,14 @@ class App:
         os.close(self.fd)
 
 
-def once(binary, repo, keys, burst):
+def once(binary, repo, keys, burst, revset):
     home = tempfile.mkdtemp(prefix="kajji-bench-")
     try:
         os.makedirs(home + "/.config/kajji")
         with open(home + "/.config/kajji/config.json", "w") as f:
             json.dump({"autoUpdatesDisabled": True, "whatsNewDisabled": True, "diff": {"layout": "unified", "engine": "textual"}}, f)
         with open(home + "/jj.toml", "w") as f:
-            f.write('[user]\nname = "Bench"\nemail = "bench@example.com"\n[revsets]\nlog = "ancestors(@)"\n')
+            f.write('[user]\nname = "Bench"\nemail = "bench@example.com"\n[revsets]\nlog = "%s"\n' % revset)
         app = App(binary, repo, home)
         try:
             r = {}
@@ -208,6 +209,7 @@ def main():
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--keys", type=int, default=30)
     ap.add_argument("--burst", type=int, default=200)
+    ap.add_argument("--revset", default="ancestors(@)", help="what the log shows")
     ap.add_argument("--max-load", type=float, default=0, help="wait before each launch until the load average is below this")
     ap.add_argument("--out")
     o = ap.parse_args()
@@ -218,7 +220,7 @@ def main():
         for i in range(o.runs + 1):  # The first round warms the file cache and is not counted.
             for a, binary in (apps if i % 2 else apps[::-1]):
                 wait_for_quiet(o.max_load)
-                r = once(binary, repo, o.keys if i else 3, o.burst if i else 10)
+                r = once(binary, repo, o.keys if i else 3, o.burst if i else 10, o.revset)
                 if i:
                     got[a].append(r)
         out[name] = {}
