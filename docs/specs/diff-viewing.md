@@ -53,6 +53,6 @@ The textual renderer consumes `jj diff -r <rev> --git --ignore-working-copy`.
 
 ## References
 
-- [diff-renderer.md](../../ts/docs/diff-renderer.md) (TypeScript renderer design notes)
+- [diff-renderer.md](https://github.com/eliaskc/kajji/blob/v0.20.1/docs/specs/diff-renderer.md) (TypeScript renderer design notes)
 - `src/panels/detail/*`
 - `src/diff/*`

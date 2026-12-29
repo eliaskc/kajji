@@ -10,12 +10,12 @@ Generate release notes and update CHANGELOG.md.
 
 1. Get latest tag: `git tag --sort=-version:refname | head -1`
 2. Get commits with hashes: `git log <tag>..HEAD --format='%h|%s|%b---'`
-3. Get version from package.json
+3. Get version from package.blood
 4. For each commit, gather context progressively (see below)
 5. Generate release notes with references
 6. Prepend to CHANGELOG.md
 7. Check README.md — update feature checklists, fix broken links
-8. Bump version in package.json
+8. Bump version in package.blood, then run `bun scripts/stamp.ts`
 
 Only ask user if: no tags exist, or commit range is ambiguous.
 

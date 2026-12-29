@@ -1,10 +1,9 @@
 // Drives the Blood build of kajji in a virtual terminal and prints its screen as text.
 //
-//   bun scripts/shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
+//   bun scripts/shot.ts [--bin PATH] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
 //
 // `--svg FILE` also saves the final screen as an SVG image, with its colors. The app follows
 // `NO_COLOR` and `TERM`, so unset `NO_COLOR` and set `TERM=xterm-256color` to see them.
-// `--ts` launches the TypeScript kajji instead, to compare the two side by side.
 //
 // Steps run in order:
 //   type:TEXT     type literal characters
@@ -20,7 +19,6 @@ let bin = resolve(root, "kajji")
 let cwd = root
 let cols = 120
 let rows = 36
-let ts = false
 let svg = ""
 const steps: string[] = []
 
@@ -28,7 +26,6 @@ const argv = process.argv.slice(2)
 for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === "--bin") bin = resolve(argv[++i]!)
-    else if (arg === "--ts") ts = true
     else if (arg === "--svg") svg = resolve(argv[++i]!)
     else if (arg === "--cwd") cwd = resolve(argv[++i]!)
     else if (arg === "--cols") cols = Number(argv[++i])
@@ -40,16 +37,8 @@ const terminal = await TerminalControl.make()
 let failed = false
 try {
     const session = await terminal.launch({
-        command: ts
-            ? [
-                  process.execPath,
-                  "--preload",
-                  Bun.resolveSync("@opentui/solid/preload", resolve(root, "ts")),
-                  resolve(root, "ts/src/index.tsx"),
-              ]
-            : [bin],
+        command: [bin],
         cwd,
-        ...(ts ? { host: "opentui" as const } : {}),
         viewport: { cols, rows },
         inheritEnv: true,
     })

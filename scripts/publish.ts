@@ -3,12 +3,12 @@
  * Usage: bun run scripts/publish.ts [--tag <tag>] [--dry-run]
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { $ } from "bun"
+import { info } from "./npm/info"
+import { readVersion } from "./stamp"
 
-const pkg = JSON.parse(readFileSync("package.json", "utf-8"))
-const version = pkg.version
+const version = readVersion()
 
 const args = process.argv.slice(2)
 const dryRun = args.includes("--dry-run")
@@ -123,8 +123,8 @@ mkdirSync(wrapperDir, { recursive: true })
 mkdirSync(`${wrapperDir}/bin`, { recursive: true })
 mkdirSync(`${wrapperDir}/scripts`, { recursive: true })
 
-cpSync("bin/kajji", `${wrapperDir}/bin/kajji`)
-cpSync("scripts/postinstall.mjs", `${wrapperDir}/scripts/postinstall.mjs`)
+cpSync("scripts/npm/bin/kajji", `${wrapperDir}/bin/kajji`)
+cpSync("scripts/npm/postinstall.mjs", `${wrapperDir}/scripts/postinstall.mjs`)
 cpSync("README.md", `${wrapperDir}/README.md`)
 cpSync("LICENSE", `${wrapperDir}/LICENSE`)
 
@@ -136,16 +136,10 @@ for (const { os, arch } of platforms) {
 const wrapperPkg = {
     name: "kajji",
     version,
-    description: pkg.description,
     bin: { kajji: "./bin/kajji" },
     scripts: { postinstall: "node ./scripts/postinstall.mjs" },
     optionalDependencies: optionalDeps,
-    repository: pkg.repository,
-    homepage: pkg.homepage,
-    bugs: pkg.bugs,
-    keywords: pkg.keywords,
-    author: pkg.author,
-    license: pkg.license,
+    ...info,
 }
 
 writeFileSync(`${wrapperDir}/package.json`, JSON.stringify(wrapperPkg, null, 2))

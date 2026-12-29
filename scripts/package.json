@@ -1,0 +1,20 @@
+{
+    "name": "kajji-scripts",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "check": "tsc --noEmit",
+        "lint": "oxlint && oxfmt --check",
+        "lint:fix": "oxlint --fix && oxfmt",
+        "test": "bun test",
+        "test:e2e": "bun test --path-ignore-patterns '__never__' --max-concurrency 1 ./tests/e2e"
+    },
+    "devDependencies": {
+        "@kitlangton/terminal-control": "1.2.1",
+        "@pierre/highlights": "0.7.0",
+        "@types/bun": "1.4.5",
+        "oxfmt": "0.63.0",
+        "oxlint": "1.78.0",
+        "typescript": "^5"
+    }
+}

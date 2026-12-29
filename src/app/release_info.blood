@@ -1,5 +1,5 @@
 /// What this build is: its version and the changelog it shipped with. `scripts/stamp.ts`
-/// writes this file from `package.json` and `CHANGELOG.md`; do not edit it by hand.
+/// writes this file from `package.blood` and `CHANGELOG.md`; do not edit it by hand.
 namespace kajji
 
 pub const release_version: str = "0.21.0"

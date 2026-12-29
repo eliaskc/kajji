@@ -2,7 +2,7 @@
 /// the subcommands.
 namespace kajji
 
-/// The version of this build, stamped from `package.json` by `scripts/stamp.ts`.
+/// The version of this build, stamped from `package.blood` by `scripts/stamp.ts`.
 pub fn cli_version() -> str {
     release_version
 }

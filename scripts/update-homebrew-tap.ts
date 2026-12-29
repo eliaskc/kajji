@@ -20,6 +20,7 @@ import { mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { $ } from "bun"
+import { readVersion } from "./stamp"
 
 const args = process.argv.slice(2)
 const positional = args.filter((a) => !a.startsWith("--"))
@@ -30,8 +31,7 @@ const phase: "check" | "push" | "both" = flags.has("--check")
       ? "push"
       : "both"
 
-const pkg = JSON.parse(readFileSync("package.json", "utf-8"))
-const version = positional[0] || pkg.version
+const version = positional[0] || readVersion()
 const tapRepo = process.env.HOMEBREW_TAP_REPO || "eliaskc/homebrew-tap"
 let tapToken = process.env.HOMEBREW_TAP_TOKEN
 if (!tapToken) {

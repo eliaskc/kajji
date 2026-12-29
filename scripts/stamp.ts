@@ -1,5 +1,5 @@
 /**
- * Stamp the app's release info from package.json and CHANGELOG.md.
+ * Stamp the app's release info from package.blood and CHANGELOG.md.
  *
  *   bun scripts/stamp.ts          write src/app/release_info.blood
  *   bun scripts/stamp.ts --check  fail if the committed file is out of date
@@ -10,6 +10,9 @@ import { join } from "node:path"
 import { parseArgs } from "node:util"
 
 export const RELEASE_INFO_PATH = "src/app/release_info.blood"
+
+/** The package's own version field in `package.blood`, which is the released version. */
+const VERSION_FIELD = /^( {4}version: ")([^"]*)(")$/gm
 
 const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -37,7 +40,7 @@ export function renderReleaseInfo(version: string, changelog: string): string {
     }
     return [
         "/// What this build is: its version and the changelog it shipped with. `scripts/stamp.ts`",
-        "/// writes this file from `package.json` and `CHANGELOG.md`; do not edit it by hand.",
+        "/// writes this file from `package.blood` and `CHANGELOG.md`; do not edit it by hand.",
         "namespace kajji",
         "",
         `pub const release_version: str = "${version}"`,
@@ -50,14 +53,26 @@ export function renderReleaseInfo(version: string, changelog: string): string {
     ].join("\n")
 }
 
+export function packageVersion(source: string): string {
+    const fields = [...source.matchAll(VERSION_FIELD)]
+    if (fields.length !== 1) throw new Error("package.blood must have exactly one version field")
+    return fields[0]![2]!
+}
+
+export function setPackageVersion(source: string, version: string): string {
+    packageVersion(source)
+    return source.replace(VERSION_FIELD, (_, start, _old, end) => `${start}${version}${end}`)
+}
+
+export function readVersion(root = "."): string {
+    return packageVersion(readFileSync(join(root, "package.blood"), "utf-8"))
+}
+
 export function readReleaseInputs(root = "."): ReleaseInputs {
-    const packageJson: unknown = JSON.parse(readFileSync(join(root, "package.json"), "utf-8"))
-    if (typeof packageJson !== "object" || packageJson === null) {
-        throw new Error("package.json must contain an object")
+    return {
+        version: readVersion(root),
+        changelog: readFileSync(join(root, "CHANGELOG.md"), "utf-8"),
     }
-    const version = (packageJson as { version?: unknown }).version
-    if (typeof version !== "string") throw new Error("package.json has no version string")
-    return { version, changelog: readFileSync(join(root, "CHANGELOG.md"), "utf-8") }
 }
 
 export function expectedReleaseInfo(root = "."): { version: string; contents: string } {

@@ -62,11 +62,11 @@ Run the checks and tests:
 blood test                 # Blood tests
 blood check                # types and ownership
 blood lint                 # Blood linter
-bun install                # scripts and terminal tests only
-bun run test:e2e           # terminal workflows, after building ./kajji
+bun install --cwd scripts  # scripts and terminal tests only
+bun run --cwd scripts test:e2e  # terminal workflows, after building ./kajji
 ```
 
-See [AGENTS.md](./AGENTS.md) for details. The TypeScript app that kajji used to be is in [ts/](./ts/README.md).
+See [AGENTS.md](./AGENTS.md) for details. Up to 0.20.1 kajji was a TypeScript app; its source is at [v0.20.1](https://github.com/eliaskc/kajji/tree/v0.20.1).
 
 ## Usage
 
@@ -147,7 +147,7 @@ Kajji reads JSONC config from `~/.config/kajji/config.json` (comments and traili
 Common settings include:
 
 - `ui.themeMode`: `system`, `dark`, or `light`
-- `ui.syntaxTheme`: syntax highlighting themes for diffs, for example `{"dark": "dracula", "light": "github-light"}` (defaults `ayu-dark` and `ayu-light`; names match the TypeScript app)
+- `ui.syntaxTheme`: syntax highlighting themes for diffs, for example `{"dark": "dracula", "light": "github-light"}` (defaults `ayu-dark` and `ayu-light`)
 - `ui.showFileTree`: show files as a tree or flat list
 - `diff.layout`: `auto`, `unified`, or `split`
 - `diff.autoSwitchWidth`: detail panel width where `auto` switches to split view

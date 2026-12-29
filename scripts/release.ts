@@ -3,13 +3,13 @@
  *
  * Usage: bun run scripts/release.ts [version]
  *
- * version: patch | minor | major | x.y.z (optional, defaults to package.json)
+ * version: patch | minor | major | x.y.z (optional, defaults to package.blood)
  *
  * Prerequisites:
  * - CHANGELOG.md updated (use /changelog skill first)
  *
  * This script:
- * 1. Bumps version in package.json
+ * 1. Bumps version in package.blood
  * 2. Builds binaries
  * 3. Publishes to npm
  * 4. Creates GitHub release
@@ -17,10 +17,9 @@
 
 import { execSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { readVersion, setPackageVersion } from "./stamp"
 
-const packageJson = readFileSync("package.json", "utf-8")
-const pkg = JSON.parse(packageJson)
-const currentVersion = pkg.version
+const currentVersion = readVersion()
 
 function run(cmd: string, opts?: { inherit?: boolean; canFail?: boolean }): string {
     try {
@@ -99,13 +98,10 @@ if (versionArg) {
 console.log(`New version: ${newVersion}\n`)
 
 if (newVersion !== currentVersion) {
-    console.log("Updating package.json...")
-    pkg.version = newVersion
-    const updatedPackageJson = packageJson.replace(
-        /"version":\s*"[^"]+"/,
-        `"version": "${newVersion}"`,
-    )
-    writeFileSync("package.json", updatedPackageJson)
+    console.log("Updating package.blood...")
+    const source = readFileSync("package.blood", "utf-8")
+    writeFileSync("package.blood", setPackageVersion(source, newVersion))
+    run("bun scripts/stamp.ts")
 }
 
 console.log("Skipping commit, tag, and push (local release only)...")

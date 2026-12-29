@@ -1,0 +1,19 @@
+{
+    "tabWidth": 4,
+    "useTabs": false,
+    "semi": false,
+    "sortImports": {
+        "partitionByNewline": true,
+        "newlinesBetween": false
+    },
+    "sortPackageJson": false,
+    "ignorePatterns": [
+        "node_modules",
+        "bun.lock",
+        "**/*.md",
+        "**/*.yml",
+        "**/*.yaml",
+        "**/*.css",
+        "**/*.html"
+    ]
+}
