@@ -1,0 +1,584 @@
+namespace kajji.tests
+
+test "browses revisions and keeps the detail panel in sync" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.see(["1 Revisions", "2 Bookmarks", "3 Detail", "ui.txt"])
+            k.keys("j")
+            k.see_only(["fixture: parser change", "parser.txt"], ["ui.txt"])
+            k.keys("k")
+            k.see(["fixture: UI change", "ui.txt"])
+        }?
+    }
+}
+
+test "keeps the latest detail after rapid revision changes and revisits" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            // No waits between the selection keys. Finish away from the first detail.
+            k.keys("jkjj")
+            k.see_only(["base.txt"], ["ui.txt", "parser.txt"])
+            k.keys("kkj")
+            k.see_only(["parser.txt"], ["ui.txt"])
+            k.keys("k")
+            k.see(["ui detail marker"])
+        }?
+    }
+}
+
+test "scrolls variable-height revision, filtered, and operation logs" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        for i in 0..70 {
+            f.jj(["new", "--before", "@", "--no-edit", "-m", "virtual-history-${three(i)}"])
+        }
+        open(f, "ui detail marker") { mut k =>
+            let down = "jjjjjjjjjjjjjjjjjjjj"
+            k.keys(down)
+            k.see(["virtual-history-050"])
+            k.keys("/")
+            k.input()
+            k.keys("all()")
+            k.see(["virtual-history-069"])
+            k.keys(enter)
+            k.until("the filter to close") { k =>
+                !k.screen.modes().cursor_visible && k.text().contains("ui detail marker 0")
+            }
+            k.settle(50)
+            k.keys(down)
+            k.see(["virtual-history-050"])
+            let operations: Vec<str> = []
+            for id in f.jj(["op", "log", "--no-graph", "-T", "id.short(8) ++ \"\\n\""]).split("\n") {
+                operations.push(id.clone())
+            }
+            k.keys("]")
+            k.see([operations[0].clone()])
+            k.keys(down)
+            k.see([operations[20].clone()])
+            k.resize(100, 24)
+            k.see([operations[20].clone()])
+        }?
+    }
+}
+
+/// The first "ui detail marker N" on the screen, or "".
+priv fn top_marker(k: Kajji) -> str {
+    for row in 0..k.screen.rows() {
+        let line = k.screen.row_text(row)
+        if (try line.find("ui detail marker ")).ok() is .Some(at) {
+            let rest = line[at + 17..]
+            let n = 0
+            while n < rest.len() && rest.byte(n) >= '0' && rest.byte(n) <= '9' { n += 1 }
+            return rest[..n].clone()
+        }
+    }
+    ""
+}
+
+test "keeps the top source line when toggling diff style" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.config("{ \"diff\": { \"layout\": \"unified\" } }")?
+        f.write("ui.txt", lines(100) { i => "ui detail marker ${i} old" })
+        f.jj(["commit", "-m", "fixture: old lines"])
+        f.write("ui.txt", lines(100) { i => "ui detail marker ${i} new" })
+        f.jj(["describe", "-m", "fixture: UI change"])
+        open(f, "ui detail marker") { mut k =>
+            k.resize(200, 36)
+            k.keys("3")
+            k.settle(250)
+            let down = ""
+            for _ in 0..145 { down.push("j") }
+            k.keys(down)
+            k.see_only([], ["ui detail marker 0"])
+            k.settle(250)
+            let top = top_marker(k)
+            std.test.assert_msg(top != "", "a marker on screen")
+            for _ in 0..4 {
+                k.keys("v")
+                k.settle(250)
+                std.test.assert_eq_str("top line after a toggle", top_marker(k), top)
+            }
+            // A second toggle can arrive before the first one has settled its scroll position.
+            // Start from split, so the first toggle of each pair grows the content.
+            k.keys("v")
+            k.settle(250)
+            for gap in [10u64, 20, 30, 40] {
+                k.keys("v")
+                k.wait(gap)
+                k.keys("v")
+                k.settle(250)
+                std.test.assert_eq_str("top line after two toggles", top_marker(k), top)
+            }
+        }?
+    }
+}
+
+test "scrolls jj-formatter output and resizes without blank rows" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.config("{ \"diff\": { \"engine\": \"jj-formatter\" } }")?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("3")
+            k.keys("jjjjjjjjjjjjjjjjjjjjjjjjj")
+            k.see_only(["ui detail marker 25"], ["ui detail marker 0"])
+            k.resize(80, 24)
+            k.see(["ui detail marker 25"])
+            k.keys("kkkkkkkkkkkkkkkkkkkkkkkkk")
+            k.see(["ui detail marker 0"])
+        }?
+    }
+}
+
+test "browses virtual bookmarks and all files in a large summary" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        std.sys.Fs.make_dir_all("${f.repo}/z-many")?
+        for i in 0..120 { f.write("z-many/row-${three(i)}.txt", "file ${i}\n") }
+        let create: Vec<str> = ["bookmark", "create"]
+        for i in 0..100 { create.push("virtual-${three(i)}") }
+        f.jj(create)
+        f.jj(["git", "remote", "add", "origin", "file:///nonexistent-kajji-e2e-remote"])
+        let commit = f.jj(["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
+        let refs = lines(100) { i => "create refs/remotes/origin/remote-${three(i)} ${commit}" }
+        std.sys.write_text("${f.root}/refs", refs)?
+        run(["sh", "-c", "git update-ref --stdin < ../refs"], f.repo, f.root)
+        f.jj(["git", "import"])
+        open(f, "row-000.txt") { mut k =>
+            let down = "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj"
+            k.keys("3")
+            k.keys("${down}${down}${down}jj")
+            k.see(["row-119.txt"])
+            k.keys("2")
+            k.keys(down)
+            k.see(["virtual-036"])
+            k.resize(100, 24)
+            k.see(["virtual-036"])
+            k.keys("-")
+            k.see(["remote only"])
+            k.keys(down)
+            k.see(["remote-036"])
+            k.keys("-")
+            k.see(["deleted only"])
+            k.keys("-")
+            k.see_only([], ["deleted only"])
+            k.keys("/")
+            k.input()
+            k.keys("virtual-099")
+            k.see(["virtual-099"])
+            k.keys(escape)
+            k.settle(100)
+            k.keys("1")
+            k.keys(ctrl_x)
+            k.see(["1 Files ("])
+            k.settle(100)
+            k.keys("1")
+            k.keys("-")
+            k.keys(down)
+            k.see(["row-034.txt"])
+            k.keys("-")
+            k.settle(100)
+            for _ in 0..5 { k.keys("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkk") }
+            k.keys(enter)
+            k.see(["▶"])
+            k.keys(enter)
+            k.see(["▼"])
+            k.keys("/")
+            k.input()
+            k.keys("row-119")
+            k.see(["row-119.txt"])
+            k.keys(escape)
+            k.resize(120, 36)
+            k.see(["row-119.txt"])
+        }?
+    }
+}
+
+test "accepts text at the first visible bookmark modal cursor" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.keys("c")
+            k.until("the bookmark field") { k =>
+                k.screen.modes().cursor_visible && k.text().contains("Create Bookmark")
+            }
+            // No settling here: a visible cursor must accept input.
+            k.keys("immediate-input")
+            k.see(["immediate-input"])
+            k.keys(escape)
+        }?
+    }
+}
+
+test "submits bookmark text and Enter in one input packet" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.keys("c")
+            k.see(["Create Bookmark"])
+            k.input()
+            k.keys("immediate-submit\r")
+            k.see_only([], ["Create Bookmark"])
+            k.eventually("the bookmark") { => f.has_bookmark("immediate-submit") }
+        }?
+    }
+}
+
+test "creates and deletes a bookmark" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.keys("c")
+            k.see(["Create Bookmark"])
+            k.input()
+            k.keys("e2e-bookmark")
+            k.see(["e2e-bookmark"])
+            k.keys(enter)
+            k.eventually("the bookmark") { => f.has_bookmark("e2e-bookmark") }
+            k.keys(ctrl_r)
+            k.settle(250)
+            k.keys("2")
+            k.keys("d")
+            k.see(["Delete bookmark e2e-bookmark?"])
+            k.keys("y")
+            k.eventually("the bookmark to go") { => !f.has_bookmark("e2e-bookmark") }
+        }?
+    }
+}
+
+test "refreshes cached working-copy details after external edits" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            f.write("ui.txt", "external detail update\n")
+            f.jj(["describe", "-m", "external subject update"])
+            k.see_only(["external subject update", "external detail update"], ["ui detail marker"])
+            k.keys("jk")
+            k.see(["external detail update"])
+        }?
+    }
+}
+
+test "snapshots external file edits on poll and on terminal focus" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            // No jj command snapshots this edit on the app's behalf.
+            f.write("ui.txt", "poll snapshot marker\n")
+            k.see(["poll snapshot marker"])
+            k.keys(focus_out)
+            f.write("ui.txt", "focus snapshot marker\n")
+            k.keys(focus_in)
+            k.see(["focus snapshot marker"])
+            f.jj(["bookmark", "create", "external-refresh-bookmark", "-r", "@"])
+            k.see(["external-refresh-bookmark"])
+            k.keys("jk")
+            k.see(["focus snapshot marker"])
+        }?
+    }
+}
+
+test "enters diff mode for the selected revision and returns to normal mode" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("3")
+            k.see(["wrap"])
+            k.keys("jjjjjjjjjjjjjjjjjjjjjjjjjjjjjj")
+            k.see_only(["ui detail marker 15"], ["ui detail marker 0"])
+            k.keys(ctrl_x)
+            k.see_only(
+                ["1 Files (", "2 Revisions", "3 Detail", "ui.txt", "ui detail marker 15", "DIFF"],
+                ["ui detail marker 0"],
+            )
+            // Test one finished layout change, not two rapid ones.
+            k.settle(100)
+            k.keys(ctrl_x)
+            k.see_only(
+                ["1 Revisions", "2 Bookmarks", "4 Command log", "ui detail marker 15", "NORMAL"],
+                ["ui detail marker 0", "1 Files ("],
+            )
+        }?
+    }
+}
+
+test "filters and executes a command from the command palette" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys(ctrl_p)
+            k.see(["Commands"])
+            k.keys("describe")
+            k.see_only(["Describe", "describe"], ["New menu", "Open (direct)"])
+            k.keys(enter)
+            k.see_only(["Describe", "Body"], ["Commands"])
+            k.keys(escape)
+            k.see_only(["fixture: UI change"], ["Body", "Search"])
+        }?
+    }
+}
+
+test "updates a revision description from the Describe modal" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("d")
+            k.see(["Describe", "Body"])
+            k.keys(end)
+            k.keys(" updated through modal")
+            k.see(["fixture: UI change updated through modal"])
+            k.keys(enter)
+            k.see_only(["fixture: UI change updated through modal"], ["Body"])
+            k.eventually("jj to describe it") { => f.description() == "fixture: UI change updated through modal\n" }
+        }?
+    }
+}
+
+test "cancels Describe edits without changing the revision" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("d")
+            k.see(["Body"])
+            k.input()
+            k.keys(end)
+            k.keys(" should be discarded")
+            k.see(["fixture: UI change should be discarded"])
+            k.keys(escape)
+            k.see_only([], ["Body", "should be discarded"])
+            std.test.assert_eq_str("description", f.description(), "fixture: UI change\n")
+        }?
+    }
+}
+
+test "undoes a description update" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("d")
+            k.see(["Body"])
+            k.input()
+            k.keys(end)
+            k.keys(" then undo")
+            k.see(["fixture: UI change then undo"])
+            k.keys(enter)
+            k.see_only(["fixture: UI change then undo"], ["Body"])
+            k.eventually("jj to describe it") { => f.description() == "fixture: UI change then undo\n" }
+            k.keys("u")
+            k.see(["Undo last operation?"])
+            k.keys("y")
+            k.see_only(["fixture: UI change"], ["then undo"])
+            k.eventually("jj to undo it") { => f.description() == "fixture: UI change\n" }
+        }?
+    }
+}
+
+/// Pushes `feat/reset` to a local origin, then rewrites its commit.
+priv fn Fixture.rewrite_after_push(f: Fixture) needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let remote = "${f.root}/origin.git"
+    run(["git", "init", "--bare", "--quiet", remote.clone()], f.root, f.root)
+    f.jj(["git", "remote", "add", "origin", remote])
+    f.jj(["bookmark", "create", "feat/reset", "-r", "@-"])
+    f.jj(["git", "push", "--bookmark", "feat/reset"])
+    f.jj(["describe", "-r", "@-", "-m", "fixture: parser change (rewritten)"]);
+    ()
+}
+
+/// Whether the local `feat/reset` points where origin's does.
+priv fn Fixture.matches_origin(f: Fixture) -> bool needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let template = "if(remote, remote, \"local\") ++ \" \" ++ if(normal_target, normal_target.commit_id(), \"\") ++ \"\\n\""
+    let local = ""
+    let origin = ""
+    for line in f.jj(["bookmark", "list", "--all-remotes", "feat/reset", "--template", template]).split("\n") {
+        if line.starts_with("local ") { local = line[6..] }
+        if line.starts_with("origin ") { origin = line[7..] }
+    }
+    origin != "" && local == origin
+}
+
+/// Origin's version is back and the rewritten commit is gone.
+priv fn Fixture.was_reset(f: Fixture) -> bool needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    f.matches_origin() && f.jj(["log", "-r", "divergent()", "--no-graph", "-T", "commit_id"]) == ""
+}
+
+test "resets a bookmark to origin from the bookmarks panel" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.rewrite_after_push()
+        assert !f.matches_origin()
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.see(["feat/reset*"])
+            k.keys("R")
+            k.see(["Reset feat/reset to origin", "reset and abandon it"])
+            k.keys("a")
+            k.eventually("the reset") { => f.was_reset() }
+        }?
+    }
+}
+
+test "resets a bookmark to origin from the compare view" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.rewrite_after_push()
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.see(["feat/reset*"])
+            k.keys("C")
+            k.see(["reset to origin"])
+            k.keys("R")
+            k.see(["Reset feat/reset to origin", "reset and abandon it"])
+            k.keys("a")
+            k.eventually("the reset") { => f.was_reset() }
+        }?
+    }
+}
+
+test "restores a deleted bookmark from the deleted-only view" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.rewrite_after_push()
+        f.jj(["bookmark", "delete", "feat/reset"])
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.keys("-")
+            k.see(["remote only"])
+            k.keys("-")
+            k.see(["deleted only", "feat/reset"])
+            k.settle(100)
+            let status = k.screen.row_text(k.screen.rows() - 1)
+            std.test.assert_msg(status.contains("c create"), "status bar offers create: ${status}")
+            for hidden in ["n new", "e edit", "d delete", "r rename", "open PR", "compare"] {
+                std.test.assert_msg(!status.contains(hidden), "status bar hides ${hidden}: ${status}")
+            }
+            k.keys("C")
+            k.see(["needs a bookmark that is not deleted"])
+            k.keys("R")
+            k.see(["Reset feat/reset to origin?"])
+            k.keys("y")
+            k.eventually("the bookmark") { => f.matches_origin() }
+            k.see(["No deleted bookmarks"])
+        }?
+    }
+}
+
+/// Runs a command from the palette. Its title is also in the unfiltered list, so wait for the
+/// query and the filtered result before submitting.
+priv fn Kajji.palette(mut k: Kajji, query: str, title: str) needs {
+    std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc
+} {
+    k.keys(ctrl_p)
+    k.see(["Commands"])
+    k.input()
+    k.keys(query)
+    k.see_only([query.clone(), title.clone()], ["Unavailable", "Open (direct)"])
+    k.keys(enter)
+}
+
+test "navigates between files in diff mode" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys(ctrl_x)
+            k.see_only(
+                ["1 Files (", "DIFF", "ui.txt", "view.txt", "ui detail marker"],
+                ["view detail marker"],
+            )
+            k.resize(200, 36)
+            k.keys("3")
+            k.see(["wrap"])
+            k.palette("next file", "Next file")
+            k.see_only(["view detail marker"], ["Commands", "ui detail marker"])
+            k.palette("previous file", "Previous file")
+            k.see_only(["ui detail marker"], ["Commands"])
+            // The first hunk is in ui.txt and the next in view.txt. Go through them again
+            // after moving between files and after the rows have been laid out anew.
+            for cols in [200u64, 100] {
+                k.resize(cols, 36)
+                k.settle(100)
+                k.keys("]")
+                k.settle(100)
+                k.keys("]")
+                k.see_only(["view detail marker"], ["ui detail marker"])
+                k.keys("[")
+                k.see(["ui detail marker"])
+                k.palette("previous file", "Previous file")
+                k.see_only(["ui detail marker"], ["Commands"])
+            }
+        }?
+    }
+}
+
+test "reports a failed operation in the command log" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("2")
+            k.keys("c")
+            k.see(["Create Bookmark"])
+            k.input()
+            k.keys("invalid:name")
+            k.see(["invalid:name"])
+            k.keys(enter)
+            k.resize(200, 36)
+            k.see(["expected <EOI>"])
+            // The unfocused command log is short. Focus it so the full error fits.
+            k.keys("4")
+            k.see(["invalid:name", "expected <EOI>"])
+            std.test.assert_msg(!f.has_bookmark("invalid:name"), "no such bookmark")
+        }?
+    }
+}
+
+test "preserves selection across terminal resizes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("j")
+            k.see_only(["fixture: parser change", "parser.txt"], ["ui.txt"])
+            k.resize(80, 24)
+            k.settle(250)
+            k.see_only(["fixture: parser change", "parser.txt"], ["ui.txt"])
+            k.resize(120, 36)
+            k.settle(250)
+            k.see_only(
+                ["1 Revisions", "2 Bookmarks", "3 Detail", "4 Command log", "fixture: parser change", "parser.txt"],
+                ["ui.txt"],
+            )
+        }?
+    }
+}
+
+test "selects multiple revisions and shows a combined diff" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        open(f, "ui detail marker") { mut k =>
+            // Mark the working copy and its parent with space.
+            k.keys(" j ")
+            k.see(["2 revisions", "Committed:", "ui.txt", "parser.txt"])
+            // Escape clears the marks and brings back the detail of one revision.
+            k.keys(escape)
+            k.see_only(["Author:"], ["2 revisions"])
+            // Visual mode: v anchors, j extends, v commits the range.
+            k.keys("v")
+            k.see(["VISUAL"])
+            k.keys("j")
+            k.see(["2 revisions", "parser.txt", "base.txt"])
+            k.keys("v")
+            k.see_only(["2 revisions"], ["VISUAL"])
+            // The files view lists the files of the whole selection.
+            k.keys(enter)
+            k.see(["Files (2 revisions)", "parser.txt", "base.txt"])
+            // The first escape leaves the files view, the second clears the selection.
+            k.keys(escape)
+            k.see(["1 Revisions", "2 Bookmarks"])
+            k.keys(escape)
+            k.see_only(["Author:"], ["2 revisions"])
+        }?
+    }
+}

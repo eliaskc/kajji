@@ -46,7 +46,7 @@ kajji uninstall --force               # skip the confirmation prompt
 
 Kajji is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language.
 
-Requirements: [Blood](https://github.com/anomalyco/blood) and [jj](https://github.com/martinvonz/jj). Bun is only needed for the scripts and terminal tests.
+Requirements: [Blood](https://github.com/anomalyco/blood) and [jj](https://github.com/martinvonz/jj). Bun is only needed for the release and development scripts.
 
 ```bash
 git clone https://github.com/eliaskc/kajji.git
@@ -62,8 +62,7 @@ Run the checks and tests:
 blood test                 # Blood tests
 blood check                # types and ownership
 blood lint                 # Blood linter
-bun install --cwd scripts  # scripts and terminal tests only
-bun run --cwd scripts test:e2e  # terminal workflows, after building ./kajji
+(cd tests && blood test)   # terminal workflows, after building ./kajji
 ```
 
 See [AGENTS.md](./AGENTS.md) for details. Up to 0.20.1 kajji was a TypeScript app; its source is at [v0.20.1](https://github.com/eliaskc/kajji/tree/v0.20.1).
@@ -233,7 +232,7 @@ Default keybindings are contextual. Press `?` or `ctrl+p` in kajji for the full 
 
 - [Blood](https://github.com/anomalyco/blood) - pre-alpha language
 - [jj (Jujutsu)](https://github.com/martinvonz/jj) - Git-compatible VCS
-- [Bun](https://bun.sh) - development scripts and terminal tests
+- [Bun](https://bun.sh) - release and development scripts
 
 ## Related Projects
 

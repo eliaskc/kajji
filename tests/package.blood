@@ -1,0 +1,6 @@
+Package {
+    name: "kajji.tests"
+    ffi: Ffi {}
+    deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "vt", source: .Blood }]
+    toolchain: "0.0.26"
+}

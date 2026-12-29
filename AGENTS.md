@@ -22,7 +22,8 @@ Project work may be tracked in [GitHub Issues](https://github.com/eliaskc/kajji/
 kajji is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language. Everything in `src/` is Blood, including the TUI (`tui` package). `package.blood` pins the compiler.
 
 - `src/`: the app. `package.blood` also holds the released version.
-- `scripts/`: everything in TypeScript, run with Bun, with its own `package.json`: release tooling (`build.ts`, `prepare-release.ts`, `publish.ts`, `update-homebrew-tap.ts`), development helpers (`shot.ts`, `fixture.sh`, `compare.py`, `bench.ts`), the npm wrapper (`npm/`) and tests. `scripts/tests/`: tests for the release scripts. `scripts/tests/e2e/`: terminal workflows that drive the built binary. Run `bun install --cwd scripts` once.
+- `scripts/`: everything in TypeScript, run with Bun, with its own `package.json`: release tooling (`build.ts`, `prepare-release.ts`, `publish.ts`, `update-homebrew-tap.ts`), development helpers (`shot.ts`, `fixture.sh`, `compare.py`, `bench.ts`), the npm wrapper (`npm/`) and tests. `scripts/tests/`: tests for the release scripts. Run `bun install --cwd scripts` once.
+- `tests/`: a separate Blood package that tests from the outside: terminal workflows against the built app (`workflows_tests.blood`, driver in `terminal.blood`) and the site's `install.sh`. It is separate so that `blood test` in the root needs no built app.
 - `site/public/`: kajji.sh (`install.sh`, `schema.json`).
 
 Blood is new: you have not seen it before, so do not guess syntax. Copy the patterns below and the code already in `src/`, and compile often.
@@ -62,10 +63,10 @@ The scratch repository has five revisions, bookmarks `main` and `feature/greetin
 
 Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. `--svg FILE` saves the final screen with its colors (run with `env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor`). A `wait` never returns while an animation is on screen (the start screen, an empty revision, a running command). `bun scripts/bench.ts --ts PATH_TO_TS_KAJJI --cwd REPO` measures startup, memory and CPU against the last TypeScript release: download the 0.20.1 binary from GitHub.
 
-The end-to-end workflows in `scripts/tests/e2e/workflows.test.ts` drive the built binary in a real terminal with Terminal Control. Build first, then run them after a change to a workflow (about 40 seconds).
+The tests in `tests/` start the built app in a pseudo-terminal (`pty`) and read its screen through a terminal emulator (`vt`). Build first, then run them after a change to a workflow (about 30 seconds). Wait for what should appear with `k.see([...])`, `k.see_only([...], [...])` or `k.eventually(...)`, not for time to pass. Set `KAJJI_E2E_BIN` to an absolute path to test another binary.
 
 ```sh
-blood build -o kajji && bun run --cwd scripts test:e2e
+blood build -o kajji && (cd tests && blood test)
 ```
 
 `scripts/compare.py` compares two binaries through a pseudo-terminal: key latency, CPU, memory and output. Its header says how. Run it on copies of repositories, with nothing else heavy going on.

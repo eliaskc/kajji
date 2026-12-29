@@ -1,0 +1,75 @@
+name: Install Blood
+description: The Blood version that package.blood asks for, with its packages cached and Clang on Linux.
+runs:
+  using: composite
+  steps:
+    - name: Resolve Blood toolchain
+      id: blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        lines=$(grep -E '^[[:space:]]*toolchain[[:space:]]*:' package.blood || true)
+        [ "$(printf '%s\n' "$lines" | grep -c .)" -eq 1 ] || { echo "::error::package.blood must pin exactly one toolchain version"; exit 1; }
+        version=$(printf '%s\n' "$lines" | sed -E 's/.*"([^"]+)".*/\1/')
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid Blood toolchain pin '$version'"; exit 1; }
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Blood toolchain
+      uses: actions/cache@v4
+      with:
+        path: ~/.blood/toolchains/v${{ steps.blood.outputs.version }}
+        key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}
+
+    - name: Cache Blood packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/blood
+        key: blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-${{ hashFiles('package.lock', 'tests/package.lock') }}
+        restore-keys: |
+          blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-
+
+    - name: Install Clang 16+
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v clang >/dev/null 2>&1 && [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ]; then
+          clang --version
+          exit 0
+        fi
+        for v in 16 17 18 19 20; do
+          if command -v "clang-$v" >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v "clang-$v")" /usr/local/bin/clang
+            if command -v "clang++-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "clang++-$v")" /usr/local/bin/clang++; fi
+            if command -v "ld.lld-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "ld.lld-$v")" /usr/local/bin/ld.lld; fi
+            clang --version
+            exit 0
+          fi
+        done
+        sudo apt-get update
+        . /etc/os-release
+        if [ "${VERSION_CODENAME:-}" = "jammy" ]; then
+          sudo apt-get install -y --no-install-recommends curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-16 lld-16
+          sudo ln -sf /usr/bin/clang-16 /usr/local/bin/clang
+          if [ -x /usr/bin/clang++-16 ]; then sudo ln -sf /usr/bin/clang++-16 /usr/local/bin/clang++; fi
+          if [ -x /usr/bin/ld.lld-16 ]; then sudo ln -sf /usr/bin/ld.lld-16 /usr/local/bin/ld.lld; fi
+        else
+          sudo apt-get install -y --no-install-recommends clang lld
+        fi
+        hash -r
+        clang --version
+        [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ] || { echo "::error::Clang 16+ is required"; exit 1; }
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        VERSION="${{ steps.blood.outputs.version }}"
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$VERSION/tools/install/install.sh" \
+          | sh -s -- --root "$HOME/.blood" --version "$VERSION" --repo anomalyco/blood
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
