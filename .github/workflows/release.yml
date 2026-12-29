@@ -420,9 +420,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
+          # Blood has no compiler for Intel Macs, so the ARM runner builds both
+          # Mac binaries, in one job so that only one Mac runner is needed.
           - target: darwin-arm64
-            runner: macos-15
-          - target: darwin-x64
+            also: darwin-x64
             runner: macos-15
           - target: linux-x64
             runner: ubuntu-22.04
@@ -511,11 +512,24 @@ jobs:
       - name: Build binary
         run: bun run scripts/build.ts --target ${{ matrix.target }}
 
+      - name: Build second binary
+        if: matrix.also
+        run: bun run scripts/build.ts --target ${{ matrix.also }}
+
       - name: Upload platform package
         uses: actions/upload-artifact@v6
         with:
           name: kajji-${{ matrix.target }}
           path: dist/kajji-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload second platform package
+        if: matrix.also
+        uses: actions/upload-artifact@v6
+        with:
+          name: kajji-${{ matrix.also }}
+          path: dist/kajji-${{ matrix.also }}
           if-no-files-found: error
           retention-days: 7
 
