@@ -124,21 +124,32 @@ else
     version=$requested_version
 fi
 
-# The Linux binaries need glibc 2.34 since 0.21. Older versions run on older systems.
-check_glibc() {
-    [[ "$os" == "linux" ]] || return 0
+# Since 0.21 the binaries need macOS 15, or glibc 2.34 on Linux. Older versions run on
+# older systems.
+check_system() {
     if [[ "$version" =~ ^([0-9]+)\.([0-9]+) ]]; then
         if ((BASH_REMATCH[1] == 0 && BASH_REMATCH[2] < 21)); then return 0; fi
     fi
 
-    # Prints "glibc 2.31". Without an answer, let the install go ahead.
-    local glibc
-    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
-    [[ "$glibc" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] || return 0
-    if ((BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 34))); then return 0; fi
+    # Without a clear answer from the system, let the install go ahead.
+    local found needs hint=""
+    if [[ "$os" == "darwin" ]]; then
+        found=$(sw_vers -productVersion 2>/dev/null || true)
+        [[ "$found" =~ ^([0-9]+) ]] || return 0
+        if ((BASH_REMATCH[1] >= 15)); then return 0; fi
+        needs="macOS 15"
+    else
+        # Prints "glibc 2.31".
+        found=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        [[ "$found" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] || return 0
+        if ((BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 34))); then return 0; fi
+        found=${found#glibc }
+        needs="glibc 2.34"
+        hint="That means Ubuntu 22.04, Debian 12, RHEL 9 or newer."
+    fi
 
-    echo -e "${RED}Error: kajji v${version} needs glibc 2.34 or newer, and this system has ${glibc#glibc }.${NC}" >&2
-    echo "That means Ubuntu 22.04, Debian 12, RHEL 9 or newer." >&2
+    echo -e "${RED}Error: kajji v${version} needs ${needs} or newer, and this system has ${found}.${NC}" >&2
+    if [[ -n "$hint" ]]; then echo "$hint" >&2; fi
     if [[ -n "$existing_version" ]]; then
         echo "kajji v${existing_version} is still installed. Nothing was changed." >&2
     else
@@ -152,7 +163,7 @@ already_installed=false
 if [[ -n "$existing_version" ]] && [[ "$existing_version" == "$version" ]]; then
     already_installed=true
 else
-    check_glibc
+    check_system
 
     unbuffered_sed() {
         if echo | sed -u -e "" >/dev/null 2>&1; then
