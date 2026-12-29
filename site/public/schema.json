@@ -238,6 +238,338 @@
                 }
             }
         },
+        "keybinds": {
+            "description": "Keys for each command, separated by commas, for example \"j,down\" or \"ctrl+q\". They replace the default keys.",
+            "type": "object",
+            "properties": {
+                "quit": {
+                    "default": "q",
+                    "description": "Quit",
+                    "type": "string"
+                },
+                "focus_next": {
+                    "default": "tab",
+                    "description": "Next panel",
+                    "type": "string"
+                },
+                "focus_prev": {
+                    "default": "shift+tab",
+                    "description": "Previous panel",
+                    "type": "string"
+                },
+                "focus_panel_1": {
+                    "default": "1",
+                    "description": "Focus the revisions panel",
+                    "type": "string"
+                },
+                "focus_panel_2": {
+                    "default": "2",
+                    "description": "Focus the bookmarks panel",
+                    "type": "string"
+                },
+                "focus_panel_3": {
+                    "default": "3",
+                    "description": "Focus detail panel",
+                    "type": "string"
+                },
+                "focus_panel_4": {
+                    "default": "4",
+                    "description": "Focus the command log",
+                    "type": "string"
+                },
+                "nav_down": {
+                    "default": "j,down",
+                    "description": "Move or scroll down",
+                    "type": "string"
+                },
+                "nav_up": {
+                    "default": "k,up",
+                    "description": "Move or scroll up",
+                    "type": "string"
+                },
+                "nav_page_down": {
+                    "default": "ctrl+d,pagedown",
+                    "description": "Page down",
+                    "type": "string"
+                },
+                "nav_page_up": {
+                    "default": "ctrl+u,pageup",
+                    "description": "Page up",
+                    "type": "string"
+                },
+                "nav_top": {
+                    "default": "g,home",
+                    "description": "Top",
+                    "type": "string"
+                },
+                "nav_bottom": {
+                    "default": "G,end",
+                    "description": "Bottom",
+                    "type": "string"
+                },
+                "enter": {
+                    "default": "enter",
+                    "description": "Open or drill into the selected item",
+                    "type": "string"
+                },
+                "escape": {
+                    "default": "escape",
+                    "description": "Back, close or clear",
+                    "type": "string"
+                },
+                "next_tab": {
+                    "default": "],l,right",
+                    "description": "Next tab",
+                    "type": "string"
+                },
+                "prev_tab": {
+                    "default": "[,h,left",
+                    "description": "Previous tab",
+                    "type": "string"
+                },
+                "refresh": {
+                    "default": "ctrl+r",
+                    "description": "Refresh",
+                    "type": "string"
+                },
+                "toggle_focus_mode": {
+                    "default": "ctrl+x",
+                    "description": "Toggle normal/diff layout",
+                    "type": "string"
+                },
+                "command_palette": {
+                    "default": "ctrl+p,?",
+                    "description": "Command palette",
+                    "type": "string"
+                },
+                "search": {
+                    "default": "/",
+                    "description": "Filter the list",
+                    "type": "string"
+                },
+                "multiselect_toggle": {
+                    "default": "space",
+                    "description": "Select or deselect the revision",
+                    "type": "string"
+                },
+                "multiselect_visual": {
+                    "default": "v",
+                    "description": "Select a range of revisions",
+                    "type": "string"
+                },
+                "jj_new": {
+                    "default": "n",
+                    "description": "jj new",
+                    "type": "string"
+                },
+                "jj_new_options": {
+                    "default": "N",
+                    "description": "New change menu",
+                    "type": "string"
+                },
+                "jj_edit": {
+                    "default": "e",
+                    "description": "jj edit",
+                    "type": "string"
+                },
+                "jj_describe": {
+                    "default": "d",
+                    "description": "jj describe",
+                    "type": "string"
+                },
+                "jj_squash": {
+                    "default": "s",
+                    "description": "jj squash",
+                    "type": "string"
+                },
+                "jj_abandon": {
+                    "default": "a",
+                    "description": "jj abandon",
+                    "type": "string"
+                },
+                "jj_duplicate": {
+                    "default": "D",
+                    "description": "jj duplicate",
+                    "type": "string"
+                },
+                "jj_rebase": {
+                    "default": "r",
+                    "description": "jj rebase",
+                    "type": "string"
+                },
+                "jj_undo": {
+                    "default": "u",
+                    "description": "jj undo",
+                    "type": "string"
+                },
+                "jj_redo": {
+                    "default": "U",
+                    "description": "jj redo",
+                    "type": "string"
+                },
+                "jj_restore": {
+                    "default": "d",
+                    "description": "Discard file changes, or restore an operation",
+                    "type": "string"
+                },
+                "jj_split": {
+                    "default": "S",
+                    "description": "jj split",
+                    "type": "string"
+                },
+                "open_recent": {
+                    "default": "ctrl+o",
+                    "description": "Open a recent repository",
+                    "type": "string"
+                },
+                "open": {
+                    "default": "o",
+                    "description": "Open the pull request on GitHub",
+                    "type": "string"
+                },
+                "open_direct": {
+                    "default": "O",
+                    "description": "Open on GitHub without asking",
+                    "type": "string"
+                },
+                "open_editor": {
+                    "default": "e",
+                    "description": "Open the file in the editor",
+                    "type": "string"
+                },
+                "open_editor_all": {
+                    "default": "E",
+                    "description": "Open all files in the editor",
+                    "type": "string"
+                },
+                "bookmark_diff_origin": {
+                    "default": "C",
+                    "description": "Bookmark: compare to origin",
+                    "type": "string"
+                },
+                "bookmark_reset_origin": {
+                    "default": "R",
+                    "description": "Bookmark: reset to origin",
+                    "type": "string"
+                },
+                "jj_resolve": {
+                    "default": "R",
+                    "description": "jj resolve",
+                    "type": "string"
+                },
+                "jj_git_fetch": {
+                    "default": "f",
+                    "description": "Git fetch",
+                    "type": "string"
+                },
+                "jj_git_fetch_all": {
+                    "default": "F",
+                    "description": "Git fetch menu",
+                    "type": "string"
+                },
+                "jj_git_push": {
+                    "default": "p",
+                    "description": "Git push",
+                    "type": "string"
+                },
+                "jj_git_push_all": {
+                    "default": "P",
+                    "description": "Git push menu",
+                    "type": "string"
+                },
+                "bookmark_create": {
+                    "default": "c",
+                    "description": "Bookmark: create",
+                    "type": "string"
+                },
+                "bookmark_delete": {
+                    "default": "d",
+                    "description": "Bookmark: delete",
+                    "type": "string"
+                },
+                "bookmark_rename": {
+                    "default": "r",
+                    "description": "Bookmark: rename",
+                    "type": "string"
+                },
+                "bookmark_forget": {
+                    "default": "x",
+                    "description": "Bookmark: forget",
+                    "type": "string"
+                },
+                "bookmark_set": {
+                    "default": "b",
+                    "description": "Bookmark: set",
+                    "type": "string"
+                },
+                "bookmark_move": {
+                    "default": "m",
+                    "description": "Bookmark: move",
+                    "type": "string"
+                },
+                "bookmark_cycle_view": {
+                    "default": "-",
+                    "description": "Bookmark: cycle view",
+                    "type": "string"
+                },
+                "toggle_file_tree": {
+                    "default": "-",
+                    "description": "Show files as a tree or list",
+                    "type": "string"
+                },
+                "toggle_diff_style": {
+                    "default": "v",
+                    "description": "Toggle split/unified diff",
+                    "type": "string"
+                },
+                "toggle_diff_wrap": {
+                    "default": "w",
+                    "description": "Toggle line wrapping",
+                    "type": "string"
+                },
+                "cycle_diff_engine": {
+                    "default": "-",
+                    "description": "Cycle the diff engine, in the detail panel",
+                    "type": "string"
+                },
+                "cycle_diff_engine_global": {
+                    "default": "ctrl+e",
+                    "description": "Cycle the diff engine, from any panel",
+                    "type": "string"
+                },
+                "diff_scroll_left": {
+                    "default": "h,left",
+                    "description": "Scroll left",
+                    "type": "string"
+                },
+                "diff_scroll_right": {
+                    "default": "l,right",
+                    "description": "Scroll right",
+                    "type": "string"
+                },
+                "nav_prev_hunk": {
+                    "default": "[",
+                    "description": "Previous hunk",
+                    "type": "string"
+                },
+                "nav_next_hunk": {
+                    "default": "]",
+                    "description": "Next hunk",
+                    "type": "string"
+                },
+                "nav_prev_file": {
+                    "default": "{",
+                    "description": "Previous file",
+                    "type": "string"
+                },
+                "nav_next_file": {
+                    "default": "}",
+                    "description": "Next file",
+                    "type": "string"
+                }
+            },
+            "additionalProperties": false
+        },
         "gitHooksPath": {
             "description": "Path to a Git-compatible hooks directory, or false to disable core.hooksPath discovery",
             "anyOf": [
