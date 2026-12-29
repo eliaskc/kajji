@@ -112,8 +112,6 @@ if [[ -f "$INSTALL_DIR/kajji" ]]; then
     fi
 fi
 
-mkdir -p "$INSTALL_DIR"
-
 if [ -z "$requested_version" ]; then
     url="https://github.com/eliaskc/kajji/releases/latest/download/$filename"
     version=$(curl -sI "https://github.com/eliaskc/kajji/releases/latest" | grep -i "^location:" | sed -n 's/.*\/v\([^[:space:]]*\).*/\1/p' | tr -d '\r')
@@ -126,10 +124,36 @@ else
     version=$requested_version
 fi
 
+# The Linux binaries need glibc 2.34 since 0.21. Older versions run on older systems.
+check_glibc() {
+    [[ "$os" == "linux" ]] || return 0
+    if [[ "$version" =~ ^([0-9]+)\.([0-9]+) ]]; then
+        if ((BASH_REMATCH[1] == 0 && BASH_REMATCH[2] < 21)); then return 0; fi
+    fi
+
+    # Prints "glibc 2.31". Without an answer, let the install go ahead.
+    local glibc
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+    [[ "$glibc" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] || return 0
+    if ((BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 34))); then return 0; fi
+
+    echo -e "${RED}Error: kajji v${version} needs glibc 2.34 or newer, and this system has ${glibc#glibc }.${NC}" >&2
+    echo "That means Ubuntu 22.04, Debian 12, RHEL 9 or newer." >&2
+    if [[ -n "$existing_version" ]]; then
+        echo "kajji v${existing_version} is still installed. Nothing was changed." >&2
+    else
+        echo "The last version for older systems is 0.20.1:" >&2
+        echo "  \$ curl -fsSL https://kajji.sh/install.sh | bash -s -- --version 0.20.1" >&2
+    fi
+    exit 1
+}
+
 already_installed=false
 if [[ -n "$existing_version" ]] && [[ "$existing_version" == "$version" ]]; then
     already_installed=true
 else
+    check_glibc
+
     unbuffered_sed() {
         if echo | sed -u -e "" >/dev/null 2>&1; then
             sed -nu "$@"
@@ -225,6 +249,7 @@ else
         unzip -q "$tmp_dir/$filename" -d "$tmp_dir"
     fi
 
+    mkdir -p "$INSTALL_DIR"
     mv "$tmp_dir/kajji" "$INSTALL_DIR/kajji"
     chmod 755 "$INSTALL_DIR/kajji"
 fi
