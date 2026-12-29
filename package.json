@@ -9,67 +9,27 @@
     "bin": {
         "kajji": "./bin/kajji"
     },
-    "files": [
-        "bin",
-        "scripts",
-        "src"
-    ],
     "scripts": {
-        "cli": "NODE_ENV=development bun run src/index.tsx",
-        "dev": "NODE_ENV=development bun --watch run src/index.tsx",
-        "profile": "bun run scripts/profile.ts",
-        "trace": "KAJJI_TRACE=1 bun run src/index.tsx",
-        "test": "bun test tests/unit",
-        "test:e2e": "bun test --path-ignore-patterns '__never__' --concurrent --max-concurrency 4 tests/e2e",
-        "test:bench": "bun test ./tests/bench/*.bench.ts",
+        "build": "blood build -o kajji",
+        "check": "blood check && tsc --noEmit",
+        "lint": "blood lint && oxlint scripts tests && oxfmt --check scripts tests",
+        "lint:fix": "oxlint --fix scripts tests && oxfmt scripts tests",
+        "test": "blood test && bun test tests/scripts",
+        "test:e2e": "bun test --path-ignore-patterns '__never__' --max-concurrency 1 ./tests/e2e",
         "mock:install": "bash scripts/mock-install.sh",
         "mock:install:fresh": "bash scripts/mock-install.sh fresh",
         "mock:install:fresh-config": "bash scripts/mock-install.sh fresh-config",
         "mock:install:on-path": "bash scripts/mock-install.sh on-path",
         "mock:install:no-modify": "bash scripts/mock-install.sh no-modify",
         "mock:install:upgrade": "bash scripts/mock-install.sh upgrade",
-        "mock:install:up-to-date": "bash scripts/mock-install.sh up-to-date",
-        "mock:broken-repo": "bun run scripts/mock-broken-repo.ts",
-        "mock:broken-repo:slow": "bun run scripts/mock-broken-repo.ts --slow",
-        "mock:broken-repo:jj-only": "bun run scripts/mock-broken-repo.ts --jj-only",
-        "mock:large-files": "bun run scripts/mock-large-files-repo.ts",
-        "bench:prepare": "bun run scripts/benchmark.ts prepare",
-        "bench:tui": "bun run scripts/benchmark.ts run",
-        "bench:compare": "bun run scripts/benchmark.ts compare",
-        "bench:check": "tsc --noEmit -p scripts/perf/tsconfig.json",
-        "fixture:broken-repo": "bun run scripts/create-broken-repo.ts",
-        "fixture:large-files": "bun run scripts/create-large-files-repo.ts",
-        "check": "tsc --noEmit",
-        "lint": "oxlint && oxfmt --check",
-        "lint:fix": "oxlint --fix && oxfmt",
-        "generate:schema": "bun run scripts/generate-schema.ts"
+        "mock:install:up-to-date": "bash scripts/mock-install.sh up-to-date"
     },
     "devDependencies": {
         "@kitlangton/terminal-control": "1.2.1",
         "@types/bun": "1.4.5",
         "oxfmt": "0.63.0",
-        "oxlint": "1.78.0"
-    },
-    "peerDependencies": {
+        "oxlint": "1.78.0",
         "typescript": "^5"
-    },
-    "dependencies": {
-        "@babel/core": "^7.28.5",
-        "@babel/preset-typescript": "^7.28.5",
-        "@opentui/core": "^0.9.17",
-        "@opentui/solid": "^0.9.17",
-        "@pierre/diffs": "^1.6.1",
-        "@pierre/highlights": "0.7.0",
-        "babel-preset-solid": "1.9.19",
-        "citty": "^0.2.0",
-        "diff": "^9.0.0",
-        "effect": "4.2.1",
-        "fuzzysort": "^3.1.0",
-        "ghostty-opentui": "^1.4.12",
-        "jsonc-parser": "^3.3.1",
-        "nanoid": "^5.1.6",
-        "solid-js": "1.9.20",
-        "zod": "^4.6.7"
     },
     "keywords": [
         "jj",

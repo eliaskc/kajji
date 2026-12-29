@@ -1,6 +1,6 @@
 // Drives the Blood build of kajji in a virtual terminal and prints its screen as text.
 //
-//   bun blood/scripts/shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
+//   bun scripts/shot.ts [--bin PATH | --ts] [--cwd DIR] [--cols N] [--rows N] [--svg FILE] [STEP...]
 //
 // `--svg FILE` also saves the final screen as an SVG image, with its colors. The app follows
 // `NO_COLOR` and `TERM`, so unset `NO_COLOR` and set `TERM=xterm-256color` to see them.
@@ -15,8 +15,8 @@
 import { resolve } from "node:path"
 import { TerminalControl } from "@kitlangton/terminal-control"
 
-const root = resolve(import.meta.dir, "../..")
-let bin = resolve(root, "blood/kajji")
+const root = resolve(import.meta.dir, "..")
+let bin = resolve(root, "kajji")
 let cwd = root
 let cols = 120
 let rows = 36
@@ -44,8 +44,8 @@ try {
             ? [
                   process.execPath,
                   "--preload",
-                  Bun.resolveSync("@opentui/solid/preload", root),
-                  resolve(root, "src/index.tsx"),
+                  Bun.resolveSync("@opentui/solid/preload", resolve(root, "ts")),
+                  resolve(root, "ts/src/index.tsx"),
               ]
             : [bin],
         cwd,

@@ -6,9 +6,17 @@ import { TerminalControl } from "@kitlangton/terminal-control"
 import type { Session } from "@kitlangton/terminal-control"
 
 const projectRoot = resolve(import.meta.dir, "../..")
-const openTuiPreload = Bun.resolveSync("@opentui/solid/preload", projectRoot)
-/** Runs the workflows against a built kajji (such as `blood/kajji`) instead of the sources. */
-const binary = process.env.KAJJI_E2E_BIN ? resolve(process.env.KAJJI_E2E_BIN) : undefined
+/**
+ * The app under test: the Blood build at `./kajji` (run `bun run build` first), another binary
+ * named by `KAJJI_E2E_BIN`, or with `KAJJI_E2E_TS=1` the TypeScript sources in `ts/`.
+ */
+const typescript = process.env.KAJJI_E2E_TS === "1"
+const binary = typescript
+    ? undefined
+    : resolve(process.env.KAJJI_E2E_BIN ?? join(projectRoot, "kajji"))
+const openTuiPreload = typescript
+    ? Bun.resolveSync("@opentui/solid/preload", join(projectRoot, "ts"))
+    : ""
 
 function runJj(cwd: string, ...args: string[]) {
     const result = Bun.spawnSync(["jj", ...args], {
@@ -79,7 +87,7 @@ async function withKajji(
                       process.execPath,
                       "--preload",
                       openTuiPreload,
-                      join(projectRoot, "src/index.tsx"),
+                      join(projectRoot, "ts/src/index.tsx"),
                   ],
             cwd: repository,
             ...(binary ? {} : { host: "opentui" as const }),

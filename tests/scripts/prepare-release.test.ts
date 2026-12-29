@@ -8,7 +8,7 @@ import {
     type ReleaseContext,
     setPackageVersion,
     validateProposal,
-} from "../../../scripts/prepare-release"
+} from "../../scripts/prepare-release"
 
 const context: ReleaseContext = {
     version: "0.17.1",

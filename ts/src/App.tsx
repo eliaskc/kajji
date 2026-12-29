@@ -39,7 +39,7 @@ import { parseJjError, shouldShowCriticalError } from "./utils/error-parser"
 import { readState, writeState } from "./utils/state"
 import { checkForUpdates, getCurrentVersion } from "./utils/update"
 
-import changelogContent from "../CHANGELOG.md" with { type: "text" }
+import changelogContent from "../../CHANGELOG.md" with { type: "text" }
 import type { JjRefreshState } from "./commander/jj"
 
 const GIT_ACTION_MENU_DIALOG = {
