@@ -378,6 +378,15 @@ jobs:
           .\kajji.exe --version
           .\kajji.exe --help
 
+      - name: Upload the binary to try on a real machine
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: kajji-windows-x64-experiment
+          path: kajji.exe
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Unit tests
         if: always()
         run: blood test
