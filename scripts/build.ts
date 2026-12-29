@@ -122,8 +122,6 @@ if (existsSync(stampCheck)) {
     }
 }
 
-rmSync(join(root, "dist"), { recursive: true, force: true })
-
 console.log(`Building kajji v${version} for ${targets.length} platform(s)...\n`)
 
 const results: { name: string; success: boolean }[] = []
@@ -135,6 +133,8 @@ for (const targetName of targets) {
     const outfile = join(outdir, "bin", "kajji")
 
     console.log(`Building ${name} (${target.blood})...`)
+    // Only this target's folder: a second run for another target keeps the first one's output.
+    rmSync(outdir, { recursive: true, force: true })
     mkdirSync(dirname(outfile), { recursive: true })
 
     try {
