@@ -183,3 +183,15 @@ test "jj argument builders include templates and limits" {
     assert marks.contains("-T")
     assert marks.contains("-T")
 }
+
+test "jj_inline_diff takes the diff after the header" {
+    let diff = "diff --git a/x b/x\n+__JD__ in the text\n"
+    assert (jj_inline_diff("__JD__head__JDDIFF__${diff}") ?? "none") == diff
+    assert (jj_inline_diff("__JD__head__JDDIFF__") ?? "none") == ""
+}
+
+test "jj_inline_diff refuses a diff that jj could not print exactly" {
+    assert jj_inline_diff("__JD__head").is_none()
+    assert jj_inline_diff("__JDDIFF__<Error: invalid utf-8 sequence>").is_none()
+    assert jj_inline_diff("__JDDIFF__diff --git a/x b/x\n+␛[31mred\n").is_none()
+}
