@@ -303,7 +303,7 @@ jobs:
             runner: ubuntu-24.04
             jj_target: x86_64-unknown-linux-musl
           - target: darwin-arm64
-            runner: macos-14
+            runner: macos-26
             jj_target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v5
