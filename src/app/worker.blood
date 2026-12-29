@@ -62,13 +62,25 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, s
 
 /// Runs a `jj` command that changes the repository, sending what it prints to the UI line by
 /// line (`Msg.OpOutput`) while it runs. Returns the final `Msg.OpDone` with all of it.
+/// Pre-hooks for `jj new` run first and block the command when one fails.
 priv fn worker_run_op(
     repo: str,
     command: str,
     args: Vec<str>,
+    hooks: config_repo_Effective,
+    home: str,
+    verify: bool,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
-) -> Msg needs { std.sys.Process, terminal.TermWakeSys } {
+) -> Msg needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    if !verify {
+        if hooks_operation_for_args(args) is .Some(op) {
+            let _ = inbox.send(Msg.HookSkipped { message: "pre-hooks for ${hooks_operation_id(op)} skipped (--no-verify)" })
+            let _ = waker.wake()
+        }
+    } else if hooks_run_for_op(hooks, args, repo, home, inbox, waker) is false {
+        return Msg.HookFailed { command: command.clone(), message: "jj new skipped because pre-hook failed" }
+    }
     let failed = "kajji: could not run jj. Is it installed?"
     let cmd = jj_command(repo, args, true)
     let opts = std.sys.SpawnOptions.piped()
@@ -112,8 +124,8 @@ priv fn worker_run_op(
 
 priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
-        let msg = if req is Req.Op { command, args } {
-            worker_run_op(repo, command, args, inbox, waker)
+        let msg = if req is Req.Op { command, args, hooks, home, verify } {
+            worker_run_op(repo, command, args, hooks, home, verify, inbox, waker)
         } else {
             worker_serve(repo, move req)
         }

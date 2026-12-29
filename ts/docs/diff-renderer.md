@@ -42,7 +42,7 @@ Already in the codebase:
 - Line anchors should include `filePath`, `lineNumber`, optional `side`.
 - Row model should carry `fileId`, `hunkId`, and `side` for annotation mapping.
 
-See `specs/review.md` for anchor storage format.
+See `../../docs/specs/review.md` for anchor storage format.
 
 ---
 
@@ -64,6 +64,6 @@ See `specs/review.md` for anchor storage format.
 
 ## References
 
-- `specs/diff-viewing.md`
-- `specs/interactive-splitting.md`
-- `specs/review.md`
+- `../../docs/specs/diff-viewing.md`
+- `../../docs/specs/interactive-splitting.md`
+- `../../docs/specs/review.md`

@@ -99,7 +99,7 @@ priv fn detail_draw_visible_rows(
     height: u64,
     width: u64,
 ) {
-    let cache = detail_lex_new()
+    let cache = detail_lex_new(s)
     let end = std.num.min<u64>(rows.len(), top + height)
     let from = top
     // The header of the file at the top stays in view while its lines scroll under it.
@@ -224,7 +224,7 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
                 }
                 let head = if !s.bookmark_diff.is_empty() { DetailHead.Compare } else if s.files_open { DetailHead.None } else { DetailHead.Full }
                 let rows = detail_build_rows_head(header, false, s.diff_wrap, width, head)
-                let cache = detail_lex_new()
+                let cache = detail_lex_new(s)
                 let n = std.num.min<u64>(rows.len(), height)
                 for i in 0..n {
                     detail_draw_row(mut v, s, rows[i], width, mut cache)
@@ -249,7 +249,7 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
             if empty && top == 0 && total < height {
                 v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
                     v.col(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
-                        let cache = detail_lex_new()
+                        let cache = detail_lex_new(s)
                         for i in 0..total {
                             detail_draw_row(mut v, s, s.detail_cache.rows[i], width, mut cache)
                         }

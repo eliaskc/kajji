@@ -1,0 +1,446 @@
+/// Pre-hooks for jj operations: configured shell hooks and the repository's Git `pre-commit`
+/// hook, ported from the TypeScript app's `hooks/runner.ts`.
+namespace kajji
+
+/// The operations that have pre-hooks.
+@derive(Copy, Eq, Show)
+pub enum hooks_Operation {
+    JjNew
+}
+
+/// The operation id used in the config's `hooks` map.
+pub fn hooks_operation_id(op: hooks_Operation) -> str {
+    match op {
+        .JjNew => "jj.new",
+    }
+}
+
+/// The hooked operation a mutating `jj` command (`args` without the leading `jj`) runs, if any.
+pub fn hooks_operation_for_args(args: Vec<str>) -> Option<hooks_Operation> {
+    if args.len() == 0 { return .None }
+    if args[0] == "new" { return .Some(hooks_Operation.JjNew) }
+    .None
+}
+
+/// Whether `op` also runs the Git `pre-commit` hook after its configured commands.
+pub fn hooks_git_pre_commit(op: hooks_Operation) -> bool {
+    match op {
+        .JjNew => true,
+    }
+}
+
+/// One hook command to run: what the command log calls it, the program and its arguments, the
+/// environment overrides, and the working directory.
+pub struct hooks_Invocation {
+    command: str = ""
+    program: str = ""
+    args: Vec<str> = []
+    env: Vec<config_repo_EnvVar> = []
+    cwd: str = ""
+}
+
+/// A configured hook runs as `sh -lc <command>` with the hook's environment overrides, like the
+/// TypeScript app.
+pub fn hooks_configured_invocation(cmd: config_repo_HookCommand, cwd: str) -> hooks_Invocation {
+    let args: Vec<str> = ["-lc", cmd.command.clone()]
+    hooks_Invocation {
+        command: cmd.command.clone(),
+        program: "sh",
+        args,
+        env: cmd.env.clone(),
+        cwd: cwd.clone(),
+    }
+}
+
+/// A Git `pre-commit` hook runs directly by path with no arguments and the inherited environment.
+pub fn hooks_git_invocation(path: str, cwd: str) -> hooks_Invocation {
+    hooks_Invocation {
+        command: path.clone(),
+        program: path.clone(),
+        args: [],
+        env: [],
+        cwd: cwd.clone(),
+    }
+}
+
+/// The program and arguments to spawn for `inv`. A configured hook with environment overrides
+/// goes through `env KEY=VALUE...`, which keeps the inherited environment and applies the
+/// overrides on top, like the TypeScript app's `{ ...process.env, ...env }`.
+pub fn hooks_spawn_argv(inv: hooks_Invocation) -> (str, Vec<str>) {
+    let args: Vec<str> = []
+    if inv.env.len() == 0 {
+        for a in inv.args { args.push(a.clone()) }
+        return (inv.program.clone(), args)
+    }
+    for e in inv.env {
+        args.push("${e.name}=${e.value}")
+    }
+    args.push(inv.program.clone())
+    for a in inv.args { args.push(a.clone()) }
+    ("env", args)
+}
+
+/// The Git hooks directory from `gitHooksPath` (`false` disables discovery), or from the
+/// repository's `core.hooksPath` when the config leaves it unset or empty. `git_config_value`
+/// is the output of `git config --path --get core.hooksPath` (None when it failed). The default
+/// `.git/hooks` directory is not discovered, as in the TypeScript app.
+pub fn hooks_git_hooks_path(
+    configured: config_repo_HooksPath,
+    cwd: str,
+    home: str,
+    git_config_value: Option<str>,
+) -> Option<str> {
+    if configured.disabled { return .None }
+    if configured.path is .Some(path) {
+        if !path.is_empty() {
+            return .Some(config_repo_resolve_path(path, cwd, home))
+        }
+    }
+    hooks_git_hooks_path_from_git_config(git_config_value, cwd, home)
+}
+
+priv fn hooks_git_hooks_path_from_git_config(
+    git_config_value: Option<str>,
+    cwd: str,
+    home: str,
+) -> Option<str> {
+    match git_config_value {
+        .Some(value) => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { return .None }
+            .Some(config_repo_resolve_path(trimmed, cwd, home))
+        }
+        .None => .None,
+    }
+}
+
+/// The `pre-commit` path inside a Git hooks directory, whether or not it exists.
+pub fn hooks_pre_commit_path(hooks_path: Option<str>) -> Option<str> {
+    match hooks_path {
+        .Some(dir) => .Some(std.path.join(dir, "pre-commit")),
+        .None => .None,
+    }
+}
+
+/// What to do with the resolved Git `pre-commit` file: run `path`, report `skipped` because it
+/// is not executable, or neither when there is no executable bit and no file.
+pub struct hooks_PreCommit {
+    /// The executable hook path, "" when there is none.
+    path: str = ""
+    /// The non-executable hook path to report, "" when there is none.
+    skipped: str = ""
+}
+
+/// The Git `pre-commit` hook state for `hooks_path`, when the file `exists` and has the POSIX
+/// `mode` bits (executable when any of the 0o111 bits is set).
+pub fn hooks_pre_commit_file(hooks_path: Option<str>, exists: bool, mode: u16) -> hooks_PreCommit {
+    if !exists { return hooks_PreCommit {} }
+    let .Some(hook_path) = hooks_pre_commit_path(hooks_path) else { return hooks_PreCommit {} }
+    if (mode & 73) == 0 { return hooks_PreCommit { skipped: hook_path } }
+    hooks_PreCommit { path: hook_path }
+}
+
+/// The hooks to run for a `jj` command, in order: configured commands that apply, then the
+/// repository's Git `pre-commit` hook (for `jj.new` only). `skipped` holds messages such as an
+/// unexecutable Git hook.
+pub struct hooks_Plan {
+    invocations: Vec<hooks_Invocation> = []
+    skipped: Vec<str> = []
+}
+
+/// The configured commands for `op`, filtered by the hook's `onlyIn` when set. `onlyIn` is
+/// compared after expanding `~` and resolving symbolic links of both paths (when they exist).
+pub fn hooks_configured_commands(
+    eff: config_repo_Effective,
+    op: hooks_Operation,
+    repo: str,
+    cwd: str,
+    home: str,
+) -> Vec<config_repo_HookCommand> needs { std.sys.Fs } {
+    let .Some(hook) = config_repo_hook(eff, hooks_operation_id(op)) else { return [] }
+    if !hook.only_in.is_empty() {
+        let repo_canon = hooks_canonical_path(repo, cwd, home)
+        let only_canon = hooks_canonical_path(hook.only_in, cwd, home)
+        if !config_repo_is_within(repo_canon, only_canon) { return [] }
+    }
+    hook.pre
+}
+
+priv fn hooks_canonical_path(path: str, base: str, home: str) -> str needs { std.sys.Fs } {
+    let resolved = config_repo_resolve_path(path, base, home)
+    let exists = try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return resolved }
+    try {
+        std.sys.Fs.resolve(resolved)?
+    } catch {
+        std.sys.IoError { .. } => resolved,
+    }
+}
+
+priv fn hooks_git_config_value(repo: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["config", "--path", "--get", "core.hooksPath"]
+    cmd.cwd = repo.clone()
+    let out = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.spawn is .Some(_) { return .None }
+    let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    if !ok { return .None }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed.clone())
+}
+
+/// The repository's Git `pre-commit` hook action, consulting `git config core.hooksPath` only
+/// when the config does not give a `gitHooksPath`.
+pub fn hooks_git_pre_commit_state(
+    eff: config_repo_Effective,
+    repo: str,
+    cwd: str,
+    home: str,
+) -> hooks_PreCommit needs { std.sys.Process, std.sys.Fs } {
+    let git_config: Option<str> = .None
+    let need_git = !eff.git_hooks_path.disabled && (eff.git_hooks_path.path is .None || (eff.git_hooks_path.path is .Some(path) && path.is_empty()))
+    if need_git { git_config = hooks_git_config_value(repo) }
+    let hooks_path = hooks_git_hooks_path(eff.git_hooks_path, cwd, home, git_config)
+    let .Some(hook_path) = hooks_pre_commit_path(hooks_path) else { return hooks_PreCommit {} }
+    let exists = try {
+        std.sys.Fs.exists(hook_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let mode: u16 = 0
+    if exists {
+        mode = try {
+            std.sys.Fs.stat(hook_path)?.mode
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+    }
+    hooks_pre_commit_file(hooks_path, exists, mode)
+}
+
+/// Builds the ordered plan of hooks for the mutating `jj` command `args` in `repo`.
+pub fn hooks_build_plan(
+    eff: config_repo_Effective,
+    args: Vec<str>,
+    repo: str,
+    cwd: str,
+    home: str,
+) -> hooks_Plan needs { std.sys.Process, std.sys.Fs } {
+    let plan = hooks_Plan {}
+    let .Some(op) = hooks_operation_for_args(args) else { return plan }
+    let commands = hooks_configured_commands(eff, op, repo, cwd, home)
+    for cmd in commands {
+        plan.invocations.push(hooks_configured_invocation(cmd, repo))
+    }
+    if hooks_git_pre_commit(op) {
+        let git = hooks_git_pre_commit_state(eff, repo, cwd, home)
+        if !git.skipped.is_empty() {
+            plan.skipped.push("${git.skipped} skipped because it is not executable")
+        }
+        if !git.path.is_empty() {
+            plan.invocations.push(hooks_git_invocation(git.path, repo))
+        }
+    }
+    plan
+}
+
+/// Runs all pre-hooks for a mutating `jj` command (`args`) in `repo`, streaming each hook's
+/// output to the command log through `HookStart`/`HookOutput`/`HookDone` messages. Returns true
+/// when the command may run, false when a hook failed (and the command must not run).
+pub fn hooks_run_for_op(
+    eff: config_repo_Effective,
+    args: Vec<str>,
+    repo: str,
+    home: str,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    let plan = hooks_build_plan(eff, args, repo, repo, home)
+    for message in plan.skipped {
+        if inbox.send(Msg.HookSkipped { message: message.clone() }).is_err() { return false }
+        let _ = waker.wake()
+    }
+    for inv in plan.invocations {
+        if !hooks_run_one(inv, repo, inbox, waker) { return false }
+    }
+    true
+}
+
+priv fn hooks_run_one(
+    inv: hooks_Invocation,
+    repo: str,
+    inbox: std.sync.Channel<Msg>,
+    waker: terminal.Waker,
+) -> bool needs { std.sys.Process, terminal.TermWakeSys } {
+    let display = inv.command.clone()
+    let _ = inbox.send(Msg.HookStart { command: display.clone() })
+    let _ = waker.wake()
+    let (program, args) = hooks_spawn_argv(inv)
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.cwd = repo.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    opts.stderr = std.sys.Stream.MergeStdout
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let failed = "kajji: could not run ${display}"
+            let _ = inbox.send(Msg.HookDone { entry: CmdEntry { command: display.clone(), ok: false, output: [text_plain(failed)] } })
+            let _ = waker.wake()
+            return false
+        }
+    }
+    let all = ""
+    let partial = ""
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got: i64 = try {
+            child.read_stdout_within(mut chunk, 100_000_000)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { -1 } else { 0 }
+        }
+        if got == 0 { break }
+        if got < 0 { continue }
+        let text = std.text.from_utf8_lossy(chunk.view_of())
+        all.push(text)
+        partial.push(text)
+        if (try partial.rfind("\n")).ok() is .Some(nl) {
+            let done: view str = partial[0..nl]
+            let lines = ansi_parse_lines(done.to_owned())
+            let rest: view str = partial[nl + 1..partial.len()]
+            partial = rest.to_owned()
+            if inbox.send(Msg.HookOutput { command: display.clone(), lines }).is_err() { break }
+            let _ = waker.wake()
+        }
+    }
+    let ok = try {
+        let out = child.close()?
+        if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = inbox.send(Msg.HookDone { entry: CmdEntry { command: display.clone(), ok, output: ansi_parse_lines(all) } })
+    let _ = waker.wake()
+    ok
+}
+
+/// Inserts a running entry for a hook just before the pending `jj new` entry that `run_op`
+/// already put in the command log, so hooks appear above the command they gate.
+pub fn hooks_ui_start(mut s: State, command: str) {
+    let at = s.command_log.len()
+    for k in 0..s.command_log.len() {
+        let i = s.command_log.len() - 1 - k
+        if s.command_log[i].running && s.command_log[i].command.starts_with("jj new") {
+            at = i
+            break
+        }
+    }
+    let kept: Vec<CmdEntry> = []
+    for i in 0..s.command_log.len() {
+        if i == at {
+            kept.push(CmdEntry { command: command.clone(), running: true, at_ms: s.anim_ms })
+        }
+        kept.push(s.command_log[i].clone())
+    }
+    if at == s.command_log.len() {
+        kept.push(CmdEntry { command: command.clone(), running: true, at_ms: s.anim_ms })
+    }
+    s.command_log = kept
+    command_log_follow(mut s)
+}
+
+/// Appends `lines` of hook output to the running hook entry for `command`.
+pub fn hooks_ui_output(mut s: State, command: str, lines: Vec<Text>) {
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == command {
+            for l in lines { s.command_log[i].output.push(l.clone()) }
+            command_log_follow(mut s)
+            return
+        }
+    }
+}
+
+/// Finishes a hook entry in place: stops the wave, lights or fails it, and shows `[no output]`
+/// for a hook that succeeded silently, as the TypeScript command log does.
+pub fn hooks_ui_done(mut s: State, move entry: CmdEntry) {
+    let finished = entry
+    finished.running = false
+    finished.flash = finished.ok
+    finished.at_ms = s.anim_ms
+    if finished.ok && finished.output.len() == 0 {
+        finished.output.push(text_plain("[no output]"))
+    }
+    for i in 0..s.command_log.len() {
+        if s.command_log[i].running && s.command_log[i].command == finished.command {
+            s.command_log[i] = finished.clone()
+            command_log_follow(mut s)
+            return
+        }
+    }
+    s.command_log.push(finished)
+    command_log_follow(mut s)
+}
+
+/// Drops the pending `jj` entry when a pre-hook failed (the command never ran), releases the
+/// busy count and shows the skip message as an error notice.
+pub fn hooks_ui_failed(mut s: State, command: str, message: str) {
+    let found = false
+    let kept: Vec<CmdEntry> = []
+    for i in 0..s.command_log.len() {
+        if !found && s.command_log[i].running && s.command_log[i].command == command {
+            found = true
+            continue
+        }
+        kept.push(s.command_log[i].clone())
+    }
+    s.command_log = kept
+    if s.busy > 0 { s.busy -= 1 }
+    s.hook_skip_notice = ""
+    s.set_notice(message, true)
+    command_log_follow(mut s)
+}
+
+/// Shows a hook skip message from the worker (such as a non-executable Git hook).
+pub fn hooks_ui_skipped(mut s: State, message: str) {
+    s.hook_skip_notice = message.clone()
+    s.set_notice(message, false)
+}
+
+/// Asks git, off the UI thread, whether the repository names a hooks folder. The answer decides
+/// whether the new menu offers `--no-verify`.
+pub fn hooks_probe_start(mut s: State) {
+    s.hooks_git_configured = false
+    let args: Vec<str> = ["config", "--path", "--get", "core.hooksPath"]
+    s.outbox.push(Req.Run { tag: "hooks.probe", program: "git", args })
+}
+
+/// The answer to `hooks_probe_start`.
+pub fn hooks_probe_ran(mut s: State, ok: bool, stdout: str) {
+    s.hooks_git_configured = ok && !stdout.trim().is_empty()
+}
+
+/// Whether `jj new` may have pre-hooks here: configured commands, a configured hooks folder, or
+/// one named by git, unless `gitHooksPath` is `false`.
+pub fn hooks_present(s: State) -> bool {
+    if config_repo_hook(s.effective_config, "jj.new") is .Some(h) {
+        if h.pre.len() > 0 { return true }
+    }
+    if s.effective_config.git_hooks_path.disabled { return false }
+    if s.effective_config.git_hooks_path.path is .Some(p) {
+        if !p.is_empty() { return true }
+    }
+    s.hooks_git_configured
+}

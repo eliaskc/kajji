@@ -128,11 +128,11 @@ priv fn act_open_new_menu(mut s: State) {
     let revs = s.target_revs()
     if revs.len() == 0 { return }
     let label = if revs.len() == 1 { act_short(revs[0].clone()) } else { "${revs.len()} revisions" }
-    let items: Vec<MenuItem> = [
-        act_item("n", "", "jj new", 0),
-        act_item("a", " --after", "jj new -A", 1),
-        act_item("b", " --before", "jj new -B", 2),
-    ]
+    let items: Vec<MenuItem> = [act_item("n", "", "jj new", 0)]
+    // Offered only where there are hooks to skip, as in the TypeScript app.
+    if hooks_present(s) { items.push(act_item("v", " --no-verify", "jj new --no-verify", 3)) }
+    items.push(act_item("a", " --after", "jj new -A", 1))
+    items.push(act_item("b", " --before", "jj new -B", 2))
     open_menu(mut s, Purpose.NewMenu, "New options at ${label}", move items, move revs)
 }
 

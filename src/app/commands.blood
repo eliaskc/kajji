@@ -135,6 +135,7 @@ pub fn commands() -> Vec<Command> {
         cmd(.CycleDiffEngineGlobal, "ctrl+e", "diff engine", .Global),
         cmd(.Refresh, "ctrl+r", "refresh", .Global),
         cmd(.OpenRecent, "ctrl+o", "switch repo", .Global),
+        cmd(.OpenConfig, "", "open config", .Global),
         cmd(.ToggleFocusMode, "ctrl+x", "layout", .Global),
         cmd(.GitFetch, "f", "git fetch", .Global),
         cmd(.GitFetchMenu, "F", "fetch menu", .Global),

@@ -117,6 +117,7 @@ pub fn perform(mut s: State, act: Act) {
         },
         .OpenEditor => files_open_editor(mut s, false),
         .OpenEditorAll => files_open_editor(mut s, true),
+        .OpenConfig => config_file_open(mut s),
         .Escape => if s.files_open {
             if s.filter_panel is .None { log_exit_files(mut s) }
         },
@@ -215,8 +216,14 @@ pub fn op_done(mut s: State, move entry: CmdEntry) {
         }
     }
     if ok {
-        s.set_notice("", false)
+        if s.hook_skip_notice.is_empty() {
+            s.set_notice("", false)
+        } else {
+            let kept = std.mem.take(mut s.hook_skip_notice)
+            s.set_notice(kept, false)
+        }
     } else {
+        s.hook_skip_notice = ""
         let msg = "command failed"
         for t in entry.output {
             let line = t.s.trim()

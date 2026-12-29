@@ -532,3 +532,14 @@ test "author rows wrap at the content width" {
     assert rows[2].kind == DetailRowKind.HeaderAuthor && rows[2].part == 1
     assert rows[3].kind == DetailRowKind.Blank
 }
+
+/// Every row of the detail panel with its full header, as the tests of several panels want it.
+pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<DetailRow> {
+    detail_build_rows_mode(d, split, wrap, width, false)
+}
+
+/// Like `detail_build_rows`; `no_header` leaves out the commit header and stat summary, as the
+/// files layout shows only the diff.
+pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no_header: bool) -> Vec<DetailRow> {
+    detail_build_rows_head(d, split, wrap, width, if no_header { DetailHead.None } else { DetailHead.Full })
+}

@@ -1,0 +1,120 @@
+namespace kajji
+
+test "syntax theme defaults match the TypeScript kajji theme" {
+    assert syntax_theme_default_dark == "ayu-dark"
+    assert syntax_theme_default_light == "ayu-light"
+    assert syntax_theme_is_valid(syntax_theme_default_dark)
+    assert syntax_theme_is_valid(syntax_theme_default_light)
+}
+
+test "syntax theme mode follows themeMode and the terminal background" {
+    assert syntax_theme_for_mode(ConfigThemeMode.Dark, true, "dracula", "github-light") == "dracula"
+    assert syntax_theme_for_mode(ConfigThemeMode.Light, false, "dracula", "github-light") == "github-light"
+    assert syntax_theme_for_mode(ConfigThemeMode.System, false, "dracula", "github-light") == "dracula"
+    assert syntax_theme_for_mode(ConfigThemeMode.System, true, "dracula", "github-light") == "github-light"
+    assert syntax_theme_for_mode(ConfigThemeMode.System, true, syntax_theme_default_dark, syntax_theme_default_light) == "ayu-light"
+}
+
+test "every listed syntax theme resolves and has real colors" {
+    let names = syntax_theme_names()
+    assert names.len() == 75
+    let default_color = ui.tokens.PackedColor.default()
+    for name in names {
+        assert syntax_theme_is_valid(name)
+        if syntax_theme_lookup(name) is .None {
+            assert false
+        }
+        let colors = syntax_theme_colors(name)
+        assert syntax_theme_tone_color(colors, syntax.Tone.Keyword) != default_color
+        assert syntax_theme_tone_color(colors, syntax.Tone.Plain) != default_color
+    }
+}
+
+test "an unknown syntax theme is rejected and falls back to the dark default" {
+    assert !syntax_theme_is_valid("not-a-theme")
+    assert !syntax_theme_is_valid("")
+    assert syntax_theme_lookup("not-a-theme") is .None
+    assert syntax_theme_colors("not-a-theme") == syntax_theme_colors(syntax_theme_default_dark)
+}
+
+test "ayu-dark and ayu-light match the source theme files" {
+    let dark = syntax_theme_colors("ayu-dark")
+    assert syntax_theme_tone_color(dark, syntax.Tone.Keyword) == ui.tokens.PackedColor.hex(0xff8f3f)
+    assert syntax_theme_tone_color(dark, syntax.Tone.StringLit) == ui.tokens.PackedColor.hex(0xa9d94b)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Comment) == ui.tokens.PackedColor.hex(0x5c6773)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Number) == ui.tokens.PackedColor.hex(0xd2a6ff)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Type) == ui.tokens.PackedColor.hex(0x59c2ff)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Function) == ui.tokens.PackedColor.hex(0xffb353)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Property) == ui.tokens.PackedColor.hex(0x5ac1fe)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Operator) == ui.tokens.PackedColor.hex(0xf29668)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Punctuation) == ui.tokens.PackedColor.hex(0xa6a5a0)
+    assert syntax_theme_tone_color(dark, syntax.Tone.Plain) == ui.tokens.PackedColor.hex(0xbfbdb6)
+
+    let light = syntax_theme_colors("ayu-light")
+    assert syntax_theme_tone_color(light, syntax.Tone.Keyword) == ui.tokens.PackedColor.hex(0xfa8d3e)
+    assert syntax_theme_tone_color(light, syntax.Tone.StringLit) == ui.tokens.PackedColor.hex(0x86b300)
+    assert syntax_theme_tone_color(light, syntax.Tone.Comment) == ui.tokens.PackedColor.hex(0xabb0b6)
+    assert syntax_theme_tone_color(light, syntax.Tone.Number) == ui.tokens.PackedColor.hex(0xa37acc)
+    assert syntax_theme_tone_color(light, syntax.Tone.Type) == ui.tokens.PackedColor.hex(0x389ee6)
+    assert syntax_theme_tone_color(light, syntax.Tone.Function) == ui.tokens.PackedColor.hex(0xf2ad48)
+    assert syntax_theme_tone_color(light, syntax.Tone.Plain) == ui.tokens.PackedColor.hex(0x5c6166)
+}
+
+test "dracula and github-dark match the source theme files" {
+    let dracula = syntax_theme_colors("dracula")
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Keyword) == ui.tokens.PackedColor.hex(0xff79c6)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.StringLit) == ui.tokens.PackedColor.hex(0xf1fa8c)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Comment) == ui.tokens.PackedColor.hex(0x6272a4)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Function) == ui.tokens.PackedColor.hex(0x50fa7b)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Type) == ui.tokens.PackedColor.hex(0x8be9fd)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Number) == ui.tokens.PackedColor.hex(0xbd93f9)
+    assert syntax_theme_tone_color(dracula, syntax.Tone.Plain) == ui.tokens.PackedColor.hex(0xf8f8f2)
+
+    let github = syntax_theme_colors("github-dark")
+    assert syntax_theme_tone_color(github, syntax.Tone.Keyword) == ui.tokens.PackedColor.hex(0xf97583)
+    assert syntax_theme_tone_color(github, syntax.Tone.StringLit) == ui.tokens.PackedColor.hex(0x9ecbff)
+    assert syntax_theme_tone_color(github, syntax.Tone.Comment) == ui.tokens.PackedColor.hex(0x6a737d)
+    assert syntax_theme_tone_color(github, syntax.Tone.Function) == ui.tokens.PackedColor.hex(0xb392f0)
+    assert syntax_theme_tone_color(github, syntax.Tone.Type) == ui.tokens.PackedColor.hex(0xb392f0)
+    assert syntax_theme_tone_color(github, syntax.Tone.Number) == ui.tokens.PackedColor.hex(0x79b8ff)
+    assert syntax_theme_tone_color(github, syntax.Tone.Plain) == ui.tokens.PackedColor.hex(0xe1e4e8)
+}
+
+test "every syntax tone reads its matching theme field" {
+    let colors = SyntaxThemeColors {
+        keyword: ui.tokens.PackedColor.hex(0x010101),
+        string_lit: ui.tokens.PackedColor.hex(0x020202),
+        comment: ui.tokens.PackedColor.hex(0x030303),
+        number: ui.tokens.PackedColor.hex(0x040404),
+        typ: ui.tokens.PackedColor.hex(0x050505),
+        function: ui.tokens.PackedColor.hex(0x060606),
+        property: ui.tokens.PackedColor.hex(0x070707),
+        parameter: ui.tokens.PackedColor.hex(0x080808),
+        variable: ui.tokens.PackedColor.hex(0x090909),
+        constant: ui.tokens.PackedColor.hex(0x101010),
+        operator: ui.tokens.PackedColor.hex(0x111111),
+        punctuation: ui.tokens.PackedColor.hex(0x121212),
+        addition: ui.tokens.PackedColor.hex(0x131313),
+        deletion: ui.tokens.PackedColor.hex(0x141414),
+        info: ui.tokens.PackedColor.hex(0x151515),
+        plain: ui.tokens.PackedColor.hex(0x161616),
+        space: ui.tokens.PackedColor.hex(0x171717),
+    }
+    assert syntax_theme_tone_color(colors, .Keyword) == colors.keyword
+    assert syntax_theme_tone_color(colors, .StringLit) == colors.string_lit
+    assert syntax_theme_tone_color(colors, .Comment) == colors.comment
+    assert syntax_theme_tone_color(colors, .Number) == colors.number
+    assert syntax_theme_tone_color(colors, .Type) == colors.typ
+    assert syntax_theme_tone_color(colors, .Function) == colors.function
+    assert syntax_theme_tone_color(colors, .Property) == colors.property
+    assert syntax_theme_tone_color(colors, .Parameter) == colors.parameter
+    assert syntax_theme_tone_color(colors, .Variable) == colors.variable
+    assert syntax_theme_tone_color(colors, .Constant) == colors.constant
+    assert syntax_theme_tone_color(colors, .Operator) == colors.operator
+    assert syntax_theme_tone_color(colors, .Punctuation) == colors.punctuation
+    assert syntax_theme_tone_color(colors, .Addition) == colors.addition
+    assert syntax_theme_tone_color(colors, .Deletion) == colors.deletion
+    assert syntax_theme_tone_color(colors, .Info) == colors.info
+    assert syntax_theme_tone_color(colors, .Plain) == colors.plain
+    assert syntax_theme_tone_color(colors, .Space) == colors.space
+}

@@ -18,6 +18,38 @@ priv fn detail_path_lang(path: str) -> str {
     diff_lang_for_path(path)
 }
 
+/// Fixed-palette syntax colors, used only if the state holds an unknown theme name.
+priv fn detail_palette_syntax_colors(pal: Palette) -> SyntaxThemeColors {
+    SyntaxThemeColors {
+        keyword: detail_tone_color(pal, .Keyword),
+        string_lit: detail_tone_color(pal, .StringLit),
+        comment: detail_tone_color(pal, .Comment),
+        number: detail_tone_color(pal, .Number),
+        typ: detail_tone_color(pal, .Type),
+        function: detail_tone_color(pal, .Function),
+        property: detail_tone_color(pal, .Property),
+        parameter: detail_tone_color(pal, .Parameter),
+        variable: detail_tone_color(pal, .Variable),
+        constant: detail_tone_color(pal, .Constant),
+        operator: detail_tone_color(pal, .Operator),
+        punctuation: detail_tone_color(pal, .Punctuation),
+        addition: detail_tone_color(pal, .Addition),
+        deletion: detail_tone_color(pal, .Deletion),
+        info: detail_tone_color(pal, .Info),
+        plain: detail_tone_color(pal, .Plain),
+        space: detail_tone_color(pal, .Space),
+    }
+}
+
+/// The active syntax theme's colors for the app's current light or dark mode.
+priv fn detail_syntax_colors(s: State) -> SyntaxThemeColors {
+    let name = syntax_theme_for_mode(s.theme_mode, s.term_light, s.syntax_theme_dark, s.syntax_theme_light)
+    match syntax_theme_lookup(name) {
+        .Some(_) => syntax_theme_colors(name),
+        .None => detail_palette_syntax_colors(s.pal),
+    }
+}
+
 priv struct DetailLexLine {
     spans: Vec<syntax.Span> = []
 }
@@ -28,14 +60,16 @@ pub struct DetailLexCache {
     hunk: u32 = 0
     lang: str = ""
     lexer: syntax.Lexer
+    /// The resolved syntax theme colors for this draw, so each line reuses them.
+    syn: SyntaxThemeColors
     /// First hunk line index held in `lines`.
     base: u64 = 0
     next: u64 = 0
     lines: Vec<DetailLexLine> = []
 }
 
-priv fn detail_lex_new() -> DetailLexCache {
-    DetailLexCache { lexer: syntax.start("") }
+priv fn detail_lex_new(s: State) -> DetailLexCache {
+    DetailLexCache { lexer: syntax.start(""), syn: detail_syntax_colors(s) }
 }
 
 priv fn detail_line_tokens(mut c: DetailLexCache, d: Detail, file: u32, hunk: u32, line: u64) -> Vec<syntax.Span> {
@@ -81,7 +115,7 @@ priv fn detail_visible_text(
     text: str,
     tokens: Vec<syntax.Span>,
     ranges: Vec<DiffEmph>,
-    pal: Palette,
+    syn: SyntaxThemeColors,
     base_fg: ui.tokens.PackedColor,
     base_bg: ui.tokens.PackedColor,
     emph_bg: ui.tokens.PackedColor,
@@ -105,7 +139,7 @@ priv fn detail_visible_text(
         if col >= from_col {
             while ti < tokens.len() && tokens[ti].end <= i { ti += 1 }
             let fg = if ti < tokens.len() && tokens[ti].start <= i && i < tokens[ti].end {
-                detail_tone_color(pal, tokens[ti].tone)
+                syntax_theme_tone_color(syn, tokens[ti].tone)
             } else {
                 base_fg
             }

@@ -1,0 +1,743 @@
+/// Background self-update, ported from the TypeScript app's `utils/update.ts`.
+/// It checks GitHub for a newer release shortly after start, detects how kajji was installed
+/// from the executable path (falling back to package-manager listings), and runs the matching
+/// update command through the worker. Skipped checks and failures are silent.
+///
+/// The check is skipped when:
+/// - `autoUpdatesDisabled` is set in the config,
+/// - the running binary is a source build: a `package.blood` sits in the executable's
+///   directory, or three directories above a `dist/kajji-<target>/bin/kajji` build,
+/// - this is a development build (`NODE_ENV=development` or version `0.0.0`),
+/// - the last check in the shared state file was under 30 minutes ago,
+/// - or `KAJJI_UPDATE_MOCK` is set, which simulates the sequence instead of checking.
+namespace kajji
+
+/// How long between update checks, matching the TypeScript app's 30 minutes.
+pub const update_interval_ns: i64 = 1_800_000_000_000i64
+/// The latest release endpoint.
+pub const update_github_url: str = "https://api.github.com/repos/eliaskc/kajji/releases/latest"
+/// The curl installer's URL.
+pub const update_install_url: str = "https://kajji.sh/install.sh"
+/// The mise tool spec the TypeScript app upgrades.
+pub const update_mise_tool: str = "github:eliaskc/kajji"
+/// The version the mock run pretends to install.
+pub const update_mock_version: str = "99.99.99"
+
+/// One fallback listing command that tells whether a package manager owns kajji.
+pub struct update_Listing {
+    pm: update_Pm
+    program: str = ""
+    args: Vec<str> = []
+}
+
+/// A command to run: its display text and its program and arguments for `Req.Run`.
+pub struct update_Command {
+    display: str = ""
+    program: str = ""
+    args: Vec<str> = []
+}
+
+/// The part of the state file the updater reads.
+@derive(std.Json)
+priv struct update_StateFile {
+    @std.Json(rename: "lastUpdateCheck") last_check: Option<str> = .None
+}
+
+/// The `releases/latest` answer's `tag_name`.
+@derive(std.Json)
+priv struct update_Release {
+    @std.Json(rename: "tag_name") tag: Option<str> = .None
+}
+
+/// The name of an install method, matching the TypeScript `PackageManager` strings.
+pub fn update_pm_name(pm: update_Pm) -> str {
+    match pm {
+        .Brew => "brew",
+        .Bun => "bun",
+        .Npm => "npm",
+        .Pnpm => "pnpm",
+        .Yarn => "yarn",
+        .Mise => "mise",
+        .Curl => "curl",
+        .Unknown => "unknown",
+    }
+}
+
+/// ASCII lowercase, matching the TypeScript path checks' `/i` and `toLowerCase()`.
+pub fn update_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A path lowercased with `\` turned into `/`, so detection works on every platform.
+priv fn update_norm_path(path: str) -> str {
+    update_lower_ascii(path).replace("\\", "/")
+}
+
+/// The `package.blood` path that marks a source checkout for an executable at `exec_path`:
+/// beside a root build `/repo/kajji`, or at the repository root three directories above a
+/// `dist/kajji-<target>/bin/kajji` build. Pure, so it can be tested without a filesystem.
+pub fn update_source_package_path(exec_path: str) -> str {
+    let path = exec_path.replace("\\", "/")
+    let dir = cli_dirname(path)
+    if cli_basename(dir) == "bin" {
+        let target_dir = cli_dirname(dir)
+        let dist_dir = cli_dirname(target_dir)
+        let target_name = cli_basename(target_dir)
+        if target_name.starts_with("kajji-") && cli_basename(dist_dir) == "dist" {
+            return cli_path_join(cli_dirname(dist_dir), "package.blood")
+        }
+    }
+    cli_path_join(dir, "package.blood")
+}
+
+/// Whether the running executable is a build inside a source checkout: one filesystem check
+/// for the marker path its location implies.
+pub fn update_is_source_build(exec_path: str) -> bool needs { std.sys.Fs } {
+    if exec_path.is_empty() { return false }
+    let marker = update_source_package_path(exec_path)
+    try {
+        std.sys.Fs.exists(marker)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `/[\\/]mise[\\/]installs[\\/]/i`: mise installs under `<data dir>/installs/<tool>/<version>/`.
+pub fn update_is_mise_path(exec_path: str) -> bool {
+    let lower = update_norm_path(exec_path)
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        if lower.byte(i) == '/' && i + 14 < n {
+            let tool: view str = lower[i + 1..i + 5]
+            let dir: view str = lower[i + 6..i + 14]
+            if tool == "mise" && lower.byte(i + 5) == '/' && dir == "installs" && lower.byte(i + 14) == '/' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a path contains `needle` as a whole directory pair, such as `.kajji/bin`.
+priv fn update_path_contains(lower: str, needle: str) -> bool {
+    lower.contains(needle)
+}
+
+/// The install method visible in the executable path, or `.None` to try the listings.
+/// The order is the TypeScript app's: mise, curl installer, Homebrew, then the JS package
+/// managers (checking pnpm before npm because a pnpm path also contains "npm").
+pub fn update_pm_from_path(exec_path: str) -> Option<update_Pm> {
+    let lower = update_norm_path(exec_path)
+    if update_is_mise_path(lower) { return .Some(update_Pm.Mise) }
+    if update_path_contains(lower, ".kajji/bin") || update_path_contains(lower, ".local/bin") {
+        return .Some(update_Pm.Curl)
+    }
+    // Global package folders first, so npm/bun installs under a Homebrew prefix are not brew.
+    if lower.contains("pnpm") { return .Some(update_Pm.Pnpm) }
+    if lower.contains("yarn") { return .Some(update_Pm.Yarn) }
+    if lower.contains("bun") { return .Some(update_Pm.Bun) }
+    if lower.contains("npm") || lower.contains("/node_modules/kajji") {
+        return .Some(update_Pm.Npm)
+    }
+    if lower.contains("/cellar/") || lower.contains("homebrew") { return .Some(update_Pm.Brew) }
+    .None
+}
+
+/// The program and arguments of one package manager's fallback listing command.
+priv fn update_listing_command(pm: update_Pm) -> update_Listing {
+    let program = ""
+    let args: Vec<str> = []
+    match pm {
+        .Brew => {
+            program = "brew"
+            args.push("list")
+            args.push("--formula")
+            args.push("--versions")
+            args.push("kajji")
+        },
+        .Bun => {
+            program = "bun"
+            args.push("pm")
+            args.push("ls")
+            args.push("-g")
+        },
+        .Npm => {
+            program = "npm"
+            args.push("list")
+            args.push("-g")
+            args.push("--depth=0")
+        },
+        .Pnpm => {
+            program = "pnpm"
+            args.push("list")
+            args.push("-g")
+            args.push("--depth=0")
+        },
+        .Yarn => {
+            program = "yarn"
+            args.push("global")
+            args.push("list")
+        },
+        _ => {},
+    }
+    update_Listing { pm, program, args }
+}
+
+/// The fallback listing commands, in the TypeScript app's order: those whose name appears in
+/// the executable path first (in brew, bun, npm, pnpm, yarn order), then the rest.
+pub fn update_listing_checks(exec_path: str) -> Vec<update_Listing> {
+    let lower = update_norm_path(exec_path)
+    let names: Vec<update_Pm> = [
+        update_Pm.Brew,
+        update_Pm.Bun,
+        update_Pm.Npm,
+        update_Pm.Pnpm,
+        update_Pm.Yarn,
+    ]
+    let matched: Vec<update_Pm> = []
+    let rest: Vec<update_Pm> = []
+    for pm in names {
+        if lower.contains(update_pm_name(pm)) { matched.push(pm) } else { rest.push(pm) }
+    }
+    let checks: Vec<update_Listing> = []
+    for pm in matched { checks.push(update_listing_command(pm)) }
+    for pm in rest { checks.push(update_listing_command(pm)) }
+    checks
+}
+
+/// The curl arguments for the latest-release request.
+pub fn update_latest_args() -> Vec<str> {
+    let args: Vec<str> = [
+        "-fsSL",
+        "--max-time",
+        "10",
+        "-H",
+        "Accept: application/vnd.github.v3+json",
+        "-H",
+        "User-Agent: kajji-updater",
+        update_github_url,
+    ]
+    args
+}
+
+/// A version is safe to use in a command only when it is digits and dots, with a digit.
+pub fn update_version_valid(version: str) -> bool {
+    if version.is_empty() { return false }
+    let digit = false
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        if b >= '0' && b <= '9' {
+            digit = true
+        } else if b != '.' {
+            return false
+        }
+    }
+    digit
+}
+
+/// The update command for an install method and version, or `.None` when there is none or
+/// the version is unsafe. Homebrew and mise ignore the version, as in the TypeScript app.
+pub fn update_command_for(pm: update_Pm, version: str) -> Option<update_Command> {
+    if !update_version_valid(version) { return .None }
+    match pm {
+        .Npm => {
+            let display = "npm install -g kajji@${version}"
+            let args: Vec<str> = ["install", "-g", "kajji@${version}"]
+            .Some(update_Command { display, program: "npm", args })
+        },
+        .Bun => {
+            let display = "bun install -g kajji@${version}"
+            let args: Vec<str> = ["install", "-g", "kajji@${version}"]
+            .Some(update_Command { display, program: "bun", args })
+        },
+        .Pnpm => {
+            let display = "pnpm install -g kajji@${version}"
+            let args: Vec<str> = ["install", "-g", "kajji@${version}"]
+            .Some(update_Command { display, program: "pnpm", args })
+        },
+        .Yarn => {
+            let display = "yarn global add kajji@${version}"
+            let args: Vec<str> = ["global", "add", "kajji@${version}"]
+            .Some(update_Command { display, program: "yarn", args })
+        },
+        .Brew => {
+            let args: Vec<str> = ["upgrade", "kajji"]
+            .Some(update_Command { display: "brew upgrade kajji", program: "brew", args })
+        },
+        .Mise => {
+            let args: Vec<str> = ["upgrade", update_mise_tool]
+            .Some(update_Command {
+                display: "mise upgrade ${update_mise_tool}",
+                program: "mise",
+                args,
+            })
+        },
+        .Curl => {
+            let script = "export VERSION=${version}; curl -fsSL ${update_install_url} | bash"
+            let args: Vec<str> = ["-c", script]
+            .Some(update_Command {
+                display: "curl -fsSL ${update_install_url} | bash",
+                program: "/bin/sh",
+                args,
+            })
+        },
+        .Unknown => .None,
+    }
+}
+
+/// Parses the `releases/latest` JSON body and strips a leading `v` from `tag_name`.
+pub fn update_parse_tag(stdout: str) -> Option<str> {
+    if stdout.trim().is_empty() { return .None }
+    let release: update_Release = try {
+        std.json.decode<update_Release>(stdout)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match release.tag {
+        .None => .None,
+        .Some(tag) => {
+            let stripped = if tag.starts_with("v") {
+                let rest: view str = tag[1..]
+                rest.to_owned()
+            } else {
+                tag.clone()
+            }
+            if stripped.is_empty() { .None } else { .Some(stripped) }
+        },
+    }
+}
+
+/// The latest version from a `Req.Run` answer: `.None` when curl failed or the JSON is bad.
+pub fn update_parse_latest(ok: bool, stdout: str) -> Option<str> {
+    if !ok { return .None }
+    update_parse_tag(stdout)
+}
+
+/// Compares the first three numeric parts of two dotted versions, like the TypeScript app.
+/// Missing or non-numeric parts count as 0.
+pub fn update_compare_versions(a: str, b: str) -> i64 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    for i in 0..3 {
+        let na: u64 = if i < pa.len() { std.num.parse_u64(pa[i].trim()) ?? 0 } else { 0 }
+        let nb: u64 = if i < pb.len() { std.num.parse_u64(pb[i].trim()) ?? 0 } else { 0 }
+        if na > nb { return 1i64 }
+        if na < nb { return -1i64 }
+    }
+    0i64
+}
+
+/// A real release build: not the TypeScript app's development sentinel (`0.0.0`) and not
+/// `NODE_ENV=development`, which the E2E tests set and the TS app skips too.
+pub fn update_is_release_build(version: str, node_env: str) -> bool {
+    !version.is_empty() && version != "0.0.0" && node_env != "development"
+}
+
+/// Whether a check is due: no `lastUpdateCheck`, an unparseable one, or more than 30 minutes
+/// old. A timestamp in the future is treated like a recent check, as in JS.
+pub fn update_check_due(last_check: str, now_ns: i64) -> bool {
+    if last_check.trim().is_empty() { return true }
+    let t = try {
+        std.time.parse_rfc3339(last_check)?
+    } catch {
+        std.Malformed { .. } => return true,
+    }
+    if t.ns <= 0i64 { return true }
+    if t.ns > now_ns { return false }
+    now_ns - t.ns >= update_interval_ns
+}
+
+/// The startup decision: whether to check GitHub now.
+pub fn update_should_check(
+    disabled: bool,
+    last_check: str,
+    now_ns: i64,
+    version: str,
+    node_env: str,
+) -> bool {
+    if disabled { return false }
+    if !update_is_release_build(version, node_env) { return false }
+    update_check_due(last_check, now_ns)
+}
+
+/// `lastUpdateCheck` from the state file text, or "" when missing or unreadable.
+pub fn update_last_check_of(text: str) -> str {
+    if text.trim().is_empty() { return "" }
+    let state: update_StateFile = try {
+        std.json.decode<update_StateFile>(text)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    match state.last_check {
+        .None => "",
+        .Some(v) => v,
+    }
+}
+
+/// The state file text with `lastUpdateCheck` set, keeping every other key in order.
+pub fn update_state_with_last_check(text: str, iso: str) -> str {
+    repos_set_string(text, "lastUpdateCheck", iso)
+}
+
+/// Reads a text file, or `.None` when it is missing or unreadable.
+priv fn update_read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists { return .None }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The shared state file's text: the current location, or the legacy one when migrating.
+pub fn update_read_state_text() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { return "" }
+    match update_read_text_file(repos_state_path(home)) {
+        .Some(t) => return t,
+        .None => {},
+    }
+    match update_read_text_file(repos_legacy_state_path(home)) {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+/// Writes `text` to `path`, creating `dir` first. Stops quietly when either step fails.
+priv fn update_write_text_file(dir: str, path: str, text: str) needs { std.sys.Fs } {
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return }
+    let _ = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Writes `lastUpdateCheck` into the shared state file after a successful fetch, keeping keys
+/// this module does not know about. Called by `main` after each update, like `whats_new_flush`.
+pub fn update_flush(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.update_save_check { return }
+    s.update_save_check = false
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { return }
+    let path = repos_state_path(home)
+    let existing = match update_read_text_file(path) {
+        .Some(t) => t,
+        .None => match update_read_text_file(repos_legacy_state_path(home)) {
+            .Some(t) => t,
+            .None => "{\"recentRepos\": []}",
+        },
+    }
+    let iso = repos_iso_time(std.time.wall_ns())
+    let next = update_state_with_last_check(existing, iso)
+    update_write_text_file(repos_state_dir(home), path, next)
+}
+
+/// The path of the running executable, or "" when the platform cannot say.
+pub fn update_self_path() -> str needs { std.sys.Process } {
+    let got: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(path) => path,
+        .None => "",
+    }
+}
+
+/// Queues the curl request for the latest release.
+priv fn update_request_latest(mut s: State) {
+    s.outbox.push(Req.Run {
+        tag: "update.latest",
+        program: "curl",
+        args: update_latest_args(),
+    })
+}
+
+/// Queues the fallback listing at `index`.
+priv fn update_request_listing(mut s: State, index: u64) {
+    let checks = update_listing_checks(s.update_exec_path)
+    if index >= checks.len() { return }
+    let check = checks[index].clone()
+    s.outbox.push(Req.Run {
+        tag: "update.listing",
+        program: check.program,
+        args: check.args,
+    })
+}
+
+/// Makes room for one more command log entry (the panel keeps the last 200).
+priv fn update_trim_log(mut s: State) {
+    if s.command_log.len() < 200 { return }
+    let start = s.command_log.len() - 199
+    let kept: Vec<CmdEntry> = []
+    for i in start..s.command_log.len() {
+        kept.push(s.command_log[i].clone())
+    }
+    s.command_log = kept
+}
+
+/// Logs the TypeScript app's "update available" info line in the command log.
+priv fn update_log_info(mut s: State, current: str, latest: str) {
+    update_trim_log(mut s)
+    s.command_log.push(CmdEntry {
+        command: "kajji update available: v${current} → v${latest}",
+        ok: true,
+        output: [],
+        running: false,
+        flash: false,
+        at_ms: s.anim_ms,
+    })
+    command_log_follow(mut s)
+}
+
+/// Adds the running command line for the installer and remembers where it is.
+priv fn update_log_start(mut s: State, command: str) {
+    update_trim_log(mut s)
+    let idx = s.command_log.len()
+    s.command_log.push(CmdEntry {
+        command: command.clone(),
+        ok: true,
+        output: [],
+        running: true,
+        flash: false,
+        at_ms: s.anim_ms,
+    })
+    s.update_log_index = idx.to_i64()
+    command_log_follow(mut s)
+}
+
+/// Ends the update: the success/failure status, the version fade start and the log output.
+priv fn update_finish_install(mut s: State, ok: bool, stdout: str, stderr: str) {
+    let version = s.update_version.clone()
+    let command = s.update_command.clone()
+    let out_text = if !stdout.is_empty() {
+        stdout.clone()
+    } else if ok {
+        "Updated kajji to v${version}.\n\nRestart to use the new version.\n"
+    } else {
+        ""
+    }
+    let err_text = if !stderr.is_empty() {
+        stderr.clone()
+    } else if ok {
+        ""
+    } else {
+        "Failed to update kajji to v${version}.\n\nTo install manually, run:\n   ${command}\n"
+    }
+    let combined = out_text
+    if !err_text.is_empty() { combined.push(err_text) }
+    let output = if combined.is_empty() { [] } else { ansi_parse_lines(combined) }
+    s.update_status = if ok { update_Status.Success } else { update_Status.Failure }
+    s.update_completed_ms = s.anim_ms
+    let idx = s.update_log_index
+    s.update_log_index = -1
+    let replaced = false
+    if idx >= 0 && idx.to_u64() < s.command_log.len() {
+        let i = idx.to_u64()
+        if s.command_log[i].running && s.command_log[i].command == command {
+            s.command_log[i] = CmdEntry {
+                command: command.clone(),
+                ok,
+                output: output.clone(),
+                running: false,
+                flash: ok,
+                at_ms: s.anim_ms,
+            }
+            replaced = true
+        }
+    }
+    if !replaced {
+        update_trim_log(mut s)
+        s.command_log.push(CmdEntry {
+            command,
+            ok,
+            output,
+            running: false,
+            flash: ok,
+            at_ms: s.anim_ms,
+        })
+    }
+    command_log_follow(mut s)
+}
+
+/// Starts running the update for `pm`: logs the command line and asks the worker to run it.
+priv fn update_begin_install(mut s: State, pm: update_Pm, version: str) {
+    let cmd = update_command_for(pm, version)
+    let .Some(c) = cmd else {
+        s.update_status = update_Status.Idle
+        s.update_version = ""
+        return
+    }
+    s.update_pm = pm
+    s.update_command = c.display.clone()
+    s.update_version = version.clone()
+    s.update_status = update_Status.Updating
+    update_log_start(mut s, c.display)
+    s.outbox.push(Req.Run { tag: "update.run", program: c.program, args: c.args })
+}
+
+/// Starts the background check once, shortly after the app opens a repository. `exec_path`
+/// is the running executable's path. Does nothing when updates are disabled, this is not a
+/// release build, or the last check was under 30 minutes ago. `KAJJI_UPDATE_MOCK` simulates
+/// the sequence without running anything.
+pub fn update_start(mut s: State, exec_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.update_started { return }
+    s.update_started = true
+    let mock = std.os.env("KAJJI_UPDATE_MOCK") ?? ""
+    if mock == "success" || mock == "failed" {
+        s.update_mock = if mock == "success" { 1u8 } else { 2u8 }
+        s.update_status = update_Status.Checking
+        s.update_version = ""
+        s.update_command = ""
+        s.update_pm = update_Pm.Unknown
+        s.update_mock_stage = 0
+        s.update_mock_started = false
+        return
+    }
+    // Never update a development build made inside a source checkout, even if it has a real
+    // version: global package-manager listings could otherwise point at the user's install.
+    if update_is_source_build(exec_path) { return }
+    let node_env = std.os.env("NODE_ENV") ?? ""
+    let now_ns = std.time.wall_ns()
+    let states = update_read_state_text()
+    let last = update_last_check_of(states)
+    if !update_should_check(s.update_disabled, last, now_ns, release_version, node_env) {
+        return
+    }
+    s.update_exec_path = exec_path.clone()
+    s.update_version = ""
+    s.update_command = ""
+    s.update_pm = update_Pm.Unknown
+    s.update_status = update_Status.Checking
+    s.update_listing_index = 0
+    s.update_log_index = -1
+    update_request_latest(mut s)
+}
+
+/// Advances the mock sequence from the animation clock: 700ms checking, 1200ms updating,
+/// 3000ms finished, matching the TypeScript app's mock timings.
+pub fn update_tick(mut s: State) {
+    if s.update_mock == 0 || s.update_mock_stage >= 3 { return }
+    if s.update_status != update_Status.Checking && s.update_status != update_Status.Updating { return }
+    if !s.update_mock_started {
+        s.update_mock_started = true
+        s.update_mock_origin_ms = s.anim_ms
+    }
+    let elapsed = if s.anim_ms > s.update_mock_origin_ms { s.anim_ms - s.update_mock_origin_ms } else { 0 }
+    if s.update_mock_stage == 0 && elapsed >= 700 {
+        s.update_version = update_mock_version
+        update_log_info(mut s, release_version, update_mock_version)
+        s.update_mock_stage = 1
+    }
+    if s.update_mock_stage == 1 && elapsed >= 1200 {
+        let cmd = update_command_for(update_Pm.Bun, update_mock_version)
+        if cmd is .Some(c) {
+            s.update_pm = update_Pm.Bun
+            s.update_command = c.display.clone()
+            s.update_version = update_mock_version
+            s.update_status = update_Status.Updating
+            update_log_start(mut s, c.display)
+            s.update_mock_stage = 2
+        } else {
+            s.update_status = update_Status.Idle
+            s.update_mock_stage = 3
+        }
+    }
+    if s.update_mock_stage == 2 && elapsed >= 3000 {
+        let ok = s.update_mock == 1
+        update_finish_install(mut s, ok, "", "")
+        s.update_mock_stage = 3
+    }
+}
+
+/// Whether the status bar version is still animating (pulsing or fading) and the ticker
+/// must keep running. Idle, failed and finished screens do not tick.
+pub fn update_animating(s: State) -> bool {
+    if s.update_status == update_Status.Checking || s.update_status == update_Status.Updating {
+        return true
+    }
+    if s.update_status == update_Status.Success {
+        let age = if s.anim_ms > s.update_completed_ms { s.anim_ms - s.update_completed_ms } else { 0 }
+        return age < 1800
+    }
+    false
+}
+
+/// The answer to a `Req.Run` whose tag starts with "update.".
+pub fn update_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
+    if tag == "update.latest" {
+        if s.update_status != update_Status.Checking { return }
+        let latest = update_parse_latest(ok, stdout)
+        let .Some(version) = latest else {
+            s.update_status = update_Status.Idle
+            s.update_version = ""
+            return
+        }
+        s.update_save_check = true
+        s.update_version = version.clone()
+        if update_compare_versions(version, release_version) <= 0 {
+            s.update_status = update_Status.Idle
+            s.update_version = ""
+            return
+        }
+        update_log_info(mut s, release_version, version)
+        if update_pm_from_path(s.update_exec_path) is .Some(pm) {
+            update_begin_install(mut s, pm, version)
+            return
+        }
+        s.update_listing_index = 0
+        update_request_listing(mut s, 0)
+        return
+    }
+    if tag == "update.listing" {
+        if s.update_status != update_Status.Checking { return }
+        let checks = update_listing_checks(s.update_exec_path)
+        let idx = s.update_listing_index
+        if idx < checks.len() && stdout.contains("kajji") {
+            let pm = checks[idx].pm
+            let version = s.update_version.clone()
+            update_begin_install(mut s, pm, version)
+            return
+        }
+        let next = idx + 1
+        s.update_listing_index = next
+        if next < checks.len() {
+            update_request_listing(mut s, next)
+        } else {
+            s.update_status = update_Status.Idle
+            s.update_version = ""
+        }
+        return
+    }
+    if tag == "update.run" {
+        if s.update_status != update_Status.Updating { return }
+        update_finish_install(mut s, ok, stdout, stderr)
+        return
+    }
+}

@@ -2,7 +2,7 @@
 
 **Status**: Planning  
 **Priority**: Medium  
-**Depends on**: [Custom Diff Renderer](diff-renderer.md) Phases 1-2
+**Depends on**: [Custom Diff Renderer](../../ts/docs/diff-renderer.md) Phases 1-2
 
 ---
 
@@ -354,6 +354,6 @@ kajji split <rev> --first h1,h3 --first-message "Add validation"
 
 ## References
 
-- [Custom Diff Renderer](diff-renderer.md) - Same renderer, split mode enabled
+- [Custom Diff Renderer](../../ts/docs/diff-renderer.md) - Same renderer, split mode enabled
 - [@pierre/diffs](https://github.com/pierrecomputer/pierre/tree/main/packages/diffs) - `diffAcceptRejectHunk()` pattern
 - [lazygit staging](https://github.com/jesseduffield/lazygit/blob/master/pkg/gui/controllers/helpers/staging_helper.go) - Different model (git staging)

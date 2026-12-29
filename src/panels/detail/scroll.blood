@@ -101,7 +101,7 @@ pub fn detail_anchor(mut s: State) -> DetailAnchor {
 /// Scrolls the diff, laid out anew, back to `a`.
 pub fn detail_anchor_restore(mut s: State, a: DetailAnchor) {
     let width = detail_live_width(mut s)
-    let height = detail_live_height(mut s)
+    let _height = detail_live_height(mut s)
     detail_ensure_cache(mut s, width)
     if a.valid {
         let rows = s.detail_cache.rows

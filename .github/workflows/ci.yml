@@ -1,0 +1,383 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: "1.4.5"
+  JJ_VERSION: "0.45.1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Checks, lint, typecheck, and unit tests.
+  # ---------------------------------------------------------------------------
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install jj
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/jj"
+          gh release download "v$JJ_VERSION" --repo jj-vcs/jj \
+            --pattern "jj-v$JJ_VERSION-x86_64-unknown-linux-musl.tar.gz" --output - \
+            | tar -xz -C "$RUNNER_TEMP/jj" ./jj
+          echo "$RUNNER_TEMP/jj" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/jj/jj" --version
+
+      - name: Resolve Blood toolchain
+        id: blood
+        run: |
+          set -euo pipefail
+          lines=$(grep -E '^[[:space:]]*toolchain[[:space:]]*:' package.blood || true)
+          [ "$(printf '%s\n' "$lines" | grep -c .)" -eq 1 ] || { echo "::error::package.blood must pin exactly one toolchain version"; exit 1; }
+          version=$(printf '%s\n' "$lines" | sed -E 's/.*"([^"]+)".*/\1/')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid Blood toolchain pin '$version'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ steps.blood.outputs.version }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-
+
+      - name: Install Clang 16+
+        run: |
+          set -euo pipefail
+          if command -v clang >/dev/null 2>&1 && [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ]; then
+            clang --version
+            exit 0
+          fi
+          for v in 16 17 18 19 20; do
+            if command -v "clang-$v" >/dev/null 2>&1; then
+              sudo ln -sf "$(command -v "clang-$v")" /usr/local/bin/clang
+              if command -v "clang++-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "clang++-$v")" /usr/local/bin/clang++; fi
+              if command -v "ld.lld-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "ld.lld-$v")" /usr/local/bin/ld.lld; fi
+              clang --version
+              exit 0
+            fi
+          done
+          sudo apt-get update
+          . /etc/os-release
+          if [ "${VERSION_CODENAME:-}" = "jammy" ]; then
+            sudo apt-get install -y --no-install-recommends curl gnupg
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-16 lld-16
+            sudo ln -sf /usr/bin/clang-16 /usr/local/bin/clang
+            if [ -x /usr/bin/clang++-16 ]; then sudo ln -sf /usr/bin/clang++-16 /usr/local/bin/clang++; fi
+            if [ -x /usr/bin/ld.lld-16 ]; then sudo ln -sf /usr/bin/ld.lld-16 /usr/local/bin/ld.lld; fi
+          else
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          hash -r
+          clang --version
+          [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ] || { echo "::error::Clang 16+ is required"; exit 1; }
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.blood.outputs.version }}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$VERSION/tools/install/install.sh" \
+            | sh -s -- --root "$HOME/.blood" --version "$VERSION" --repo anomalyco/blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - run: bun install --frozen-lockfile
+      - run: blood check
+      - run: bun run lint
+      - name: Blood tests
+        env:
+          JJ_USER: kajji-ci
+          JJ_EMAIL: kajji-ci@users.noreply.github.com
+        run: blood test
+      - name: Script tests
+        run: bun test tests/scripts
+      - run: bunx tsc --noEmit
+      - run: bun scripts/stamp.ts --check
+
+  # ---------------------------------------------------------------------------
+  # Build all platform binaries. Blood has no compiler toolchain for Intel Macs,
+  # so both macOS binaries are built on an ARM Mac; Linux binaries are built on
+  # the oldest available runners for older glibc.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15
+          - target: linux-x64
+            runner: ubuntu-22.04
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Resolve Blood toolchain
+        id: blood
+        run: |
+          set -euo pipefail
+          lines=$(grep -E '^[[:space:]]*toolchain[[:space:]]*:' package.blood || true)
+          [ "$(printf '%s\n' "$lines" | grep -c .)" -eq 1 ] || { echo "::error::package.blood must pin exactly one toolchain version"; exit 1; }
+          version=$(printf '%s\n' "$lines" | sed -E 's/.*"([^"]+)".*/\1/')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid Blood toolchain pin '$version'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ steps.blood.outputs.version }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-
+
+      - name: Install Clang 16+
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if command -v clang >/dev/null 2>&1 && [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ]; then
+            clang --version
+            exit 0
+          fi
+          for v in 16 17 18 19 20; do
+            if command -v "clang-$v" >/dev/null 2>&1; then
+              sudo ln -sf "$(command -v "clang-$v")" /usr/local/bin/clang
+              if command -v "clang++-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "clang++-$v")" /usr/local/bin/clang++; fi
+              if command -v "ld.lld-$v" >/dev/null 2>&1; then sudo ln -sf "$(command -v "ld.lld-$v")" /usr/local/bin/ld.lld; fi
+              clang --version
+              exit 0
+            fi
+          done
+          sudo apt-get update
+          . /etc/os-release
+          if [ "${VERSION_CODENAME:-}" = "jammy" ]; then
+            sudo apt-get install -y --no-install-recommends curl gnupg
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-16 lld-16
+            sudo ln -sf /usr/bin/clang-16 /usr/local/bin/clang
+            if [ -x /usr/bin/clang++-16 ]; then sudo ln -sf /usr/bin/clang++-16 /usr/local/bin/clang++; fi
+            if [ -x /usr/bin/ld.lld-16 ]; then sudo ln -sf /usr/bin/ld.lld-16 /usr/local/bin/ld.lld; fi
+          else
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          hash -r
+          clang --version
+          [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ] || { echo "::error::Clang 16+ is required"; exit 1; }
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.blood.outputs.version }}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$VERSION/tools/install/install.sh" \
+            | sh -s -- --root "$HOME/.blood" --version "$VERSION" --repo anomalyco/blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build binary
+        run: bun run scripts/build.ts --target ${{ matrix.target }}
+
+      - name: Upload platform package
+        uses: actions/upload-artifact@v6
+        with:
+          name: kajji-${{ matrix.target }}
+          path: dist/kajji-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Smoke-test every uploaded binary on its own architecture.
+  # ---------------------------------------------------------------------------
+  smoke:
+    needs: build
+    name: Smoke ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-x64
+            runner: ubuntu-22.04
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kajji-${{ matrix.target }}
+          path: dist/kajji-${{ matrix.target }}
+
+      - name: Smoke-test binary
+        run: |
+          set -euo pipefail
+          BIN="dist/kajji-${{ matrix.target }}/bin/kajji"
+          chmod +x "$BIN"
+          VERSION=$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' "dist/kajji-${{ matrix.target }}/package.json" | head -1)
+          [ -n "$VERSION" ] || { echo "::error::could not read version from platform package.json"; exit 1; }
+          OUTPUT=$("$BIN" --version)
+          echo "$OUTPUT"
+          [[ "$OUTPUT" == *"$VERSION"* ]] || { echo "::error::binary reports '$OUTPUT', expected $VERSION"; exit 1; }
+
+  # ---------------------------------------------------------------------------
+  # End-to-end terminal tests with the built binary on Linux x64 and macOS arm64.
+  # ---------------------------------------------------------------------------
+  e2e:
+    needs: build
+    name: E2E ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-22.04
+            jj_target: x86_64-unknown-linux-musl
+          - target: darwin-arm64
+            runner: macos-15
+            jj_target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install jj
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JJ_TARGET: ${{ matrix.jj_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/jj"
+          gh release download "v$JJ_VERSION" --repo jj-vcs/jj \
+            --pattern "jj-v$JJ_VERSION-$JJ_TARGET.tar.gz" --output - \
+            | tar -xz -C "$RUNNER_TEMP/jj" ./jj
+          echo "$RUNNER_TEMP/jj" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/jj/jj" --version
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: kajji-${{ matrix.target }}
+          path: artifact
+
+      - name: Install binary and dependencies
+        run: |
+          set -euo pipefail
+          cp artifact/bin/kajji kajji
+          chmod +x kajji
+          ./kajji --version
+          bun install --frozen-lockfile
+
+      - name: End-to-end tests
+        env:
+          JJ_USER: kajji-ci
+          JJ_EMAIL: kajji-ci@users.noreply.github.com
+        run: bun run test:e2e
+
+  # ---------------------------------------------------------------------------
+  # Windows is not released. This job only shows how far the app is from
+  # building and running there, and never fails the run.
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (experiment)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          $version = (Select-String -Path package.blood -Pattern 'toolchain:\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $script = Join-Path $env:RUNNER_TEMP install.ps1
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
+          $root = Join-Path $env:RUNNER_TEMP blood
+          & $script -Version $version -InstallRoot $root -NoPathUpdate
+          Join-Path $root bin | Out-File -FilePath $env:GITHUB_PATH -Append
+          & (Join-Path $root bin\blood.exe) --version
+          clang --version
+
+      - name: Check
+        if: always()
+        run: blood check
+
+      - name: Build
+        if: always()
+        run: blood build -o kajji.exe
+
+      - name: Run --version and --help
+        if: always()
+        run: |
+          .\kajji.exe --version
+          .\kajji.exe --help
+
+      - name: Unit tests
+        if: always()
+        run: blood test

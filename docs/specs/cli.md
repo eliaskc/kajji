@@ -2,7 +2,7 @@
 
 > Agent-friendly CLI for operations that jj does not expose non-interactively.
 
-**Status:** In progress. `changes` + `comment` implemented; split and stacks pending.
+**Status:** In progress. `changes` and `comment` are implemented. `kajji split` is pending. Stack commands are not part of the Blood app.
 
 ---
 
@@ -115,18 +115,12 @@ Options:
 
 Non-interactive hunk splitting, using hunk IDs from `kajji changes`.
 
-### `kajji stack <create|list|show|sync>`
-
-Stacked PR workflows (push + create PRs, reconciliation, status).
-
-See `specs/github-stacking.md` for details.
-
 ---
 
 ## Implementation Notes
 
 - Hunk IDs are sequential per revision (`h1`, `h2`, ...).
-- Diff parsing uses `@pierre/diffs` via `src/diff/*`.
+- Diff parsing is in `src/diff/parse.blood`; the CLI diff and hunk helpers are in `src/cli/diff.blood`.
 - Comments are stored locally in `~/.local/state/kajji/repos/<hash>/comments.json`.
 
 ---
@@ -141,6 +135,5 @@ Do not wrap jj commands that already work well non-interactively:
 
 ## Related Specs
 
-- `specs/review.md` (comments and anchors)
-- `specs/interactive-splitting.md` (split mode UX)
-- `specs/github-stacking.md` (stack workflows)
+- [review.md](./review.md) (comments and anchors)
+- [interactive-splitting.md](./interactive-splitting.md) (split mode UX)

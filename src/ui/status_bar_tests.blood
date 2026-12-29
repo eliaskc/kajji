@@ -25,7 +25,7 @@ test "status bar shows revisions hints and global hints" {
     assert app.contains("/ filter")
     assert app.contains("ctrl+p commands")
     assert app.contains("ctrl+x layout")
-    assert app.contains("v0.1.0")
+    assert app.contains("v${release_version}")
 }
 
 test "status bar mode word changes with visual and files" {
@@ -52,7 +52,7 @@ test "status bar drops hints to fit a narrow screen" {
     assert !app.contains("s squash")
     assert app.contains("ctrl+p commands")
     assert app.contains("ctrl+x layout")
-    assert app.contains("v0.1.0")
+    assert app.contains("v${release_version}")
     assert !app.contains("…")
 }
 
@@ -65,5 +65,5 @@ test "status bar shows notice and working notes" {
     app.draw { mut v => status_draw(s, mut v) }
     assert app.contains("something failed")
     assert !app.contains("working…")
-    assert app.contains("v0.1.0")
+    assert app.contains("v${release_version}")
 }

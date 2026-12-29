@@ -1,6 +1,6 @@
 # Diff Viewing & Layout
 
-**Status:** In progress. Custom renderer is in the TUI; polish and optional passthrough remain.
+**Status:** In progress. Custom renderer is in the TUI; review interactions remain.
 
 ---
 
@@ -14,21 +14,23 @@
 
 ## Current Behavior
 
-- Custom renderer based on `@pierre/diffs` is active in the TUI.
-- Split/unified view styles exist and auto-switch by width.
+- Custom renderer in the detail panel (`src/panels/detail/`).
+- Textual diff parsing in `src/diff/parse.blood`.
+- Split/unified view styles exist and auto-switch by the configured `diff.autoSwitchWidth`.
 - Word-level highlight and syntax highlighting are available.
-- Virtualized row rendering is in place.
-- Hunk and file navigation keybinds exist in the detail panel.
+- Rows are laid out only for the visible viewport.
+- Hunk (`[`/`]`) and file (`{`/`}`) navigation keybinds exist in the detail panel.
+- Three diff engines: textual (built-in), structural (Difftastic, requires `difft`, falls back to textual), and `jj-formatter` (jj's own diff output).
+- Binary files show a binary file card instead of line content.
+- Colors come from the theme palette in `src/ui/theme.blood`.
 
-The renderer consumes `jj diff -r <rev> --git --ignore-working-copy` (no ANSI).
+The textual renderer consumes `jj diff -r <rev> --git --ignore-working-copy`.
 
 ---
 
 ## Planned Enhancements
 
 - Hunk/line selection cursor for review and split workflows.
-- Diff theming in `src/theme` (remove hardcoded colors).
-- Optional ANSI passthrough for difftastic/delta users.
 - Panel sizing controls (`+`, `-`, `=`) and persistence.
 
 ---
@@ -42,27 +44,15 @@ The renderer consumes `jj diff -r <rev> --git --ignore-working-copy` (no ANSI).
 
 ---
 
-## Optional ANSI Passthrough (future)
-
-If we reintroduce passthrough, use `ghostty-terminal` and allow a config switch:
-
-```
-[diff]
-renderer = "custom"  # or "passthrough"
-passthrough_tool = "default"  # uses jj's ui.diff.tool
-```
-
----
-
 ## Integration Points
 
-- `specs/interactive-splitting.md` (hunk selection and execution)
-- `specs/review.md` (comment anchors and navigation)
+- [interactive-splitting.md](./interactive-splitting.md) (hunk selection and execution)
+- [review.md](./review.md) (comment anchors and navigation)
 
 ---
 
 ## References
 
-- `specs/diff-renderer.md`
-- `src/components/diff/*`
+- [diff-renderer.md](../../ts/docs/diff-renderer.md) (TypeScript renderer design notes)
+- `src/panels/detail/*`
 - `src/diff/*`

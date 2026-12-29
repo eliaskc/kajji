@@ -6,6 +6,7 @@ import {
     parseProposal,
     prependChangelog,
     type ReleaseContext,
+    renderNextReleaseFiles,
     setPackageVersion,
     validateProposal,
 } from "../../scripts/prepare-release"
@@ -147,5 +148,19 @@ describe("file updates", () => {
         const pkg =
             '{\n    "name": "kajji",\n    "version": "0.17.1",\n    "dependencies": { "x": "1.0.0" }\n}\n'
         expect(setPackageVersion(pkg, "0.18.0")).toBe(pkg.replace('"0.17.1"', '"0.18.0"'))
+    })
+
+    test("stamps release info from the next version and changelog", () => {
+        const pkg =
+            '{\n    "name": "kajji",\n    "version": "0.17.1",\n    "dependencies": { "x": "1.0.0" }\n}\n'
+        const changelog = "# Changelog\n\n## 0.17.1\n\n### fixed\n- old fix\n"
+        const next = renderNextReleaseFiles(pkg, changelog, "0.18.0", "### new\n- shiny")
+        expect(next.packageJson).toContain('"version": "0.18.0"')
+        expect(next.changelog).toBe(
+            "# Changelog\n\n## 0.18.0\n\n### new\n- shiny\n\n## 0.17.1\n\n### fixed\n- old fix\n",
+        )
+        expect(next.releaseInfo).toContain('pub const release_version: str = "0.18.0"')
+        expect(next.releaseInfo).toContain("## 0.18.0\n\n### new\n- shiny")
+        expect(next.releaseInfo).toContain("## 0.17.1\n\n### fixed\n- old fix")
     })
 })

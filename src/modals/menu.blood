@@ -12,6 +12,8 @@ priv fn modal_menu_left(purpose: Purpose, item: MenuItem, mut v: tui.View<Msg>, 
             suffix = " --after"
         } else if d.starts_with("jj new -B") {
             suffix = " --before"
+        } else if d == "jj new --no-verify" {
+            suffix = " --no-verify"
         } else if d.starts_with("jj new ") {
             let tail = modal_tail(d, 7)
             if tail == "trunk()" {

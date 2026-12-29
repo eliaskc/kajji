@@ -248,7 +248,8 @@ If needed later, we can add read-only import of PR comments to address feedback 
 
 ## References
 
-- `src/comments/*` for storage and relocation logic.
-- `src/cli/comment.ts` for CLI surface.
-- `src/diff/*` for hunk IDs and line anchors.
+- `src/cli/comment_state.blood` for storage and relocation logic.
+- `src/cli/comment.blood` for the CLI surface.
+- `src/cli/diff.blood` for hunk IDs and line anchors.
+- `src/diff/parse.blood` for diff parsing.
 - [critique](https://critique.work) for local-first review inspiration.

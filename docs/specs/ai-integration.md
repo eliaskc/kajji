@@ -130,28 +130,28 @@ AI drafts review comments that users approve/edit/reject.
 
 ## Configuration
 
-```toml
-[ai]
-# Provider configuration
-provider = "anthropic"  # or "openai", "ollama", "custom"
-model = "claude-sonnet-4-20250514"
+```jsonc
+{
+  "ai": {
+    // Provider configuration
+    "provider": "anthropic", // or "openai", "ollama", "custom"
+    "model": "claude-sonnet-4-20250514",
+    // Prefer ANTHROPIC_API_KEY or OPENAI_API_KEY env vars instead of an api_key field
+    // Custom endpoint (for ollama, proxies, etc.)
+    // "endpoint": "http://localhost:11434/v1"
 
-# API key (or use environment variable)
-# api_key = "sk-..."  # Not recommended in config
-# Prefer: ANTHROPIC_API_KEY, OPENAI_API_KEY env vars
-
-# Custom endpoint (for ollama, proxies, etc.)
-# endpoint = "http://localhost:11434/v1"
-
-[ai.message]
-# Commit message generation settings
-style = "conventional"  # conventional, imperative, descriptive
-max_subject_length = 72
-include_body = true
-
-[ai.explain]
-# Explanation settings
-default_detail = "normal"  # brief, normal, verbose
+    "message": {
+      // Commit message generation settings
+      "style": "conventional", // conventional, imperative, descriptive
+      "max_subject_length": 72,
+      "include_body": true
+    },
+    "explain": {
+      // Explanation settings
+      "default_detail": "normal" // brief, normal, verbose
+    }
+  }
+}
 ```
 
 ---
@@ -178,7 +178,7 @@ kajji ai message --subject-only     # Subject line only
 
 ### Phase 0: Research (if pursuing)
 - [ ] Review [lumen](https://github.com/jnsahaj/lumen) implementation
-- [ ] Evaluate LLM provider libraries for TypeScript/Bun
+- [ ] Evaluate LLM provider integration options
 - [ ] Prototype commit message generation
 - [ ] Decide on provider abstraction
 
