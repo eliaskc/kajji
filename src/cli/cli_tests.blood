@@ -612,12 +612,7 @@ test "cli help resolution and version env" {
     assert cli_help_for(["bogus"], v) == cli_help_root(v)
     assert cli_help_root(v).contains("Kajji CLI (kajji v${v})")
 
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.unset("KAJJI_VERSION")
-        assert cli_version() == "0.0.0"
-        std.sys.Env.Test.set("KAJJI_VERSION", v)
-        assert cli_version() == "9.9.9"
-    }
+    assert cli_version() == release_version
 }
 
 test "cli_wants recognizes commands, flags and paths" {

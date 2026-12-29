@@ -1,0 +1,38 @@
+namespace kajji
+
+test "release_version looks like a stamped version" {
+    assert release_version.len() > 0
+    assert release_version.contains(".")
+}
+
+test "release_changelog matches CHANGELOG.md byte for byte" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let file_text = std.sys.Fs.read_text("CHANGELOG.md")?
+        let embedded = release_changelog()
+        assert embedded.len() == file_text.len()
+        assert embedded == file_text
+        assert embedded.starts_with("# Changelog\n")
+        assert embedded.contains("## 0.20.1")
+    }
+}
+
+test "what's new uses the embedded changelog without an override" {
+    let s = test_state()
+    s.version = release_version
+    let stdout = "/home/me\nBEGIN_STATE\n{\"lastSeenVersion\": \"0.0.1\"}\nEND_STATE\nBEGIN_CHANGELOG\n\nEND_CHANGELOG\n"
+    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    assert s.screen == AppScreen.WhatsNew
+    assert s.whats.changes.len() > 0
+    assert s.whats.changes[0].version == release_version
+}
+
+test "what's new keeps the KAJJI_CHANGELOG override" {
+    let s = test_state()
+    s.version = "9.9.9"
+    let stdout = "/home/me\nBEGIN_STATE\n{\"lastSeenVersion\": \"9.8.0\"}\nEND_STATE\nBEGIN_CHANGELOG\n# Changelog\n\n## 9.9.9\n### new\n- Override change\nEND_CHANGELOG\n"
+    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    assert s.screen == AppScreen.WhatsNew
+    assert s.whats.changes.len() == 1
+    assert s.whats.changes[0].version == "9.9.9"
+    assert s.whats.changes[0].entries[0].text == "Override change"
+}

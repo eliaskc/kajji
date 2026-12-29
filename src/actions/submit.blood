@@ -192,8 +192,10 @@ pub fn modal_submit(mut s: State) {
             let .Some(item) = act_menu_item(items, sel) else { return }
             let code = item.code
             let args: Vec<str> = ["new"]
-            if code == 0 {
+            if code == 0 || code == 3 {
                 for i in 0..subject.len() { args.push(subject[i].clone()) }
+                s.run_op_verify(move args, code == 0)
+                return
             } else {
                 let flag = if code == 1 { "-A" } else { "-B" }
                 for i in 0..subject.len() {

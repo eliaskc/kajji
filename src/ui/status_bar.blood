@@ -8,6 +8,52 @@ priv fn status_mode_word(s: State) -> str {
     else { "NORMAL" }
 }
 
+/// The version text at the right: the new version with `*` after a successful update.
+priv fn status_version_label(s: State) -> str {
+    if s.update_status == update_Status.Success && !s.update_version.is_empty() {
+        return "v${s.update_version}*"
+    }
+    "v${s.version}"
+}
+
+/// The version text's color: error on failure, green fading to muted after success.
+priv fn status_version_color(s: State) -> ui.tokens.PackedColor {
+    if s.update_status == update_Status.Failure { return s.pal.error }
+    if s.update_status == update_Status.Success {
+        let age = if s.anim_ms > s.update_completed_ms { s.anim_ms - s.update_completed_ms } else { 0 }
+        if age < 1500 { return s.pal.status_bar_key }
+        let t = std.num.min<u64>(300, age - 1500)
+        let left = 300 - t
+        let keep = left * left * left * 255 / (300 * 300 * 300)
+        return ui.tokens.PackedColor.tint(s.pal.text_muted, s.pal.status_bar_key, keep.to_u8())
+    }
+    s.pal.text_muted
+}
+
+/// Draws the version: pulsing while checking or updating, otherwise in its status color.
+priv fn status_draw_version(s: State, label: str, mut v: tui.View<Msg>) {
+    let pulsing = s.update_status == update_Status.Checking || s.update_status == update_Status.Updating
+    if !pulsing {
+        v.text("  ${label} ", tui.TextOptions { foreground: status_version_color(s) })
+        return
+    }
+    let count = label.len()
+    let phase = if count > 0 { (s.anim_ms / 200) % count } else { 0 }
+    v.rich(tui.TextOptions { foreground: s.pal.text_muted }) { mut v =>
+        v.span("  ")
+        for i in 0..label.len() {
+            let d = if i > phase { i - phase } else { phase - i }
+            let wrapped = std.num.min<u64>(d, count - d)
+            let opacity = std.f64.max(0.15, 1.0 - wrapped.to_f64() * 0.28)
+            let alpha = std.f64.to_u8(std.f64.round(std.f64.clamp(opacity, 0.0, 1.0) * 255.0))
+            let color = ui.tokens.PackedColor.tint(s.pal.text_muted, s.pal.status_bar_key, alpha)
+            let ch: view str = label[i..i + 1]
+            v.span(ch, tui.Style { foreground: color })
+        }
+        v.span(" ")
+    }
+}
+
 /// Width in cells of a run of key hints drawn by `kit_hints`.
 pub fn status_hints_width(hints: Vec<Hint>) -> u64 {
     let w: u64 = 0
@@ -50,12 +96,13 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
         hint(command_first_key_for(all, Act.ToggleFocusMode), "layout"),
     ]
 
+    let version_label = status_version_label(s)
     let right_w: u64 = 0
     if !s.notice.is_empty() {
         right_w += s.notice.str_width() + 2
     }
     right_w += status_hints_width(globals)
-    right_w += 2 + 1 + s.version.str_width() + 1
+    right_w += 2 + version_label.str_width() + 1
 
     let total = v.width().to_u64()
     let overhead = mode_w + right_w + 1
@@ -72,6 +119,6 @@ pub fn status_draw(s: State, mut v: tui.View<Msg>) {
             v.text("  ")
         }
         kit_hints(mut v, s.pal, globals, ui.tokens.PackedColor.default())
-        v.text("  v${s.version} ", tui.TextOptions { foreground: s.pal.text_muted })
+        status_draw_version(s, version_label, mut v)
     }
 }

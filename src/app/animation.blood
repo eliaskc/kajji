@@ -4,6 +4,7 @@ namespace kajji
 /// Whether something on screen is animated and the ticker should run.
 pub fn animation_active(s: State) -> bool {
     if s.screen != AppScreen.Main { return true }
+    if update_animating(s) { return true }
     if command_log_animating(s) { return true }
     empty_state_visible(s)
 }

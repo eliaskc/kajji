@@ -68,7 +68,7 @@ Components with a `focused` prop can handle their own keyboard events. Prefer pa
 
 ### Box Title Styling Limitation
 
-`<box title="">` only accepts plain strings because titles are passed to the renderer. To style parts of a title differently, use the sibling overlay pattern — see [docs/PROJECT.md](./PROJECT.md#borderbox-pattern).
+`<box title="">` only accepts plain strings because titles are passed to the renderer. To style parts of a title differently, use the sibling overlay pattern — see [PROJECT.md](./PROJECT.md#borderbox-pattern).
 
 ### Solid Signal Reading
 

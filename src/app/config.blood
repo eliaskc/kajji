@@ -42,6 +42,9 @@ pub struct ConfigKeybinds {
 /// A parsed configuration. Every field has the schema default, so `Config {}` is defaults.
 pub struct Config {
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// `ui.syntaxTheme.dark` / `.light`: syntax theme names for dark and light mode.
+    syntax_theme_dark: str = syntax_theme_default_dark
+    syntax_theme_light: str = syntax_theme_default_light
     show_file_tree: bool = true
     diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
     diff_auto_switch_width: u64 = 120
@@ -52,6 +55,11 @@ pub struct Config {
     whats_new_disabled: bool = false
     /// `autoUpdatesDisabled`: the what's-new screen's "u" choice writes this.
     auto_updates_disabled: bool = false
+    /// `gitHooksPath`: path to a Git-compatible hooks directory, or `false` to disable
+    /// `core.hooksPath` discovery.
+    git_hooks_path: config_repo_HooksPath = config_repo_HooksPath {}
+    /// `repos`: repository-specific config keyed by repository path.
+    repos: Vec<config_repo_Entry> = []
     /// Non-empty when the file could not be parsed or validated; `main` shows it as a notice.
     notice: str = ""
 }
@@ -81,9 +89,7 @@ pub fn ConfigKeybinds.set(mut k: ConfigKeybinds, name: str, keys: str) {
 /// The config file path: `$HOME/.config/kajji/config.json`, as the TypeScript app's
 /// `getConfigPath()` builds it (it does not use `XDG_CONFIG_HOME`). "" when HOME is unset.
 pub fn config_path() -> str needs { std.sys.Env } {
-    let home = std.os.env("HOME") ?? ""
-    if home.is_empty() { return "" }
-    "${home}/.config/kajji/config.json"
+    config_file_path()
 }
 
 /// Loads the user's config from `$HOME/.config/kajji/config.json`. A missing file is defaults
@@ -139,6 +145,7 @@ pub fn config_parse(text: str) -> Config {
     config_read_diff(mut cfg, root)
     config_read_keybinds(mut cfg, root)
     config_read_general(mut cfg, root)
+    config_repo_read(mut cfg, root)
     cfg
 }
 
@@ -282,6 +289,9 @@ priv fn config_read_ui(mut cfg: Config, root: std.json.Value) {
         config_note(mut cfg, "config: \"ui\" must be an object")
         return
     }
+    // The TypeScript app has only the `kajji` theme: `lazygit` and `opencode` are legacy names
+    // normalized to it, and no other value is accepted. So this is validation only; the Blood
+    // app draws that same palette.
     if config_get(ui, "theme") is .Some(v) {
         if config_field_str(mut cfg, v, "ui.theme") is .Some(name) {
             if name != "kajji" && name != "lazygit" && name != "opencode" {
@@ -295,6 +305,30 @@ priv fn config_read_ui(mut cfg: Config, root: std.json.Value) {
             else if mode == "light" { cfg.theme_mode = ConfigThemeMode.Light }
             else if mode == "system" { cfg.theme_mode = ConfigThemeMode.System }
             else { config_note(mut cfg, "config: invalid ui.themeMode \"${mode}\"") }
+        }
+    }
+    if config_get(ui, "syntaxTheme") is .Some(v) {
+        if !config_is_object(v) {
+            config_note(mut cfg, "config: \"ui.syntaxTheme\" must be an object")
+        } else {
+            if config_get(v, "dark") is .Some(dark_v) {
+                if config_field_str(mut cfg, dark_v, "ui.syntaxTheme.dark") is .Some(name) {
+                    if syntax_theme_is_valid(name) {
+                        cfg.syntax_theme_dark = name.clone()
+                    } else {
+                        config_note(mut cfg, "config: unknown ui.syntaxTheme.dark \"${name}\"")
+                    }
+                }
+            }
+            if config_get(v, "light") is .Some(light_v) {
+                if config_field_str(mut cfg, light_v, "ui.syntaxTheme.light") is .Some(name) {
+                    if syntax_theme_is_valid(name) {
+                        cfg.syntax_theme_light = name.clone()
+                    } else {
+                        config_note(mut cfg, "config: unknown ui.syntaxTheme.light \"${name}\"")
+                    }
+                }
+            }
         }
     }
     if config_get(ui, "showFileTree") is .Some(v) {
@@ -334,6 +368,11 @@ priv fn config_read_diff(mut cfg: Config, root: std.json.Value) {
             else if engine == "structural" { cfg.diff_engine = ConfigDiffEngine.Structural }
             else if engine == "jj-formatter" { cfg.diff_engine = ConfigDiffEngine.JjFormatter }
             else { config_note(mut cfg, "config: invalid diff.engine \"${engine}\"") }
+        }
+    } else if config_get(diff, "useJjFormatter") is .Some(v) {
+        // The option's old name, from before there were three engines.
+        if config_field_bool(mut cfg, v, "diff.useJjFormatter") is .Some(on) {
+            if on { cfg.diff_engine = ConfigDiffEngine.JjFormatter }
         }
     }
 }
@@ -418,6 +457,8 @@ pub fn config_set_bool_text(text: str, name: str, on: bool) -> str {
 pub fn config_apply(mut s: State, c: Config) {
     s.theme_mode = c.theme_mode
     s.pal = Palette.resolve(c.theme_mode, s.term_light, s.term_bg)
+    s.syntax_theme_dark = c.syntax_theme_dark.clone()
+    s.syntax_theme_light = c.syntax_theme_light.clone()
     s.file_tree = c.show_file_tree
     s.diff_wrap = c.diff_wrap
     s.diff_layout = c.diff_layout
@@ -425,6 +466,8 @@ pub fn config_apply(mut s: State, c: Config) {
     s.diff_engine = c.diff_engine
     s.keybinds = c.keybinds.clone()
     s.whats.disabled = c.whats_new_disabled
+    s.update_disabled = c.auto_updates_disabled
+    s.effective_config = config_repo_apply(c, s.repo, s.config_cwd, s.start.home)
     match c.diff_layout {
         .Split => s.diff_split = true,
         .Unified => s.diff_split = false,

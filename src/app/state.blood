@@ -90,6 +90,7 @@ pub enum Act {
     OpenPrDirect
     OpenEditor
     OpenEditorAll
+    OpenConfig
     BookmarkCompareOrigin
     BookmarkResetOrigin
     JjResolve
@@ -161,6 +162,29 @@ pub enum Purpose {
     PrBookmark
 }
 
+/// How kajji was installed, the same names as the TypeScript app's `PackageManager`.
+@derive(Copy, Eq, Show)
+pub enum update_Pm {
+    Brew
+    Bun
+    Npm
+    Pnpm
+    Yarn
+    Mise
+    Curl
+    Unknown
+}
+
+/// What the version in the status bar shows, the same states as `UpdateStatus`.
+@derive(Copy, Eq, Show)
+pub enum update_Status {
+    Idle
+    Checking
+    Updating
+    Success
+    Failure
+}
+
 /// One row of a `Menu` or `Choose` modal, or one flag of a `Picker`.
 pub struct MenuItem {
     /// The key that picks it in a `Menu` or toggles it in a `Picker`, such as "a". "" for none.
@@ -228,7 +252,7 @@ pub struct State {
     /// The repository root.
     repo: str
     repo_name: str
-    version: str = "0.1.0"
+    version: str = release_version
     pal: Palette
     layout: Layout = Layout {}
     focus: Focus = Focus.Log
@@ -244,6 +268,9 @@ pub struct State {
     interactive_command: str = ""
     /// The editor command from `$VISUAL` / `$EDITOR` / "vi", read once at startup.
     editor: str = "vi"
+    /// True while `open config` is handing the screen to the editor: `main` creates the default
+    /// config file if needed before the editor starts and reloads the config when it exits.
+    config_file_pending: bool = false
     /// A directory to open instead of this repository. Set it together with `quit`.
     switch_repo: str = ""
     /// The panel whose scrollbar the mouse is dragging.
@@ -368,10 +395,22 @@ pub struct State {
     /// A short message for the status bar, such as the last error.
     notice: str = ""
     notice_error: bool = false
+    /// A hook skip message to keep showing after the gated command succeeds.
+    hook_skip_notice: str = ""
+    /// Whether the repository's git config names a hooks folder (`hooks_probe_ran`).
+    hooks_git_configured: bool = false
 
     /// Config applied to this state: theme mode (for terminal background reports) and the
     /// keybind overrides used by `commands()` callers.
     theme_mode: ConfigThemeMode = ConfigThemeMode.System
+    /// The process working directory when the config was loaded, for resolving relative
+    /// `repos` keys and `gitHooksPath` values.
+    config_cwd: str = ""
+    /// Effective `gitHooksPath` and `hooks` for `repo`, resolved when the config is applied.
+    effective_config: config_repo_Effective = config_repo_Effective {}
+    /// `ui.syntaxTheme.dark` / `.light`: syntax theme names for dark and light mode.
+    syntax_theme_dark: str = syntax_theme_default_dark
+    syntax_theme_light: str = syntax_theme_default_light
     /// How far the revisions, the operations and the bookmarks are scrolled sideways, in cells.
     log_x: u64 = 0
     op_x: u64 = 0
@@ -405,6 +444,36 @@ pub struct State {
     github_prs_loading: bool = false
     /// True once `main` started the background PR fetch; tests leave it off.
     github_prs_enabled: bool = false
+
+    // Background self-update (`app/update.blood`).
+    /// `autoUpdatesDisabled` from the config; `main` sets it.
+    update_disabled: bool = false
+    /// True once `update_start` has run.
+    update_started: bool = false
+    /// Simulated run from `KAJJI_UPDATE_MOCK`: 0 off, 1 success, 2 failure.
+    update_mock: u8 = 0
+    /// What the version in the status bar shows.
+    update_status: update_Status = .Idle
+    /// Path of the running executable, for install-method detection.
+    update_exec_path: str = ""
+    /// Latest release version from GitHub, once fetched.
+    update_version: str = ""
+    /// Install method of the running binary.
+    update_pm: update_Pm = .Unknown
+    /// Command line of the update being run.
+    update_command: str = ""
+    /// Set when a check reached GitHub and the state file needs `lastUpdateCheck`.
+    update_save_check: bool = false
+    /// Index into `update_listing_checks` of the listing request in flight.
+    update_listing_index: u64 = 0
+    /// Index of the running update's command log entry, or -1.
+    update_log_index: i64 = -1
+    /// `anim_ms` when the update finished, for the success fade.
+    update_completed_ms: u64 = 0
+    /// Mock pacing: whether the first tick was seen, its `anim_ms`, and the stage reached.
+    update_mock_started: bool = false
+    update_mock_origin_ms: u64 = 0
+    update_mock_stage: u8 = 0
 
     /// Which full-screen view replaces the panels: the main app, start screen, recovery screen
     /// or what's-new screen.
@@ -492,6 +561,16 @@ pub enum Msg {
     OpDone { entry: CmdEntry }
     /// More lines printed by the command that is still running.
     OpOutput { command: str, lines: Vec<Text> }
+    /// A pre-hook started (`hooks_ui_start`).
+    HookStart { command: str }
+    /// More lines printed by a running pre-hook (`hooks_ui_output`).
+    HookOutput { command: str, lines: Vec<Text> }
+    /// A pre-hook finished (`hooks_ui_done`).
+    HookDone { entry: CmdEntry }
+    /// A pre-hook failed and stopped its operation (`hooks_ui_failed`).
+    HookFailed { command: str, message: str }
+    /// A pre-hook was skipped with a diagnostic message (`hooks_ui_skipped`).
+    HookSkipped { message: str }
     /// The answer to `Req.Run`.
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
     /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
@@ -532,7 +611,10 @@ pub enum Req {
     /// output (the jj-formatter engine).
     Detail { gen: u64, rev: str, path: str, from: str, engine: ConfigDiffEngine = ConfigDiffEngine.Textual, cols: u64 = 0 }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
-    Op { command: str, args: Vec<str> }
+    /// `hooks` is the effective config for the repository, with `home` for expanding `~` in
+    /// hook paths, so the worker can run pre-hooks before the command.
+    /// `verify: false` skips the pre-hooks (`jj new --no-verify` in the menu).
+    Op { command: str, args: Vec<str>, hooks: config_repo_Effective = config_repo_Effective {}, home: str = "", verify: bool = true }
     /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
     /// The tag's prefix up to the first "." names the module that gets the answer.
     Run { tag: str, program: str, args: Vec<str> }
@@ -715,6 +797,11 @@ pub fn display_arg(arg: str) -> str {
 
 /// Queues a `jj` command that changes the repository. `args` leave out the leading `jj`.
 pub fn State.run_op(mut s: State, move args: Vec<str>) {
+    s.run_op_verify(move args, true)
+}
+
+/// Like `run_op`; with `verify` false the pre-hooks of the command are skipped.
+pub fn State.run_op_verify(mut s: State, move args: Vec<str>, verify: bool) {
     let command = "jj"
     for a in args {
         command.push(" ")
@@ -724,7 +811,7 @@ pub fn State.run_op(mut s: State, move args: Vec<str>) {
     // Shown in the command log at once, animated until the answer replaces it.
     s.command_log.push(CmdEntry { command: command.clone(), running: true, at_ms: s.anim_ms })
     command_log_follow(mut s)
-    s.outbox.push(Req.Op { command, args })
+    s.outbox.push(Req.Op { command, args, hooks: s.effective_config.clone(), home: s.start.home.clone(), verify })
 }
 
 pub fn State.close_modal(mut s: State) {

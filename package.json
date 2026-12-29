@@ -11,10 +11,12 @@
     },
     "scripts": {
         "build": "blood build -o kajji",
-        "check": "blood check && tsc --noEmit",
+        "build:release": "bun scripts/build.ts",
+        "check": "blood check && bun scripts/stamp.ts --check && tsc --noEmit",
         "lint": "blood lint && oxlint scripts tests && oxfmt --check scripts tests",
         "lint:fix": "oxlint --fix scripts tests && oxfmt scripts tests",
         "test": "blood test && bun test tests/scripts",
+        "stamp": "bun scripts/stamp.ts",
         "test:e2e": "bun test --path-ignore-patterns '__never__' --max-concurrency 1 ./tests/e2e",
         "mock:install": "bash scripts/mock-install.sh",
         "mock:install:fresh": "bash scripts/mock-install.sh fresh",

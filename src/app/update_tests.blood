@@ -1,0 +1,761 @@
+namespace kajji
+
+priv fn update_test_read(path: str) -> str needs { std.sys.Fs } {
+    let got: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match got {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+priv fn update_test_state(exec_path: str) -> State {
+    let s = test_state()
+    s.outbox.clear()
+    s.update_started = true
+    s.update_exec_path = exec_path.clone()
+    s.update_status = update_Status.Checking
+    s.update_pm = update_Pm.Unknown
+    s
+}
+
+priv fn update_test_text_of(lines: Vec<Text>) -> str {
+    let out = ""
+    for t in lines {
+        out.push(t.s)
+        out.push("\n")
+    }
+    out
+}
+
+test "update_compare_versions compares the first three parts" {
+    assert update_compare_versions("0.10.0", "0.9.0") == 1
+    assert update_compare_versions("0.9.0", "0.10.0") == -1
+    assert update_compare_versions("0.20.1", "0.20.1") == 0
+    assert update_compare_versions("1.0", "1.0.0") == 0
+    assert update_compare_versions("1.0.1", "1.0") == 1
+    assert update_compare_versions("2.0.0", "10.0.0") == -1
+    // Only the first three parts count.
+    assert update_compare_versions("1.2.3.4", "1.2.3") == 0
+    // Malformed parts count as 0 instead of trapping.
+    assert update_compare_versions("", "0.0.0") == 0
+    assert update_compare_versions("bad", "0.0.0") == 0
+    assert update_compare_versions("0.x.1", "0.0.1") == 0
+    assert update_compare_versions("bad", "0.1.0") == -1
+    assert update_compare_versions("1.2.x", "1.2.0") == 0
+    assert update_compare_versions("1.2.4", "1.2.x") == 1
+}
+
+test "update_parse_tag reads tag_name and strips one leading v" {
+    assert update_parse_tag("{\"tag_name\": \"v0.21.0\"}") == .Some("0.21.0")
+    assert update_parse_tag("{\"tag_name\":\"0.21.0\"}") == .Some("0.21.0")
+    assert update_parse_tag("{ \"tag_name\": \"v1.2.3\", \"other\": true }") == .Some("1.2.3")
+    assert update_parse_tag("{\"tag_name\": \"vv1.2.3\"}") == .Some("v1.2.3")
+    assert update_parse_tag("{\"tag_name\": \"v\"}") == .None
+    assert update_parse_tag("{\"tag_name\": \"\"}") == .None
+    assert update_parse_tag("{\"tag_name\": 1}") == .None
+    assert update_parse_tag("{}") == .None
+    assert update_parse_tag("not json") == .None
+    assert update_parse_tag("") == .None
+    assert update_parse_tag("null") == .None
+    assert update_parse_latest(false, "{\"tag_name\":\"v0.21.0\"}") == .None
+    assert update_parse_latest(true, "{\"tag_name\":\"v0.21.0\"}") == .Some("0.21.0")
+    assert update_parse_latest(true, "") == .None
+}
+
+test "update_pm_from_path detects each install method from the executable path" {
+    assert update_pm_from_path("/Users/me/.local/share/mise/installs/github-eliaskc-kajji/0.20.1/bin/kajji") == .Some(update_Pm.Mise)
+    assert update_pm_from_path("C:\\Users\\me\\AppData\\Local\\mise\\installs\\kajji\\0.20.1\\bin\\kajji.exe") == .Some(update_Pm.Mise)
+    assert update_pm_from_path("/Users/me/.kajji/bin/kajji") == .Some(update_Pm.Curl)
+    assert update_pm_from_path("/Users/me/.local/bin/kajji") == .Some(update_Pm.Curl)
+    assert update_pm_from_path("/opt/homebrew/Cellar/kajji/0.20.1/bin/kajji") == .Some(update_Pm.Brew)
+    assert update_pm_from_path("/usr/local/Homebrew/bin/kajji") == .Some(update_Pm.Brew)
+    assert update_pm_from_path("/Users/me/.bun/install/global/node_modules/kajji/bin/kajji") == .Some(update_Pm.Bun)
+    assert update_pm_from_path("/usr/local/lib/node_modules/kajji/bin/kajji") == .Some(update_Pm.Npm)
+    assert update_pm_from_path("/opt/homebrew/lib/node_modules/kajji/bin/kajji") == .Some(update_Pm.Npm)
+    assert update_pm_from_path("/Users/me/.npm-global/bin/kajji") == .Some(update_Pm.Npm)
+    assert update_pm_from_path("/Users/me/.local/share/pnpm/global/5/node_modules/kajji/bin/kajji") == .Some(update_Pm.Pnpm)
+    assert update_pm_from_path("/Users/me/.config/yarn/global/node_modules/kajji/bin/kajji") == .Some(update_Pm.Yarn)
+    // A mise path wins over an earlier-looking segment, and an unknown path falls back.
+    assert update_pm_from_path("/home/me/.local/bin/mise/installs/kajji/1/bin/kajji") == .Some(update_Pm.Mise)
+    assert update_pm_from_path("/usr/bin/kajji") == .None
+    assert update_pm_from_path("") == .None
+    assert update_pm_from_path("/Applications/kajji.app/Contents/MacOS/kajji") == .None
+}
+
+test "update_source_package_path finds package.blood for root and dist builds" {
+    assert update_source_package_path("/repo/kajji") == "/repo/package.blood"
+    assert update_source_package_path("/Users/me/work/kajji/kajji") == "/Users/me/work/kajji/package.blood"
+    assert update_source_package_path("/repo/dist/kajji-darwin-arm64/bin/kajji") == "/repo/package.blood"
+    assert update_source_package_path("/repo/dist/kajji-linux-x64/bin/kajji") == "/repo/package.blood"
+    assert update_source_package_path("C:\\repo\\dist\\kajji-darwin-arm64\\bin\\kajji.exe") == "C:/repo/package.blood"
+    // Only the exact `dist/kajji-<target>/bin/` layout climbs three directories.
+    assert update_source_package_path("/repo/bin/kajji") == "/repo/bin/package.blood"
+    assert update_source_package_path("/repo/other/kajji-x/bin/kajji") == "/repo/other/kajji-x/bin/package.blood"
+    assert update_source_package_path("/repo/dist/other/bin/kajji") == "/repo/dist/other/bin/package.blood"
+    assert update_source_package_path("/kajji") == "/package.blood"
+}
+
+test "update_start skips a source checkout but not a standalone copy" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let base = "/tmp/kajji-blood-source-skip"
+        std.sys.Env.Test.set("HOME", "${base}/home")
+        std.sys.Env.Test.unset("NODE_ENV")
+        std.sys.Env.Test.unset("KAJJI_UPDATE_MOCK")
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/home/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+
+        // A root build beside package.blood is a source build and must not check.
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/root-repo")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.write_text("${base}/root-repo/package.blood", "namespace kajji\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let root_exe = "${base}/root-repo/kajji"
+        assert update_source_package_path(root_exe) == "${base}/root-repo/package.blood"
+        assert update_is_source_build(root_exe)
+        let root = test_state()
+        root.outbox.clear()
+        update_start(mut root, root_exe)
+        assert root.update_started
+        assert root.update_status == update_Status.Idle
+        assert root.outbox.len() == 0
+
+        // A dist/kajji-<target>/bin/kajji build finds package.blood three directories up.
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/dist-repo/dist/kajji-darwin-arm64/bin")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.write_text("${base}/dist-repo/package.blood", "namespace kajji\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let dist_exe = "${base}/dist-repo/dist/kajji-darwin-arm64/bin/kajji"
+        assert update_source_package_path(dist_exe) == "${base}/dist-repo/package.blood"
+        assert update_is_source_build(dist_exe)
+        let dist = test_state()
+        dist.outbox.clear()
+        update_start(mut dist, dist_exe)
+        assert dist.update_status == update_Status.Idle
+        assert dist.outbox.len() == 0
+
+        // A copy outside any checkout still checks.
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/outside")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let outside_exe = "${base}/outside/kajji"
+        assert !update_is_source_build(outside_exe)
+        assert !update_is_source_build("")
+        let standalone = test_state()
+        standalone.outbox.clear()
+        update_start(mut standalone, outside_exe)
+        assert standalone.update_status == update_Status.Checking
+        assert standalone.outbox.len() == 1
+        if standalone.outbox[0] is Req.Run { tag, program, .. } {
+            assert tag == "update.latest"
+            assert program == "curl"
+        } else {
+            assert false
+        }
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "update_listing_checks follows the TypeScript order and path hint" {
+    let plain = update_listing_checks("/usr/bin/kajji")
+    assert plain.len() == 5
+    assert plain[0].pm == update_Pm.Brew
+    assert plain[0].program == "brew"
+    assert plain[0].args.len() == 4
+    assert plain[0].args[0] == "list"
+    assert plain[0].args[1] == "--formula"
+    assert plain[0].args[2] == "--versions"
+    assert plain[0].args[3] == "kajji"
+    assert plain[1].pm == update_Pm.Bun
+    assert plain[1].program == "bun"
+    assert plain[1].args[0] == "pm"
+    assert plain[1].args[1] == "ls"
+    assert plain[1].args[2] == "-g"
+    assert plain[2].pm == update_Pm.Npm
+    assert plain[2].program == "npm"
+    assert plain[2].args[0] == "list"
+    assert plain[2].args[1] == "-g"
+    assert plain[2].args[2] == "--depth=0"
+    assert plain[3].pm == update_Pm.Pnpm
+    assert plain[3].program == "pnpm"
+    assert plain[4].pm == update_Pm.Yarn
+    assert plain[4].program == "yarn"
+
+    // Matching names move first, preserving the original order (npm before pnpm).
+    let pnpm_path = update_listing_checks("/Users/me/.pnpm/kajji")
+    assert pnpm_path[0].pm == update_Pm.Npm
+    assert pnpm_path[1].pm == update_Pm.Pnpm
+    assert pnpm_path[2].pm == update_Pm.Brew
+    assert pnpm_path[3].pm == update_Pm.Bun
+    assert pnpm_path[4].pm == update_Pm.Yarn
+
+    let yarn_path = update_listing_checks("/Users/me/.yarn/global/kajji")
+    assert yarn_path[0].pm == update_Pm.Yarn
+    assert yarn_path[1].pm == update_Pm.Brew
+}
+
+test "update_command_for builds the update command for every install method" {
+    if update_command_for(update_Pm.Npm, "0.21.0") is .Some(c) {
+        assert c.display == "npm install -g kajji@0.21.0"
+        assert c.program == "npm"
+        assert c.args.len() == 3
+        assert c.args[0] == "install"
+        assert c.args[1] == "-g"
+        assert c.args[2] == "kajji@0.21.0"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Bun, "0.21.0") is .Some(c) {
+        assert c.display == "bun install -g kajji@0.21.0"
+        assert c.program == "bun"
+        assert c.args[2] == "kajji@0.21.0"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Pnpm, "0.21.0") is .Some(c) {
+        assert c.display == "pnpm install -g kajji@0.21.0"
+        assert c.program == "pnpm"
+        assert c.args[2] == "kajji@0.21.0"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Yarn, "0.21.0") is .Some(c) {
+        assert c.display == "yarn global add kajji@0.21.0"
+        assert c.program == "yarn"
+        assert c.args.len() == 3
+        assert c.args[0] == "global"
+        assert c.args[1] == "add"
+        assert c.args[2] == "kajji@0.21.0"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Brew, "0.21.0") is .Some(c) {
+        assert c.display == "brew upgrade kajji"
+        assert c.program == "brew"
+        assert c.args.len() == 2
+        assert c.args[0] == "upgrade"
+        assert c.args[1] == "kajji"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Mise, "0.21.0") is .Some(c) {
+        assert c.display == "mise upgrade github:eliaskc/kajji"
+        assert c.program == "mise"
+        assert c.args.len() == 2
+        assert c.args[0] == "upgrade"
+        assert c.args[1] == "github:eliaskc/kajji"
+    } else {
+        assert false
+    }
+    if update_command_for(update_Pm.Curl, "0.21.0") is .Some(c) {
+        assert c.display == "curl -fsSL https://kajji.sh/install.sh | bash"
+        assert c.program == "/bin/sh"
+        assert c.args.len() == 2
+        assert c.args[0] == "-c"
+        assert c.args[1].contains("export VERSION=0.21.0;")
+        assert c.args[1].contains("curl -fsSL https://kajji.sh/install.sh | bash")
+    } else {
+        assert false
+    }
+    assert update_command_for(update_Pm.Unknown, "0.21.0") is .None
+}
+
+test "update_version_valid accepts only digits and dots" {
+    assert update_version_valid("0.20.1")
+    assert update_version_valid("10.0")
+    assert update_version_valid("1")
+    assert !update_version_valid("")
+    assert !update_version_valid("v0.20.1")
+    assert !update_version_valid("0.20.1-beta")
+    assert !update_version_valid("0.20.1; rm -rf /")
+    assert !update_version_valid("0.20.1\n")
+    assert !update_version_valid("$$HOME")
+    assert !update_version_valid("...")
+    // No command is built for an unsafe version.
+    assert update_command_for(update_Pm.Npm, "0.21.0; echo hi") is .None
+    assert update_command_for(update_Pm.Curl, "0.21.0 | sh") is .None
+}
+
+test "update_check_due applies the 30 minute rule" {
+    let now: i64 = 1_700_000_000_000_000_000i64
+    let min: i64 = 60_000_000_000i64
+    let iso = repos_iso_time(now)
+    assert !update_check_due(iso, now)
+    assert !update_check_due(repos_iso_time(now - 29i64 * min), now)
+    assert update_check_due(repos_iso_time(now - 30i64 * min), now)
+    assert update_check_due(repos_iso_time(now - 31i64 * min), now)
+    assert update_check_due("", now)
+    assert update_check_due("not a date", now)
+    // A future timestamp counts as recent, as in JavaScript.
+    assert !update_check_due(repos_iso_time(now + 1i64 * min), now)
+}
+
+test "update_should_check respects autoUpdatesDisabled and release builds" {
+    let now: i64 = 1_700_000_000_000_000_000i64
+    let min: i64 = 60_000_000_000i64
+    assert update_should_check(false, "", now, release_version, "")
+    assert update_should_check(false, "", now, "0.20.1", "production")
+    assert !update_should_check(true, "", now, release_version, "")
+    assert !update_should_check(false, "", now, "0.0.0", "")
+    assert !update_should_check(false, "", now, release_version, "development")
+    let recent = repos_iso_time(now - 10i64 * min)
+    assert !update_should_check(false, recent, now, release_version, "")
+    let old = repos_iso_time(now - 31i64 * min)
+    assert update_should_check(false, old, now, release_version, "")
+}
+
+test "update_last_check_of reads the state file and writing keeps other keys" {
+    let text = "{\n  \"recentRepos\": [],\n  \"lastSeenVersion\": \"0.20.0\",\n  \"lastUpdateCheck\": \"2026-01-01T00:00:00.000Z\",\n  \"terminalBackground\": \"#101010\"\n}"
+    assert update_last_check_of(text) == "2026-01-01T00:00:00.000Z"
+    assert update_last_check_of("{}") == ""
+    assert update_last_check_of("not json") == ""
+    assert update_last_check_of("") == ""
+    let next = update_state_with_last_check(text, "2026-12-29T12:00:00.000Z")
+    assert next.contains("\"lastUpdateCheck\": \"2026-12-29T12:00:00.000Z\"")
+    assert !next.contains("2026-01-01T00:00:00.000Z")
+    assert next.contains("\"recentRepos\": []")
+    assert next.contains("\"lastSeenVersion\": \"0.20.0\"")
+    assert next.contains("\"terminalBackground\": \"#101010\"")
+    let fresh = update_state_with_last_check("", "2026-12-29T12:00:00.000Z")
+    assert fresh.contains("\"lastUpdateCheck\": \"2026-12-29T12:00:00.000Z\"")
+}
+
+test "update_flush writes lastUpdateCheck into the shared state file" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let base = "/tmp/kajji-blood-update"
+        std.sys.Env.Test.set("HOME", base)
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let state_path = "${base}/.local/state/kajji/state.json"
+        let original = "{\n  \"recentRepos\": [{\"path\": \"/work/one\", \"lastOpened\": \"2026-01-01T00:00:00.000Z\"}],\n  \"lastSeenVersion\": \"0.20.0\",\n  \"custom\": 7\n}"
+        let _ = try {
+            std.sys.write_text(state_path, original)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let s = test_state()
+        s.update_save_check = true
+        update_flush(mut s)
+        assert !s.update_save_check
+        let written = update_test_read(state_path)
+        assert written.contains("\"lastUpdateCheck\": \"1970-01-01T00:00:00.000Z\"")
+        assert written.contains("\"recentRepos\"")
+        assert written.contains("\"/work/one\"")
+        assert written.contains("\"lastSeenVersion\": \"0.20.0\"")
+        assert written.contains("\"custom\": 7")
+
+        // With no state file at all, a flush creates one with recentRepos and the check time.
+        let _ = try {
+            std.sys.Fs.remove_tree("${base}/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let s2 = test_state()
+        s2.update_save_check = true
+        update_flush(mut s2)
+        let created = update_test_read(state_path)
+        assert created.contains("\"recentRepos\": []")
+        assert created.contains("\"lastUpdateCheck\": \"1970-01-01T00:00:00.000Z\"")
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "update_ran checks latest, starts and finishes an update" {
+    let latest = "999.0.0"
+    let s = update_test_state("/Users/me/.local/share/mise/installs/github-eliaskc-kajji/0.20.1/bin/kajji")
+    update_ran(mut s, "update.latest", true, "{\"tag_name\": \"v${latest}\"}", "")
+    assert s.update_save_check
+    assert s.update_version == latest
+    assert s.update_pm == update_Pm.Mise
+    assert s.update_status == update_Status.Updating
+    assert s.update_command == "mise upgrade github:eliaskc/kajji"
+    assert s.command_log.len() == 2
+    assert s.command_log[0].command == "kajji update available: v${release_version} → v${latest}"
+    assert !s.command_log[0].running
+    assert s.command_log[1].command == "mise upgrade github:eliaskc/kajji"
+    assert s.command_log[1].running
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "update.run"
+        assert program == "mise"
+        assert args.len() == 2
+        assert args[0] == "upgrade"
+        assert args[1] == "github:eliaskc/kajji"
+    } else {
+        assert false
+    }
+    s.outbox.clear()
+    s.anim_ms = 500
+    update_ran(mut s, "update.run", true, "", "")
+    assert s.update_status == update_Status.Success
+    assert s.update_completed_ms == 500
+    assert s.command_log.len() == 2
+    assert !s.command_log[1].running && s.command_log[1].ok && s.command_log[1].flash
+    assert s.command_log[1].output.len() >= 1
+    assert s.command_log[1].output[0].s == "Updated kajji to v${latest}."
+    assert update_test_text_of(s.command_log[1].output).contains("Restart to use the new version.")
+    assert s.outbox.len() == 0
+    assert s.notice == ""
+    // Success keeps the version pulsing, then fades for 300ms after 1.5s.
+    assert update_animating(s)
+    s.anim_ms = 500 + 1799
+    assert update_animating(s)
+    s.anim_ms = 500 + 1800
+    assert !update_animating(s)
+}
+
+test "update_ran records a failed install with the manual install hint" {
+    let latest = "999.0.0"
+    let s = update_test_state("/Users/me/.local/bin/kajji")
+    update_ran(mut s, "update.latest", true, "{\"tag_name\":\"v${latest}\"}", "")
+    assert s.update_pm == update_Pm.Curl
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "update.run"
+        assert program == "/bin/sh"
+        assert args.len() == 2
+        assert args[0] == "-c"
+        assert args[1].contains("export VERSION=${latest};")
+        assert args[1].contains("curl -fsSL https://kajji.sh/install.sh | bash")
+    } else {
+        assert false
+    }
+    s.outbox.clear()
+    update_ran(mut s, "update.run", false, "", "")
+    assert s.update_status == update_Status.Failure
+    assert !update_animating(s)
+    assert s.command_log.len() == 2
+    assert !s.command_log[1].ok && !s.command_log[1].flash && !s.command_log[1].running
+    assert s.command_log[1].output.len() >= 1
+    assert s.command_log[1].output[0].s == "Failed to update kajji to v${latest}."
+    let joined = update_test_text_of(s.command_log[1].output)
+    assert joined.contains("To install manually, run:")
+    assert joined.contains("curl -fsSL https://kajji.sh/install.sh | bash")
+    assert s.notice == ""
+
+    // The command's own stderr is shown when there is one.
+    let s2 = update_test_state("/opt/homebrew/Cellar/kajji/0.20.1/bin/kajji")
+    update_ran(mut s2, "update.latest", true, "{\"tag_name\":\"v${latest}\"}", "")
+    assert s2.update_pm == update_Pm.Brew
+    s2.outbox.clear()
+    update_ran(mut s2, "update.run", false, "some out", "boom")
+    assert s2.update_status == update_Status.Failure
+    let joined2 = update_test_text_of(s2.command_log[1].output)
+    assert joined2.contains("some out")
+    assert joined2.contains("boom")
+}
+
+test "update_ran stays idle silently when already up to date or the check fails" {
+    let s = update_test_state("/usr/bin/kajji")
+    update_ran(mut s, "update.latest", true, "{\"tag_name\":\"v${release_version}\"}", "")
+    assert s.update_status == update_Status.Idle
+    assert s.update_save_check
+    assert s.update_version == ""
+    assert s.command_log.len() == 0
+    assert s.outbox.len() == 0
+    assert s.notice == ""
+
+    let failed = update_test_state("/usr/bin/kajji")
+    update_ran(mut failed, "update.latest", false, "", "curl: (6) Could not resolve host")
+    assert failed.update_status == update_Status.Idle
+    assert !failed.update_save_check
+    assert failed.command_log.len() == 0
+    assert failed.outbox.len() == 0
+    assert failed.notice == ""
+
+    let bad = update_test_state("/usr/bin/kajji")
+    update_ran(mut bad, "update.latest", true, "not json", "")
+    assert bad.update_status == update_Status.Idle
+    assert !bad.update_save_check
+    assert bad.command_log.len() == 0
+    assert bad.outbox.len() == 0
+    assert bad.notice == ""
+}
+
+test "update_ran tries listings and skips silently for an unknown install method" {
+    let latest = "999.0.0"
+    let s = update_test_state("/usr/bin/kajji")
+    update_ran(mut s, "update.latest", true, "{\"tag_name\":\"v${latest}\"}", "")
+    assert s.update_status == update_Status.Checking
+    assert s.command_log.len() == 1
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "update.listing"
+        assert program == "brew"
+        assert args.len() == 4
+        assert args[0] == "list"
+        assert args[3] == "kajji"
+    } else {
+        assert false
+    }
+    for i in 0..5 {
+        s.outbox.clear()
+        update_ran(mut s, "update.listing", false, "", "")
+    }
+    assert s.update_status == update_Status.Idle
+    assert s.update_version == ""
+    assert s.outbox.len() == 0
+    assert s.command_log.len() == 1
+    assert s.notice == ""
+}
+
+test "update_ran uses the first listing that mentions kajji" {
+    let latest = "999.0.0"
+    let s = update_test_state("/usr/bin/kajji")
+    update_ran(mut s, "update.latest", true, "{\"tag_name\":\"v${latest}\"}", "")
+    s.outbox.clear()
+    update_ran(mut s, "update.listing", true, "nothing here", "")
+    assert s.update_status == update_Status.Checking
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, .. } {
+        assert tag == "update.listing"
+        assert program == "bun"
+    } else {
+        assert false
+    }
+    s.outbox.clear()
+    update_ran(mut s, "update.listing", true, "kajji@${latest}", "")
+    assert s.update_status == update_Status.Updating
+    assert s.update_pm == update_Pm.Bun
+    assert s.update_command == "bun install -g kajji@${latest}"
+    assert s.outbox.len() == 1
+    if s.outbox[0] is Req.Run { tag, program, args } {
+        assert tag == "update.run"
+        assert program == "bun"
+        assert args[0] == "install"
+        assert args[1] == "-g"
+        assert args[2] == "kajji@${latest}"
+    } else {
+        assert false
+    }
+}
+
+test "update_ran refuses a malformed latest tag before building a command" {
+    let s = update_test_state("/Users/me/.local/bin/kajji")
+    // A numeric prefix newer than current, with shell junk after it, still must not run.
+    update_ran(mut s, "update.latest", true, "{\"tag_name\":\"v999.0.0; echo pwned\"}", "")
+    assert s.update_status == update_Status.Idle
+    assert s.outbox.len() == 0
+    assert s.command_log.len() == 1
+}
+
+test "update_start respects autoUpdatesDisabled, development and recent checks" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let base = "/tmp/kajji-blood-update-start"
+        std.sys.Env.Test.set("HOME", base)
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/.local/state/kajji")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Env.Test.unset("KAJJI_UPDATE_MOCK")
+        std.sys.Env.Test.unset("NODE_ENV")
+
+        let disabled = test_state()
+        disabled.outbox.clear()
+        disabled.update_disabled = true
+        update_start(mut disabled, "/usr/bin/kajji")
+        assert disabled.update_started
+        assert disabled.update_status == update_Status.Idle
+        assert disabled.outbox.len() == 0
+
+        std.sys.Env.Test.set("NODE_ENV", "development")
+        let dev = test_state()
+        dev.outbox.clear()
+        update_start(mut dev, "/usr/bin/kajji")
+        assert dev.update_status == update_Status.Idle
+        assert dev.outbox.len() == 0
+        std.sys.Env.Test.unset("NODE_ENV")
+
+        // A due check queues curl with the GitHub headers and a timeout.
+        let due = test_state()
+        due.outbox.clear()
+        update_start(mut due, "/usr/bin/kajji")
+        assert due.update_status == update_Status.Checking
+        assert due.update_exec_path == "/usr/bin/kajji"
+        assert due.outbox.len() == 1
+        if due.outbox[0] is Req.Run { tag, program, args } {
+            assert tag == "update.latest"
+            assert program == "curl"
+            assert args.len() == 8
+            assert args[0] == "-fsSL"
+            assert args[1] == "--max-time"
+            assert args[2] == "10"
+            assert args[3] == "-H"
+            assert args[4] == "Accept: application/vnd.github.v3+json"
+            assert args[5] == "-H"
+            assert args[6] == "User-Agent: kajji-updater"
+            assert args[7] == "https://api.github.com/repos/eliaskc/kajji/releases/latest"
+        } else {
+            assert false
+        }
+
+        // Calling start a second time does nothing.
+        due.outbox.clear()
+        update_start(mut due, "/usr/bin/kajji")
+        assert due.outbox.len() == 0
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "KAJJI_UPDATE_MOCK simulates success from animation ticks" {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/tmp/kajji-blood-mock")
+        std.sys.Env.Test.set("NODE_ENV", "development")
+        std.sys.Env.Test.set("KAJJI_UPDATE_MOCK", "success")
+        let s = test_state()
+        s.outbox.clear()
+        update_start(mut s, "/usr/bin/kajji")
+        assert s.update_mock == 1
+        assert s.update_status == update_Status.Checking
+        assert s.outbox.len() == 0
+        assert update_animating(s)
+
+        s.anim_ms = 0
+        update_tick(mut s)
+        assert s.command_log.len() == 0
+        s.anim_ms = 700
+        update_tick(mut s)
+        assert s.command_log.len() == 1
+        assert s.command_log[0].command == "kajji update available: v${release_version} → v99.99.99"
+        assert s.update_status == update_Status.Checking
+        s.anim_ms = 1200
+        update_tick(mut s)
+        assert s.update_status == update_Status.Updating
+        assert s.command_log.len() == 2
+        assert s.command_log[1].running
+        assert s.command_log[1].command == "bun install -g kajji@99.99.99"
+        s.anim_ms = 3000
+        update_tick(mut s)
+        assert s.update_status == update_Status.Success
+        assert s.update_version == "99.99.99"
+        assert s.command_log.len() == 2
+        assert !s.command_log[1].running && s.command_log[1].ok
+        assert s.command_log[1].output[0].s == "Updated kajji to v99.99.99."
+        assert s.outbox.len() == 0
+        s.anim_ms = 4799
+        assert update_animating(s)
+        s.anim_ms = 4800
+        assert !update_animating(s)
+    }
+}
+
+test "KAJJI_UPDATE_MOCK simulates failure from animation ticks" {
+    provide { std.sys.Fs.Empty, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/tmp/kajji-blood-mock")
+        std.sys.Env.Test.set("NODE_ENV", "development")
+        std.sys.Env.Test.set("KAJJI_UPDATE_MOCK", "failed")
+        let s = test_state()
+        s.outbox.clear()
+        update_start(mut s, "/usr/bin/kajji")
+        assert s.update_mock == 2
+        s.anim_ms = 0
+        update_tick(mut s)
+        s.anim_ms = 700
+        update_tick(mut s)
+        s.anim_ms = 1200
+        update_tick(mut s)
+        assert s.update_status == update_Status.Updating
+        s.anim_ms = 3000
+        update_tick(mut s)
+        assert s.update_status == update_Status.Failure
+        assert !update_animating(s)
+        assert s.command_log.len() == 2
+        assert !s.command_log[1].ok
+        assert s.command_log[1].output[0].s == "Failed to update kajji to v99.99.99."
+        assert s.outbox.len() == 0
+    }
+}
+
+test "the status bar shows update success and failure states" {
+    let s = test_state()
+    s.update_status = update_Status.Success
+    s.update_version = "99.99.99"
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => status_draw(s, mut v) }
+    assert app.contains("v99.99.99*")
+    assert !app.contains("v${release_version}")
+
+    let failed = test_state()
+    failed.update_status = update_Status.Failure
+    failed.update_version = "99.99.99"
+    let app2 = tui.TestApp.new<Msg>(140, 30)
+    app2.draw { mut v => status_draw(failed, mut v) }
+    assert app2.contains("v${release_version}")
+    assert !app2.contains("99.99.99")
+
+    let checking = test_state()
+    checking.update_status = update_Status.Checking
+    let app3 = tui.TestApp.new<Msg>(140, 30)
+    app3.draw { mut v => status_draw(checking, mut v) }
+    assert app3.contains("v${release_version}")
+}

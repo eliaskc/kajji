@@ -2,9 +2,9 @@
 /// the subcommands.
 namespace kajji
 
-/// The version the TypeScript app reports: `KAJJI_VERSION` when set, else `0.0.0`.
-pub fn cli_version() -> str needs { std.sys.Env } {
-    std.os.env("KAJJI_VERSION") ?? "0.0.0"
+/// The version of this build, stamped from `package.json` by `scripts/stamp.ts`.
+pub fn cli_version() -> str {
+    release_version
 }
 
 /// Whether these arguments should run the CLI instead of starting the TUI. This mirrors the

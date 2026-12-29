@@ -399,18 +399,7 @@ priv fn detail_push_split_hunk(mut rows: Vec<DetailRow>, file: u32, hunk: u32, h
     }
 }
 
-/// Builds every row of the detail panel in display order.
-pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<DetailRow> {
-    detail_build_rows_mode(d, split, wrap, width, false)
-}
-
-/// Like `detail_build_rows`; `no_header` leaves out the commit header and stat summary, as the
-/// files layout shows only the diff.
-pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no_header: bool) -> Vec<DetailRow> {
-    detail_build_rows_head(d, split, wrap, width, if no_header { DetailHead.None } else { DetailHead.Full })
-}
-
-/// Like `detail_build_rows`, below the given kind of header.
+/// Builds every row of the detail panel in display order, below the given kind of header.
 pub fn detail_build_rows_head(d: Detail, split: bool, wrap: bool, width: u64, head: DetailHead) -> Vec<DetailRow> {
     let rows: Vec<DetailRow> = []
     let n_files = d.files.len()

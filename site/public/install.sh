@@ -104,8 +104,7 @@ existing_version=""
 if [[ -f "$INSTALL_DIR/kajji" ]]; then
     is_upgrade=true
     if [[ -x "$INSTALL_DIR/kajji" ]]; then
-        # Avoid loading a bunfig.toml from the directory where the installer
-        # happens to be running, which can break the standalone binary.
+        # Run from / so no directory-local config can affect the version check.
         existing_version=$(cd / && "$INSTALL_DIR/kajji" --version 2>/dev/null || true)
         existing_version=${existing_version%%$'\n'*}
         existing_version=${existing_version%$'\r'}

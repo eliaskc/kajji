@@ -1,6 +1,6 @@
 # Focus Modes
 
-**Status:** In progress. Normal + Diff exist; layout evolution pending.
+**Status:** In progress. Normal and Diff layouts exist; layout evolution pending.
 
 ---
 
@@ -14,10 +14,10 @@
 
 ## Current Behavior
 
-- Normal mode (balanced layout) exists.
-- Diff mode exists with expanded diff and reduced sidebar.
-- `ctrl+x` toggles or opens a mode picker (depending on implementation depth).
-- Minimal commit header is used in file tree contexts.
+- Normal mode shows revisions, bookmarks, detail, and command log.
+- Diff mode (the files layout) shows files and revisions in a left column and the full-height diff on the right. The status bar shows `DIFF`.
+- `ctrl+x` toggles between Normal and Diff. `Enter` in the revisions list opens Diff mode, and `Escape` leaves it.
+- The detail panel shows only the diff in file tree contexts (no commit header).
 
 ---
 
@@ -53,7 +53,7 @@ Needs experimentation to see if this actually feels better.
 └──────────┴──────────────────────────┘
 ```
 
-When in review context, log probably morphs to files + comments (stacked left), diff stays right. This might be the one case where left/right split is better — files/comments are narrow lists, diff needs width. TBD.
+When in review context, log probably morphs to files + comments (stacked left), diff stays right. This might be the one case where left/right split is better: files/comments are narrow lists, diff needs width. TBD.
 
 | Mode | Split | Left/Top | Right/Bottom |
 |------|-------|----------|--------------|
@@ -102,5 +102,5 @@ Mode label in the status bar should remain, but be subtle for Normal and more vi
 
 ## Related Specs
 
-- `specs/review.md` (comments panel and review UX)
-- `specs/diff-viewing.md` (diff layout and navigation)
+- [review.md](./review.md) (comments panel and review UX)
+- [diff-viewing.md](./diff-viewing.md) (diff layout and navigation)

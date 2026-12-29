@@ -21,17 +21,19 @@ Project work may be tracked in [GitHub Issues](https://github.com/eliaskc/kajji/
 
 ## Build/Test Commands
 
+Run these from `ts/`. The changelog is at `../CHANGELOG.md`. The release scripts and the terminal workflows are at the repository root (`../scripts/`, `../tests/e2e/`).
+
 - **Install**: `bun install`
 - **Dev**: `bun dev` (runs TUI)
 - **Test**: `bun test` (runs unit tests)
-- **E2E test**: `bun test:e2e` (runs Terminal Control TUI workflows)
+- **E2E test**: `bun test:e2e` (runs the E2E tests in `tests/e2e/`; the terminal workflows are at the repository root and run against this app with `KAJJI_E2E_TS=1 bun run test:e2e` from the root)
 - **Microbenchmarks**: `bun test:bench` (parser/token/diff-data tests, not whole-TUI scrolling)
 - **TUI benchmarks**: `bun bench:prepare`, `bun bench:tui`, `bun bench:compare` (see `docs/BENCHMARKING.md`)
 - **Benchmark typecheck**: `bun bench:check`
 - **Typecheck**: `bun check` (tsc --noEmit)
 - **Lint**: `bun lint` (oxlint + oxfmt --check)
 - **Lint fix**: `bun lint:fix` (oxlint --fix + oxfmt)
-- **Schema**: `bun generate:schema` (updates generated config schema)
+- **Schema**: `bun generate:schema` (runs `scripts/generate-schema.ts` and writes the generated config schema to `../schema.json` and `../site/public/schema.json`)
 - **CLI/TUI entry**: `bun cli` (runs the app without watch mode)
 
 ## Dependency Source Research
@@ -100,15 +102,15 @@ This project uses Solid.js, NOT React. Key differences:
 - **Theme**: `src/theme/` - theme definitions and presets (lazygit, opencode)
 - **Types**: `src/types/` - shared type definitions
 - **Utils**: `src/utils/` - shared utilities (file tree, editor launch, status colors, double-click detection)
-- **Docs**: `docs/` - specs and design notes
+- **Docs**: `docs/` - TypeScript specs and design notes; see also `../docs/` for the current project docs
 
 ## Testing
 
 - **Unit tests**: `tests/unit/` - mirrors src structure
-- **E2E tests**: `tests/e2e/` - Terminal Control workflows, excluded from default `bun test` discovery
+- **E2E tests**: `tests/e2e/` - E2E contract test, excluded from default `bun test` discovery; the terminal workflows live at the repository root (`../tests/e2e/workflows.test.ts`)
 - **Benchmarks**: `tests/bench/` - performance tests with threshold assertions
 - Run unit tests: `bun test`
-- Run E2E tests sparingly: use `bun test:e2e` near task completion or when changes directly affect TUI workflows; do not run them after routine intermediate edits
+- Run E2E tests sparingly: use `bun test:e2e` from `ts/` or, from the repository root, `KAJJI_E2E_TS=1 bun run test:e2e` near task completion or when changes directly affect TUI workflows; do not run them after routine intermediate edits
 - Run microbenchmarks: `bun test tests/bench/`
 - For performance work, read `docs/BENCHMARKING.md`, reuse a prepared fixture, and record a real-TUI baseline before changes
 - Do not run E2E tests or other CPU-heavy work concurrently with measured benchmarks

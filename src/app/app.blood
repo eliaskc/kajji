@@ -150,11 +150,24 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 recovery_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("whatsnew.") {
                 whats_new_ran(mut s, tag, ok, stdout, stderr)
+            } else if tag.starts_with("hooks.") {
+                hooks_probe_ran(mut s, ok, stdout)
+            } else if tag.starts_with("update.") {
+                update_ran(mut s, tag, ok, stdout, stderr)
             }
         }
-        .Tick { now_ns } => return start_screen_tick_apply(mut s, now_ns),
+        .Tick { now_ns } => {
+            let action = start_screen_tick_apply(mut s, now_ns)
+            update_tick(mut s)
+            return action
+        },
         .RepoChanged => auto_refresh_check(mut s),
         .OpOutput { command, lines } => command_log_streamed(mut s, command, lines),
+        .HookStart { command } => hooks_ui_start(mut s, command),
+        .HookOutput { command, lines } => hooks_ui_output(mut s, command, lines),
+        .HookDone { entry } => hooks_ui_done(mut s, move entry),
+        .HookFailed { command, message } => hooks_ui_failed(mut s, command, message),
+        .HookSkipped { message } => hooks_ui_skipped(mut s, message),
         .RepoState { state } => auto_refresh_answer(mut s, state),
         .Do { act } => perform(mut s, act),
         .FocusPanel { focus } => s.focus = focus,

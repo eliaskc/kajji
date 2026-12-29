@@ -189,3 +189,359 @@ test "the palette is built on the terminal's own background" {
     assert theme_shift(0xfff005, 20, false) == 0xffff19
     assert theme_shift(0x050a14, 10, true) == 0x00000a
 }
+
+test "syntaxTheme config parses valid names and reports unknown ones" {
+    let cfg = config_parse("""
+{
+  "ui": {
+    "syntaxTheme": { "dark": "dracula", "light": "github-light" }
+  }
+}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.syntax_theme_dark == "dracula"
+    assert cfg.syntax_theme_light == "github-light"
+
+    let defaults = config_parse("{}")
+    assert defaults.syntax_theme_dark == "ayu-dark"
+    assert defaults.syntax_theme_light == "ayu-light"
+
+    let bad_dark = config_parse("{\"ui\": {\"syntaxTheme\": {\"dark\": \"not-a-theme\"}}}")
+    assert bad_dark.notice.contains("ui.syntaxTheme.dark")
+    assert bad_dark.notice.contains("not-a-theme")
+    assert bad_dark.syntax_theme_dark == "ayu-dark"
+
+    let bad_light = config_parse("{\"ui\": {\"syntaxTheme\": {\"light\": \"nope\"}}}")
+    assert bad_light.notice.contains("ui.syntaxTheme.light")
+    assert bad_light.notice.contains("nope")
+    assert bad_light.syntax_theme_light == "ayu-light"
+
+    let bad_type = config_parse("{\"ui\": {\"syntaxTheme\": {\"dark\": 1}}}")
+    assert bad_type.notice.contains("ui.syntaxTheme.dark")
+    assert bad_type.notice.contains("string")
+    assert bad_type.syntax_theme_dark == "ayu-dark"
+
+    let bad_object = config_parse("{\"ui\": {\"syntaxTheme\": \"dracula\"}}")
+    assert bad_object.notice.contains("ui.syntaxTheme")
+    assert bad_object.notice.contains("object")
+    assert bad_object.syntax_theme_dark == "ayu-dark"
+}
+
+test "config_apply carries syntax themes into state" {
+    let s = test_state()
+    config_apply(mut s, config_parse("{\"ui\": {\"syntaxTheme\": {\"dark\": \"dracula\", \"light\": \"github-light\"}}}"))
+    assert s.syntax_theme_dark == "dracula"
+    assert s.syntax_theme_light == "github-light"
+
+    let s2 = test_state()
+    config_apply(mut s2, config_parse("{\"ui\": {\"syntaxTheme\": {\"dark\": \"bogus\"}}}"))
+    assert s2.syntax_theme_dark == "ayu-dark"
+    assert s2.syntax_theme_light == "ayu-light"
+    assert s2.notice.contains("ui.syntaxTheme.dark")
+}
+
+test "ui.theme accepts kajji and its legacy aliases, and rejects other names" {
+    for name in ["kajji", "lazygit", "opencode"] {
+        let cfg = config_parse("{\"ui\": {\"theme\": \"${name}\"}}")
+        assert cfg.notice.is_empty()
+    }
+    let bad = config_parse("{\"ui\": {\"theme\": \"nord\"}}")
+    assert bad.notice.contains("unknown ui.theme")
+}
+
+test "empty config gets defaults for gitHooksPath and repos" {
+    let cfg = config_parse("{}")
+    assert !cfg.git_hooks_path.disabled
+    assert cfg.git_hooks_path.path is .None
+    assert cfg.repos.len() == 0
+    let def = Config {}
+    assert !def.git_hooks_path.disabled
+    assert def.git_hooks_path.path is .None
+    assert def.repos.len() == 0
+}
+
+test "gitHooksPath can be configured or disabled and rejects other values" {
+    let configured = config_parse("{\"gitHooksPath\": \".githooks\"}")
+    assert configured.notice.is_empty()
+    match configured.git_hooks_path.path {
+        .Some(path) => assert path == ".githooks",
+        .None => assert false,
+    }
+    assert !configured.git_hooks_path.disabled
+
+    let disabled = config_parse("{\"gitHooksPath\": false}")
+    assert disabled.notice.is_empty()
+    assert disabled.git_hooks_path.disabled
+
+    let empty = config_parse("{\"gitHooksPath\": \"\"}")
+    assert empty.notice.is_empty()
+    match empty.git_hooks_path.path {
+        .Some(path) => assert path == "",
+        .None => assert false,
+    }
+
+    let bad = config_parse("{\"gitHooksPath\": true}")
+    assert bad.notice.contains("gitHooksPath")
+    assert bad.notice.contains("string or false")
+    assert !bad.git_hooks_path.disabled
+    assert bad.git_hooks_path.path is .None
+}
+
+test "repos parse repository-specific gitHooksPath and hooks" {
+    let cfg = config_parse("""
+{
+  "repos": {
+    "~/code/my-repo": {
+      "gitHooksPath": ".githooks",
+      "hooks": {
+        "jj.new": {
+          "pre": [
+            "bun test",
+            { "command": "echo ok", "env": { "TOKEN": "yes" } },
+          ],
+        },
+      },
+    },
+    "~/work/other-repo": { "gitHooksPath": false },
+  },
+}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.repos.len() == 2
+    assert cfg.repos[0].path == "~/code/my-repo"
+    match cfg.repos[0].repo.git_hooks_path.path {
+        .Some(path) => assert path == ".githooks",
+        .None => assert false,
+    }
+    assert cfg.repos[0].repo.hooks.len() == 1
+    let hook = cfg.repos[0].repo.hooks[0]
+    assert hook.id == "jj.new"
+    assert hook.hook.pre.len() == 2
+    assert hook.hook.pre[0].command == "bun test"
+    assert hook.hook.pre[0].env.len() == 0
+    assert hook.hook.pre[1].command == "echo ok"
+    assert hook.hook.pre[1].env.len() == 1
+    assert hook.hook.pre[1].env[0].name == "TOKEN"
+    assert hook.hook.pre[1].env[0].value == "yes"
+    assert cfg.repos[1].path == "~/work/other-repo"
+    assert cfg.repos[1].repo.git_hooks_path.disabled
+}
+
+test "onlyIn parses on a repo hook" {
+    let cfg = config_parse("""
+{"repos": {"/tmp/repo": {"hooks": {"jj.new": {"onlyIn": "/tmp", "pre": ["check"]}}}}}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.repos[0].repo.hooks[0].hook.only_in == "/tmp"
+}
+
+test "invalid repos and hook values set a notice like unknown config values" {
+    let bad_repos = config_parse("{\"repos\": []}")
+    assert bad_repos.notice.contains("repos")
+    assert bad_repos.notice.contains("object")
+    assert bad_repos.repos.len() == 0
+
+    let bad_repo = config_parse("{\"repos\": {\"/tmp/repo\": \"x\"}}")
+    assert bad_repo.notice.contains("repos./tmp/repo")
+    assert bad_repo.notice.contains("object")
+
+    let bad_hooks_path = config_parse("{\"repos\": {\"/tmp/repo\": {\"gitHooksPath\": 7}}}")
+    assert bad_hooks_path.notice.contains("repos./tmp/repo.gitHooksPath")
+
+    let bad_hooks = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": []}}}")
+    assert bad_hooks.notice.contains("repos./tmp/repo.hooks")
+    assert bad_hooks.notice.contains("object")
+
+    let bad_hook = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": \"x\"}}}}")
+    assert bad_hook.notice.contains("hooks.jj.new")
+
+    let bad_only = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"onlyIn\": 1}}}}}")
+    assert bad_only.notice.contains("onlyIn")
+
+    let bad_pre = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"pre\": \"x\"}}}}}")
+    assert bad_pre.notice.contains("pre")
+    assert bad_pre.notice.contains("array")
+
+    let empty_command = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"pre\": [{\"command\": \"\"}]}}}}}")
+    assert empty_command.notice.contains("command")
+    assert empty_command.repos[0].repo.hooks[0].hook.pre.len() == 0
+
+    let missing_command = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"pre\": [{}]}}}}}")
+    assert missing_command.notice.contains("command")
+    assert missing_command.repos[0].repo.hooks[0].hook.pre.len() == 0
+
+    let bad_env = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"pre\": [{\"command\": \"x\", \"env\": []}]}}}}}")
+    assert bad_env.notice.contains("env")
+    assert bad_env.notice.contains("object")
+
+    let bad_env_value = config_parse("{\"repos\": {\"/tmp/repo\": {\"hooks\": {\"jj.new\": {\"pre\": [{\"command\": \"x\", \"env\": {\"A\": 1}}]}}}}}")
+    assert bad_env_value.notice.contains("env.A")
+    assert bad_env_value.notice.contains("string")
+}
+
+test "legacy hooks with onlyIn move into the matching repo config" {
+    let cfg = config_parse("""
+{
+  "gitHooksPath": ".git/hooks",
+  "hooks": {
+    "jj.new": {
+      "onlyIn": "~/code/my-repo",
+      "pre": ["bun test"],
+    },
+  },
+}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.repos.len() == 1
+    assert cfg.repos[0].path == "~/code/my-repo"
+    assert cfg.repos[0].repo.hooks.len() == 1
+    assert cfg.repos[0].repo.hooks[0].id == "jj.new"
+    assert cfg.repos[0].repo.hooks[0].hook.only_in == ""
+    assert cfg.repos[0].repo.hooks[0].hook.pre.len() == 1
+    assert cfg.repos[0].repo.hooks[0].hook.pre[0].command == "bun test"
+}
+
+test "legacy unscoped hooks move into the root repo config" {
+    let cfg = config_parse("""
+{"hooks": {"jj.new": {"pre": ["bun test"]}}}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.repos.len() == 1
+    assert cfg.repos[0].path == "/"
+    assert cfg.repos[0].repo.hooks[0].hook.pre[0].command == "bun test"
+}
+
+test "legacy hooks preserve existing repo config" {
+    let cfg = config_parse("""
+{
+  "hooks": {
+    "jj.new": {
+      "onlyIn": "~/code/my-repo",
+      "pre": ["bun test"],
+    },
+  },
+  "repos": {
+    "~/code/my-repo": {
+      "gitHooksPath": ".githooks",
+    },
+  },
+}
+""")
+    assert cfg.notice.is_empty()
+    assert cfg.repos.len() == 1
+    assert cfg.repos[0].path == "~/code/my-repo"
+    match cfg.repos[0].repo.git_hooks_path.path {
+        .Some(path) => assert path == ".githooks",
+        .None => assert false,
+    }
+    assert cfg.repos[0].repo.hooks[0].hook.pre[0].command == "bun test"
+}
+
+test "applyRepoConfig returns global gitHooksPath and empty hooks when no repo matches" {
+    let cfg = config_parse("""
+{
+  "gitHooksPath": ".git/hooks",
+  "repos": {
+    "/tmp/my-repo": { "gitHooksPath": ".githooks" },
+  },
+}
+""")
+    let eff = config_repo_apply(cfg, "/tmp/other-repo", "/", "/home/u")
+    match eff.git_hooks_path.path {
+        .Some(path) => assert path == ".git/hooks",
+        .None => assert false,
+    }
+    assert eff.hooks.len() == 0
+}
+
+test "applyRepoConfig overlays matching repo config over global config" {
+    let cfg = config_parse("""
+{
+  "gitHooksPath": ".git/hooks",
+  "repos": {
+    "/tmp/my-repo": {
+      "gitHooksPath": ".githooks",
+      "hooks": { "jj.new": { "pre": ["repo"] } },
+    },
+  },
+}
+""")
+    let eff = config_repo_apply(cfg, "/tmp/my-repo/subdir", "/", "/home/u")
+    match eff.git_hooks_path.path {
+        .Some(path) => assert path == ".githooks",
+        .None => assert false,
+    }
+    let hook = config_repo_hook(eff, "jj.new")
+    match hook {
+        .Some(h) => assert h.pre[0].command == "repo",
+        .None => assert false,
+    }
+}
+
+test "applyRepoConfig uses the most specific matching repo config" {
+    let cfg = config_parse("""
+{
+  "repos": {
+    "/tmp": { "gitHooksPath": ".git/hooks" },
+    "/tmp/my-repo": { "gitHooksPath": false },
+  },
+}
+""")
+    let eff = config_repo_apply(cfg, "/tmp/my-repo", "/", "/home/u")
+    assert eff.git_hooks_path.disabled
+}
+
+test "applyRepoConfig expands ~ in repo keys" {
+    let cfg = config_parse("""
+{"repos": {"~/code/my-repo": {"hooks": {"jj.new": {"pre": ["home"]}}}}}
+""")
+    let eff = config_repo_apply(cfg, "/home/u/code/my-repo/sub", "/tmp", "/home/u")
+    assert eff.hooks.len() == 1
+    let none = config_repo_apply(cfg, "/home/other/code/my-repo", "/tmp", "/home/u")
+    assert none.hooks.len() == 0
+}
+
+test "config_apply resolves the effective settings for the open repository" {
+    let cfg = config_parse("""
+{
+  "gitHooksPath": ".git/hooks",
+  "repos": {
+    "/tmp/repo": {
+      "gitHooksPath": ".githooks",
+      "hooks": { "jj.new": { "pre": ["check"] } },
+    },
+  },
+}
+""")
+    let s = test_state()
+    s.config_cwd = "/"
+    s.start.home = "/home/u"
+    config_apply(mut s, cfg)
+    match s.effective_config.git_hooks_path.path {
+        .Some(path) => assert path == ".githooks",
+        .None => assert false,
+    }
+    assert s.effective_config.hooks.len() == 1
+    assert s.effective_config.hooks[0].id == "jj.new"
+
+    let s2 = test_state()
+    s2.repo = "/tmp/other-repo"
+    s2.config_cwd = "/"
+    s2.start.home = "/home/u"
+    config_apply(mut s2, config_parse("""
+{"gitHooksPath": ".git/hooks", "repos": {"/tmp/repo": {"gitHooksPath": ".githooks"}}}
+"""))
+    match s2.effective_config.git_hooks_path.path {
+        .Some(path) => assert path == ".git/hooks",
+        .None => assert false,
+    }
+    assert s2.effective_config.hooks.len() == 0
+}
+
+test "the old diff.useJjFormatter option still chooses the jj formatter" {
+    let old = config_parse("{\"diff\": {\"useJjFormatter\": true}}")
+    assert old.diff_engine == ConfigDiffEngine.JjFormatter
+    assert old.notice.is_empty()
+    let both = config_parse("{\"diff\": {\"useJjFormatter\": true, \"engine\": \"textual\"}}")
+    assert both.diff_engine == ConfigDiffEngine.Textual
+}

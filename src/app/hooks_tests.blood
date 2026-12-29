@@ -1,0 +1,358 @@
+namespace kajji
+
+test "only jj new is a hooked operation" {
+    assert hooks_operation_id(hooks_Operation.JjNew) == "jj.new"
+    assert hooks_git_pre_commit(hooks_Operation.JjNew)
+
+    let new1 = hooks_operation_for_args(["new", "aaaa"])
+    assert new1 is .Some(.JjNew)
+    let new2 = hooks_operation_for_args(["new"])
+    assert new2 is .Some(.JjNew)
+    assert hooks_operation_for_args(["edit", "aaaa"]) is .None
+    assert hooks_operation_for_args([]) is .None
+}
+
+test "configured hooks run through sh -lc with environment overrides" {
+    let plain = hooks_configured_invocation(config_repo_HookCommand { command: "first", env: [] }, "/tmp/repository")
+    assert plain.command == "first"
+    assert plain.program == "sh"
+    assert plain.args.len() == 2
+    assert plain.args[0] == "-lc"
+    assert plain.args[1] == "first"
+    assert plain.env.len() == 0
+    assert plain.cwd == "/tmp/repository"
+    let (program, args) = hooks_spawn_argv(plain)
+    assert program == "sh"
+    assert args.len() == 2
+    assert args[0] == "-lc"
+    assert args[1] == "first"
+
+    let env_cmd = config_repo_HookCommand {
+        command: "second",
+        env: [
+            config_repo_EnvVar { name: "TOKEN", value: "yes" },
+            config_repo_EnvVar { name: "MODE", value: "test" },
+        ],
+    }
+    let inv = hooks_configured_invocation(env_cmd, "/tmp/repository")
+    assert inv.command == "second"
+    assert inv.program == "sh"
+    assert inv.env.len() == 2
+    let (env_program, env_args) = hooks_spawn_argv(inv)
+    assert env_program == "env"
+    assert env_args.len() == 5
+    assert env_args[0] == "TOKEN=yes"
+    assert env_args[1] == "MODE=test"
+    assert env_args[2] == "sh"
+    assert env_args[3] == "-lc"
+    assert env_args[4] == "second"
+}
+
+test "a Git hook runs directly by path with no arguments" {
+    let inv = hooks_git_invocation("/repo/.githooks/pre-commit", "/repo")
+    assert inv.command == "/repo/.githooks/pre-commit"
+    assert inv.program == "/repo/.githooks/pre-commit"
+    assert inv.args.len() == 0
+    assert inv.env.len() == 0
+    assert inv.cwd == "/repo"
+    let (program, args) = hooks_spawn_argv(inv)
+    assert program == "/repo/.githooks/pre-commit"
+    assert args.len() == 0
+}
+
+test "gitHooksPath overrides core.hooksPath discovery and false disables it" {
+    let disabled = hooks_git_hooks_path(config_repo_hooks_path_disabled(), "/tmp/repo", "/home/u", .Some(".githooks"))
+    assert disabled is .None
+
+    let configured = hooks_git_hooks_path(config_repo_hooks_path_path(".githooks"), "/tmp/repo", "/home/u", .None)
+    match configured {
+        .Some(path) => assert path == "/tmp/repo/.githooks",
+        .None => assert false,
+    }
+
+    let home = hooks_git_hooks_path(config_repo_hooks_path_path("~/.githooks"), "/tmp/repo", "/home/u", .None)
+    match home {
+        .Some(path) => assert path == "/home/u/.githooks",
+        .None => assert false,
+    }
+
+    let abs = hooks_git_hooks_path(config_repo_hooks_path_path("/shared/hooks"), "/tmp/repo", "/home/u", .None)
+    match abs {
+        .Some(path) => assert path == "/shared/hooks",
+        .None => assert false,
+    }
+
+    let from_git = hooks_git_hooks_path(config_repo_hooks_path_unset(), "/tmp/repo", "/home/u", .Some(" .githooks \n"))
+    match from_git {
+        .Some(path) => assert path == "/tmp/repo/.githooks",
+        .None => assert false,
+    }
+    assert hooks_git_hooks_path(config_repo_hooks_path_unset(), "/tmp/repo", "/home/u", .None) is .None
+    assert hooks_git_hooks_path(config_repo_hooks_path_unset(), "/tmp/repo", "/home/u", .Some("  ")) is .None
+
+    // An empty configured string behaves like unset and falls back to git config.
+    let empty = hooks_git_hooks_path(config_repo_hooks_path_path(""), "/tmp/repo", "/home/u", .Some("/shared/hooks"))
+    match empty {
+        .Some(path) => assert path == "/shared/hooks",
+        .None => assert false,
+    }
+}
+
+test "pre-commit is looked up in the hooks directory and must be executable" {
+    assert hooks_pre_commit_path(.None) is .None
+    match hooks_pre_commit_path(.Some("/repo/.githooks")) {
+        .Some(path) => assert path == "/repo/.githooks/pre-commit",
+        .None => assert false,
+    }
+
+    let missing = hooks_pre_commit_file(.Some("/repo/.githooks"), false, 493)
+    assert missing.path == ""
+    assert missing.skipped == ""
+
+    let executable = hooks_pre_commit_file(.Some("/repo/.githooks"), true, 493)
+    assert executable.path == "/repo/.githooks/pre-commit"
+    assert executable.skipped == ""
+
+    let owner_exec = hooks_pre_commit_file(.Some("/repo/.githooks"), true, 448)
+    assert owner_exec.path == "/repo/.githooks/pre-commit"
+
+    let not_exec = hooks_pre_commit_file(.Some("/repo/.githooks"), true, 420)
+    assert not_exec.path == ""
+    assert not_exec.skipped == "/repo/.githooks/pre-commit"
+
+    let no_dir = hooks_pre_commit_file(.None, true, 493)
+    assert no_dir.path == ""
+    assert no_dir.skipped == ""
+}
+
+test "configured hooks apply only inside the hook's onlyIn directory" {
+    provide { std.sys.Fs.Empty } {
+        let cfg = config_parse("""
+{
+  "repos": {
+    "/tmp/repo": {
+      "gitHooksPath": false,
+      "hooks": {
+        "jj.new": { "onlyIn": "/tmp/repo", "pre": ["inside"] },
+      },
+    },
+  },
+}
+""")
+        let eff = config_repo_apply(cfg, "/tmp/repo", "/", "/home/u")
+        let commands = hooks_configured_commands(eff, hooks_Operation.JjNew, "/tmp/repo/subdir", "/", "/home/u")
+        assert commands.len() == 1
+        assert commands[0].command == "inside"
+
+        let root = hooks_configured_commands(eff, hooks_Operation.JjNew, "/tmp/repo", "/", "/home/u")
+        assert root.len() == 1
+
+        let outside = hooks_configured_commands(eff, hooks_Operation.JjNew, "/tmp/other", "/", "/home/u")
+        assert outside.len() == 0
+    }
+}
+
+test "onlyIn expands ~ and resolves relative paths" {
+    provide { std.sys.Fs.Empty } {
+        let cfg = config_parse("""
+{
+  "repos": {
+    "/home/u/code/my-repo": {
+      "hooks": { "jj.new": { "onlyIn": "~/code", "pre": ["home"] } },
+    },
+  },
+}
+""")
+        let eff = config_repo_apply(cfg, "/home/u/code/my-repo/sub", "/tmp", "/home/u")
+        let matched = hooks_configured_commands(eff, hooks_Operation.JjNew, "/home/u/code/my-repo/sub", "/tmp", "/home/u")
+        assert matched.len() == 1
+        let outside = hooks_configured_commands(eff, hooks_Operation.JjNew, "/home/u/other", "/tmp", "/home/u")
+        assert outside.len() == 0
+    }
+}
+
+test "hooks with no matching operation or repo have no configured commands or hooks" {
+    provide { std.sys.Fs.Empty } {
+        let cfg = config_parse("{\"gitHooksPath\": false}")
+        let eff = config_repo_apply(cfg, "/tmp/repo", "/", "/home/u")
+        let commands = hooks_configured_commands(eff, hooks_Operation.JjNew, "/tmp/repo", "/", "/home/u")
+        assert commands.len() == 0
+        assert config_repo_hook(eff, "jj.new") is .None
+    }
+}
+
+test "the hook plan runs configured commands in order and then the Git hook" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let cfg = config_parse("""
+{
+  "repos": {
+    "/tmp/repository": {
+      "gitHooksPath": false,
+      "hooks": {
+        "jj.new": {
+          "pre": [
+            "first",
+            { "command": "second", "env": { "TOKEN": "yes" } },
+          ],
+        },
+      },
+    },
+  },
+}
+""")
+        let eff = config_repo_apply(cfg, "/tmp/repository", "/", "/home/u")
+        let plan = hooks_build_plan(eff, ["new", "aaaa"], "/tmp/repository", "/", "/home/u")
+        assert plan.invocations.len() == 2
+        assert plan.skipped.len() == 0
+        assert plan.invocations[0].command == "first"
+        assert plan.invocations[0].program == "sh"
+        assert plan.invocations[0].args[0] == "-lc"
+        assert plan.invocations[0].args[1] == "first"
+        assert plan.invocations[0].cwd == "/tmp/repository"
+        assert plan.invocations[1].command == "second"
+        assert plan.invocations[1].env.len() == 1
+        assert plan.invocations[1].env[0].name == "TOKEN"
+        assert plan.invocations[1].env[0].value == "yes"
+
+        let other = hooks_build_plan(eff, ["edit", "aaaa"], "/tmp/repository", "/", "/home/u")
+        assert other.invocations.len() == 0
+        assert other.skipped.len() == 0
+    }
+}
+
+test "a Git pre-commit hook is appended to the plan and a non-executable one is skipped" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Process.Test } {
+        let base = "/tmp/kajji-hooks-plan-test"
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all("${base}/.githooks")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.write_text("${base}/.githooks/pre-commit", "#!/bin/sh\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let cfg = config_parse("""
+{
+  "repos": {
+    "/tmp/kajji-hooks-plan-test": {
+      "gitHooksPath": ".githooks",
+      "hooks": { "jj.new": { "pre": ["check"] } },
+    },
+  },
+}
+""")
+        let eff = config_repo_apply(cfg, base, "/", "/home/u")
+        let plan = hooks_build_plan(eff, ["new"], base, base, "/home/u")
+        assert plan.invocations.len() == 1
+        assert plan.invocations[0].command == "check"
+        // write_text creates a non-executable file, so the Git hook is skipped with a message.
+        assert plan.skipped.len() == 1
+        assert plan.skipped[0].contains("${base}/.githooks/pre-commit")
+        assert plan.skipped[0].contains("not executable")
+
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "hook command log entries are inserted above the pending jj command and finish in place" {
+    let s = test_state()
+    s.busy = 0
+    s.run_op(["new", "aaaa"])
+    assert s.busy == 1
+    assert s.command_log.len() == 1
+    assert s.command_log[0].command == "jj new aaaa"
+    assert s.command_log[0].running
+
+    let _ = app_update(mut s, Msg.HookStart { command: "check" })
+    assert s.command_log.len() == 2
+    assert s.command_log[0].command == "check"
+    assert s.command_log[0].running
+    assert s.command_log[1].command == "jj new aaaa"
+    assert s.command_log[1].running
+
+    let _ = app_update(mut s, Msg.HookOutput { command: "check", lines: [text_plain("hello")] })
+    assert s.command_log[0].output.len() == 1
+    assert s.command_log[0].output[0].s == "hello"
+
+    let _ = app_update(mut s, Msg.HookDone { entry: CmdEntry { command: "check", ok: true, output: [] } })
+    assert s.command_log.len() == 2
+    assert s.command_log[0].command == "check"
+    assert !s.command_log[0].running
+    assert s.command_log[0].ok
+    assert s.command_log[0].flash
+    assert s.command_log[0].output.len() == 1
+    assert s.command_log[0].output[0].s == "[no output]"
+    assert s.command_log[1].command == "jj new aaaa"
+    assert s.command_log[1].running
+}
+
+test "a failed pre-hook drops the pending jj new entry and sets the skip notice" {
+    let s = test_state()
+    s.busy = 0
+    s.run_op(["new", "aaaa"])
+    let _ = app_update(mut s, Msg.HookStart { command: "check" })
+    let _ = app_update(mut s, Msg.HookOutput { command: "check", lines: [text_plain("failed")] })
+    let _ = app_update(mut s, Msg.HookDone { entry: CmdEntry { command: "check", ok: false, output: [text_plain("failed")] } })
+    assert s.command_log.len() == 2
+    assert !s.command_log[0].ok
+    assert !s.command_log[0].running
+    assert s.command_log[1].command == "jj new aaaa"
+    assert s.busy == 1
+
+    let _ = app_update(mut s, Msg.HookFailed { command: "jj new aaaa", message: "jj new skipped because pre-hook failed" })
+    assert s.busy == 0
+    assert s.command_log.len() == 1
+    assert s.command_log[0].command == "check"
+    assert s.notice == "jj new skipped because pre-hook failed"
+    assert s.notice_error
+}
+
+test "a skipped hook is shown as a notice" {
+    let s = test_state()
+    let _ = app_update(mut s, Msg.HookSkipped { message: "/repo/.githooks/pre-commit skipped because it is not executable" })
+    assert s.notice.contains("not executable")
+    assert !s.notice_error
+}
+
+test "a skipped hook notice survives a successful jj new" {
+    let s = test_state()
+    s.busy = 1
+    s.command_log.push(CmdEntry { command: "jj new aaaa", running: true })
+    let _ = app_update(mut s, Msg.HookSkipped { message: "/repo/.githooks/pre-commit skipped because it is not executable" })
+    op_done(mut s, CmdEntry { command: "jj new aaaa", ok: true, output: [] })
+    assert s.notice.contains("not executable")
+    assert !s.notice_error
+    assert s.hook_skip_notice.is_empty()
+}
+
+test "the new menu offers --no-verify only where there are hooks, and it skips them" {
+    let s = test_state()
+    perform(mut s, Act.JjNewMenu)
+    assert s.modal.items.len() == 3
+    s.close_modal()
+    hooks_probe_ran(mut s, true, ".githooks\n")
+    perform(mut s, Act.JjNewMenu)
+    assert s.modal.items.len() == 4
+    assert s.modal.items[1].key == "v"
+    s.close_modal()
+    s.effective_config.git_hooks_path = config_repo_hooks_path_disabled()
+    assert !hooks_present(s)
+    s.outbox.clear()
+    s.run_op_verify(["new", "abc"], false)
+    assert s.outbox[0] is Req.Op { verify, .. } && !verify
+}

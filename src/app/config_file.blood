@@ -1,0 +1,82 @@
+/// The user's config file: its path, the default file the `open config` command creates, and
+/// opening it in the editor with a reload once the editor exits.
+namespace kajji
+
+/// The exact content of a new config file, as the TypeScript app's `DEFAULT_CONFIG_CONTENT`
+/// writes it: JSONC with a `$schema` line for editor autocomplete.
+pub fn config_file_default_content() -> str {
+    "{\n\t// JSON Schema for editor autocomplete (ctrl+space)\n\t\"$$schema\": \"https://kajji.sh/schema.json\"\n}\n"
+}
+
+/// The config file path under `home`: `$HOME/.config/kajji/config.json`, ignoring
+/// `XDG_CONFIG_HOME` as the TypeScript app does. "" when `home` is empty.
+pub fn config_file_path_in(home: str) -> str {
+    if home.is_empty() { return "" }
+    "${home}/.config/kajji/config.json"
+}
+
+/// The config file path, from `$HOME`. "" when HOME is unset.
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    config_file_path_in(std.os.env("HOME") ?? "")
+}
+
+/// Creates `path` with `content` unless something already exists there, creating its parent
+/// folders. True when the file exists afterwards, false when it could not be written.
+pub fn config_file_write_new(path: str, content: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists { return true }
+    let parent = files_parent_path(path)
+    if !parent.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made { return false }
+    }
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Makes sure the default config exists under `home`, creating its folders and writing the
+/// default content when it is missing. An existing file is left untouched.
+pub fn config_file_ensure_default(home: str) -> bool needs { std.sys.Fs } {
+    let path = config_file_path_in(home)
+    if path.is_empty() { return false }
+    config_file_write_new(path, config_file_default_content())
+}
+
+/// Reloads the config from the file under `s.start.home` and applies it to `s`, returning the
+/// loaded config (including any parse notice).
+pub fn config_file_reload(mut s: State) -> Config needs { std.sys.Fs } {
+    let path = config_file_path_in(s.start.home)
+    let cfg = if path.is_empty() { Config {} } else { config_load_from(path) }
+    config_apply(mut s, cfg)
+    cfg
+}
+
+/// Starts editing the config file in the user's editor, creating the default file first when it
+/// is missing (`main` does that and reloads the config once the editor exits). Reuses the files
+/// view's editor launch and display command.
+pub fn config_file_open(mut s: State) {
+    let path = config_file_path_in(s.start.home)
+    if path.is_empty() {
+        s.set_notice("config: HOME is not set", true)
+        return
+    }
+    let editor = if s.editor.trim().is_empty() { "vi" } else { s.editor.trim().clone() }
+    let paths: Vec<str> = [path]
+    // An empty repo keeps the absolute config path as it is (`files_join_path` joins relative ones).
+    let script = files_editor_script(editor, "", "", true, paths, 0)
+    let display = files_display_command(editor, paths, 0)
+    s.config_file_pending = true
+    s.run_interactive_program("sh", ["-lc", script], display)
+}

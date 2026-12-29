@@ -75,12 +75,14 @@ pub fn main() -> u8 {
             return cli_main(args)
         }
         let dir = if args.len() > 0 { args[0].clone() } else { "" }
+        let process_cwd = std.path.resolve(".") ?? "."
         let root = jj_root(dir)
         let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
         let cfg = config_load()
         let state = State.new(repo.clone(), base_name(repo))
         state.editor = files_editor_from_env()
         state.start.home = std.os.env("HOME") ?? ""
+        state.config_cwd = process_cwd.clone()
         config_apply(mut state, cfg)
         let inspect = recovery_inspect_dir(dir, root.ok, if root.ok { root.stdout.clone() } else { "" })
         if recovery_show_broken(mut state, inspect) {
@@ -92,6 +94,8 @@ pub fn main() -> u8 {
             state.request_oplog()
             github_prs_start(mut state)
             whats_new_request(mut state)
+            hooks_probe_start(mut state)
+            update_start(mut state, update_self_path())
         } else {
             state.screen = AppScreen.Start
             start_screen_request(mut state)
@@ -131,6 +135,7 @@ pub fn main() -> u8 {
                         let action = app_update(mut s, move msg)
                         send_outbox(mut s, reqs)
                         whats_new_flush(mut s)
+                        update_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
@@ -138,6 +143,7 @@ pub fn main() -> u8 {
                         let action = app_event(mut s, ev, bytes)
                         send_outbox(mut s, reqs)
                         whats_new_flush(mut s)
+                        update_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
@@ -163,6 +169,7 @@ pub fn main() -> u8 {
                     state = State.new(repo.clone(), base_name(repo))
                     state.editor = files_editor_from_env()
                     state.start.home = std.os.env("HOME") ?? ""
+                    state.config_cwd = process_cwd.clone()
                     config_apply(mut state, cfg)
                     let next_inspect = recovery_inspect_dir("", true, next.stdout)
                     if recovery_show_broken(mut state, next_inspect) {
@@ -174,6 +181,8 @@ pub fn main() -> u8 {
                         state.request_oplog()
                         github_prs_start(mut state)
                         whats_new_request(mut state)
+                        hooks_probe_start(mut state)
+                        update_start(mut state, update_self_path())
                     }
                 } else {
                     state.set_notice("Not a jj repository", true)
@@ -185,11 +194,23 @@ pub fn main() -> u8 {
             let program = std.mem.take(mut state.interactive_program)
             let display = std.mem.take(mut state.interactive_command)
             let args = std.mem.take(mut state.interactive)
+            let editing_config = state.config_file_pending
+            state.config_file_pending = false
+            let config_notice = ""
+            if editing_config && !config_file_ensure_default(state.start.home) {
+                config_notice = "config: could not create ${config_file_path_in(state.start.home)}"
+            }
             let entry = run_on_terminal(repo, program, args, display)
             state.quit = false
             state.outbox.clear()
+            let reload_notice = config_notice.clone()
+            if editing_config {
+                cfg = config_file_reload(mut state)
+                if !cfg.notice.is_empty() { reload_notice = cfg.notice.clone() }
+            }
             state.busy += 1
             op_done(mut state, move entry)
+            if !reload_notice.is_empty() { state.set_notice(reload_notice, true) }
         }
         if status == 0 { 0 } else { 1 }
     }

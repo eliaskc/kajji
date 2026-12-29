@@ -1,0 +1,184 @@
+namespace kajji
+
+priv fn config_file_test_key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn config_file_test_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+test "the default config content matches the TypeScript app and parses as defaults" {
+    let text = config_file_default_content()
+    assert text == "{\n\t// JSON Schema for editor autocomplete (ctrl+space)\n\t\"$$schema\": \"https://kajji.sh/schema.json\"\n}\n"
+    let cfg = config_parse(text)
+    assert cfg.notice.is_empty()
+    assert cfg.theme_mode == ConfigThemeMode.System
+    assert cfg.show_file_tree
+    assert cfg.diff_layout == ConfigDiffLayout.Auto
+    assert cfg.diff_auto_switch_width == 120
+    assert cfg.diff_wrap
+    assert cfg.diff_engine == ConfigDiffEngine.Textual
+    assert cfg.keybinds.is_empty()
+    assert !cfg.whats_new_disabled
+    assert !cfg.auto_updates_disabled
+}
+
+test "config_file_path follows HOME and ignores XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert config_file_path() == "/home/me/.config/kajji/config.json"
+        assert config_file_path_in("/home/me") == "/home/me/.config/kajji/config.json"
+        assert config_file_path_in("") == ""
+        std.sys.Env.Test.unset("HOME")
+        assert config_file_path() == ""
+    }
+}
+
+test "config_file_write_new creates folders and never overwrites an existing file" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let base = "/tmp/kajji-blood-config-file"
+        std.sys.Env.Test.set("HOME", "${base}/home")
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let path = config_file_path()
+        assert path == "${base}/home/.config/kajji/config.json"
+        let existed = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert !existed
+        assert config_file_write_new("", "x") == false
+        assert config_file_ensure_default("") == false
+        // Creates the parent folders and the default content.
+        assert config_file_ensure_default("${base}/home")
+        let read = config_file_test_read(path)
+        if read is .Some(t) { assert t == config_file_default_content() } else { assert false }
+        // A file that already exists is left alone.
+        let custom = "{\"diff\": {\"wrap\": false}}\n"
+        let _ = try {
+            std.sys.write_text(path, custom)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert config_file_ensure_default("${base}/home")
+        let read2 = config_file_test_read(path)
+        if read2 is .Some(t) { assert t == custom } else { assert false }
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "config_file_reload reloads and applies the settings from the file" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let base = "/tmp/kajji-blood-config-file-reload"
+        let home = "${base}/home"
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let path = config_file_path_in(home)
+        assert config_file_write_new(path, "{ \"diff\": { \"wrap\": false, \"layout\": \"split\", \"engine\": \"jj-formatter\" }, \"ui\": { \"themeMode\": \"light\", \"showFileTree\": false }, \"autoUpdatesDisabled\": true }\n")
+        let s = test_state()
+        s.start.home = home.clone()
+        assert s.diff_wrap
+        assert s.diff_layout == ConfigDiffLayout.Auto
+        assert s.diff_engine == ConfigDiffEngine.Textual
+        let cfg = config_file_reload(mut s)
+        assert cfg.notice.is_empty()
+        assert !s.diff_wrap
+        assert s.diff_layout == ConfigDiffLayout.Split
+        assert s.diff_split
+        assert s.diff_engine == ConfigDiffEngine.JjFormatter
+        assert !s.file_tree
+        assert s.theme_mode == ConfigThemeMode.Light
+        assert s.update_disabled
+        assert s.notice.is_empty()
+        // A broken file falls back to defaults and keeps an error notice.
+        let _ = try {
+            std.sys.write_text(path, "{ broken")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let bad = config_file_reload(mut s)
+        assert !bad.notice.is_empty()
+        assert s.diff_wrap
+        assert s.diff_layout == ConfigDiffLayout.Auto
+        assert s.diff_engine == ConfigDiffEngine.Textual
+        assert s.notice_error
+        assert !s.notice.is_empty()
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "the palette has open config and running it opens the config file in the editor" {
+    let s = test_state()
+    s.start.home = "/home/me"
+    s.editor = "fake-editor"
+    s.layout = layout_compute(100, 30, s)
+    assert command_keybind_name(Act.OpenConfig) == ""
+    // ctrl+p opens the command palette.
+    let _ = app_event(mut s, config_file_test_key('p', terminal.MOD_CTRL), b"")
+    assert s.modal.kind == ModalKind.Choose
+    assert s.modal.purpose == Purpose.Palette
+    // Filter to it: the palette lists it in Application with no key, and pressing Enter runs it.
+    s.modal.input = s.modal.input.with_text("open config")
+    modal_refilter(mut s)
+    let found = false
+    for p in 0..s.modal.matches.len() {
+        let idx = s.modal.matches[p]
+        if s.modal.items[idx].label == "open config" {
+            s.modal.sel = p
+            assert s.modal.items[idx].key == ""
+            found = true
+        }
+    }
+    assert found
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => app_draw(mut s, mut v) }
+    assert app.contains("Open config")
+    let _ = app_event(mut s, config_file_test_key(terminal.KEY_ENTER, 0), b"")
+    assert s.modal.kind == ModalKind.None
+    assert s.config_file_pending
+    assert s.quit
+    assert s.interactive_program == "sh"
+    assert s.interactive.len() == 2
+    assert s.interactive[0] == "-lc"
+    let script = s.interactive[1].clone()
+    assert script.contains("exec fake-editor /home/me/.config/kajji/config.json")
+    assert s.interactive_command == "fake-editor /home/me/.config/kajji/config.json"
+}
+
+test "open config without HOME sets a notice and does not start an editor" {
+    let s = test_state()
+    s.start.home = ""
+    perform(mut s, Act.OpenConfig)
+    assert !s.config_file_pending
+    assert !s.quit
+    assert s.notice == "config: HOME is not set"
+    assert s.notice_error
+}

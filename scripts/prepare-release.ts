@@ -12,6 +12,7 @@
 import { execFileSync } from "node:child_process"
 import { readFileSync, writeFileSync } from "node:fs"
 import { parseArgs } from "node:util"
+import { RELEASE_INFO_PATH, renderReleaseInfo } from "./stamp"
 
 export const BUMPS = ["auto", "patch", "minor", "major"] as const
 export type Bump = (typeof BUMPS)[number]
@@ -214,6 +215,26 @@ export function setPackageVersion(packageJson: string, version: string): string 
     return updated
 }
 
+export interface NextReleaseFiles {
+    packageJson: string
+    changelog: string
+    releaseInfo: string
+}
+
+export function renderNextReleaseFiles(
+    packageJson: string,
+    changelog: string,
+    version: string,
+    notes: string,
+): NextReleaseFiles {
+    const nextChangelog = prependChangelog(changelog, version, notes)
+    return {
+        packageJson: setPackageVersion(packageJson, version),
+        changelog: nextChangelog,
+        releaseInfo: renderReleaseInfo(version, nextChangelog),
+    }
+}
+
 export function applyProposal(proposal: unknown, snapshot: ReleaseContext): ReleaseProposal {
     if (git("rev-parse", "HEAD") !== snapshot.sha) {
         throw new Error("HEAD differs from the commit used to prepare the release")
@@ -222,14 +243,15 @@ export function applyProposal(proposal: unknown, snapshot: ReleaseContext): Rele
         throw new Error("Release context changed. Prepare the release again.")
     }
     const accepted = validateProposal(proposal, snapshot)
-    writeFileSync(
-        "CHANGELOG.md",
-        prependChangelog(readFileSync("CHANGELOG.md", "utf-8"), accepted.version, accepted.notes),
+    const next = renderNextReleaseFiles(
+        readFileSync("package.json", "utf-8"),
+        readFileSync("CHANGELOG.md", "utf-8"),
+        accepted.version,
+        accepted.notes,
     )
-    writeFileSync(
-        "package.json",
-        setPackageVersion(readFileSync("package.json", "utf-8"), accepted.version),
-    )
+    writeFileSync("CHANGELOG.md", next.changelog)
+    writeFileSync("package.json", next.packageJson)
+    writeFileSync(RELEASE_INFO_PATH, next.releaseInfo)
     return accepted
 }
 

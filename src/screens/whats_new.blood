@@ -323,7 +323,12 @@ pub fn whats_new_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str)
     let _ = ok
     let _ = stderr
     if tag != "whatsnew.load" { return }
-    let (home, state_text, changelog) = whats_new_unwrap(stdout)
+    let (home, state_text, loaded_changelog) = whats_new_unwrap(stdout)
+    let changelog = if loaded_changelog.is_empty() {
+        release_changelog()
+    } else {
+        loaded_changelog
+    }
     if !home.is_empty() { s.start.home = home }
     s.whats.loaded = true
     let eval = whats_new_evaluate(changelog, state_text, s.whats.disabled, s.version)
@@ -740,5 +745,5 @@ pub fn whats_new_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Act
 
 
 priv fn whats_new_load_script() -> str {
-    "printf '%s\\n' \"$$HOME\"\nprintf 'BEGIN_STATE\\n'\nif [ -f \"$$HOME/.local/state/kajji/state.json\" ]; then\n    cat \"$$HOME/.local/state/kajji/state.json\"\nelif [ -f \"$$HOME/.config/kajji/state.json\" ]; then\n    cat \"$$HOME/.config/kajji/state.json\"\nfi\nprintf '\\nEND_STATE\\n'\nprintf 'BEGIN_CHANGELOG\\n'\nexe=$$(ps -p $$PPID -o comm= 2>/dev/null)\ncase \"$$exe\" in /*) dir=$$(dirname \"$$exe\");; *) dir=/nonexistent;; esac\nf=\"\"\nif [ -n \"$$KAJJI_CHANGELOG\" ] && [ -f \"$$KAJJI_CHANGELOG\" ]; then\n    f=\"$$KAJJI_CHANGELOG\"\nelif [ -f \"$$dir/CHANGELOG.md\" ]; then\n    f=\"$$dir/CHANGELOG.md\"\nelif [ -f \"$$dir/../CHANGELOG.md\" ]; then\n    f=\"$$dir/../CHANGELOG.md\"\nfi\nif [ -n \"$$f\" ]; then\n    cat \"$$f\"\nfi\nprintf '\\nEND_CHANGELOG\\n'\n"
+    "printf '%s\\n' \"$$HOME\"\nprintf 'BEGIN_STATE\\n'\nif [ -f \"$$HOME/.local/state/kajji/state.json\" ]; then\n    cat \"$$HOME/.local/state/kajji/state.json\"\nelif [ -f \"$$HOME/.config/kajji/state.json\" ]; then\n    cat \"$$HOME/.config/kajji/state.json\"\nfi\nprintf '\\nEND_STATE\\n'\nprintf 'BEGIN_CHANGELOG\\n'\nif [ -n \"$$KAJJI_CHANGELOG\" ] && [ -f \"$$KAJJI_CHANGELOG\" ]; then\n    cat \"$$KAJJI_CHANGELOG\"\nfi\nprintf '\\nEND_CHANGELOG\\n'\n"
 }

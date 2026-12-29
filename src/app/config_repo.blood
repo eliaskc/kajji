@@ -1,0 +1,415 @@
+/// Repository-scoped configuration (`gitHooksPath`, `repos`) and how it resolves for a
+/// repository, ported from the TypeScript app's `config/schema.ts` and `config/repo.ts`.
+namespace kajji
+
+/// A configured `gitHooksPath`: `disabled` for `false`, else `path` when set (including the
+/// empty string, which falls back to `core.hooksPath` discovery), else unset.
+pub struct config_repo_HooksPath {
+    disabled: bool = false
+    path: Option<str> = .None
+}
+
+pub fn config_repo_hooks_path_unset() -> config_repo_HooksPath {
+    config_repo_HooksPath {}
+}
+
+pub fn config_repo_hooks_path_disabled() -> config_repo_HooksPath {
+    config_repo_HooksPath { disabled: true }
+}
+
+pub fn config_repo_hooks_path_path(path: str) -> config_repo_HooksPath {
+    config_repo_HooksPath { path: .Some(path.clone()) }
+}
+
+/// One environment override of a hook command.
+pub struct config_repo_EnvVar {
+    name: str = ""
+    value: str = ""
+}
+
+/// One configured hook command: a shell command and optional environment overrides.
+pub struct config_repo_HookCommand {
+    command: str = ""
+    env: Vec<config_repo_EnvVar> = []
+}
+
+/// One configured hook: `onlyIn` ("" for none) and the commands to run before the operation.
+pub struct config_repo_Hook {
+    only_in: str = ""
+    pre: Vec<config_repo_HookCommand> = []
+}
+
+/// A hook keyed by its operation id, such as `jj.new`.
+pub struct config_repo_HookEntry {
+    id: str = ""
+    hook: config_repo_Hook = config_repo_Hook {}
+}
+
+/// The `repos` entry for one repository path.
+pub struct config_repo_Repo {
+    git_hooks_path: config_repo_HooksPath = config_repo_HooksPath {}
+    hooks: Vec<config_repo_HookEntry> = []
+}
+
+/// One `repos` key and its settings.
+pub struct config_repo_Entry {
+    path: str = ""
+    repo: config_repo_Repo = config_repo_Repo {}
+}
+
+/// The effective settings for the repository the app opened: the matched repo's `gitHooksPath`
+/// when it sets one, otherwise the top-level one, and the matched repo's `hooks` (empty when none
+/// matched).
+pub struct config_repo_Effective {
+    git_hooks_path: config_repo_HooksPath = config_repo_HooksPath {}
+    hooks: Vec<config_repo_HookEntry> = []
+}
+
+/// `path` with a leading `~` replaced by `home`, like the TypeScript app's `expandHome`.
+pub fn config_repo_expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest: view str = path[2..path.len()]
+        if home.is_empty() { return rest.to_owned() }
+        return std.path.join(home, rest.to_owned())
+    }
+    path.clone()
+}
+
+/// `path` expanded and resolved against `base` (posix lexical `path.resolve`).
+pub fn config_repo_resolve_path(path: str, base: str, home: str) -> str {
+    let expanded = config_repo_expand_home(path, home)
+    if expanded.starts_with("/") { return std.path.normalize(expanded) }
+    if expanded.is_empty() { return std.path.normalize(base) }
+    if base.is_empty() { return std.path.normalize(expanded) }
+    std.path.normalize(std.path.join(base, expanded))
+}
+
+/// Whether `path` is `parent` or under it (`path === parent || path.startsWith(parent + "/")`).
+pub fn config_repo_is_within(path: str, parent: str) -> bool {
+    if path == parent { return true }
+    path.starts_with("${parent}/")
+}
+
+/// The repo entry in `repos` that applies to `repo_path`: the longest resolved path that is
+/// `repo_path` or one of its parents. Equal-length matches keep the first one, as in JavaScript.
+pub fn config_repo_find(
+    repos: Vec<config_repo_Entry>,
+    repo_path: str,
+    cwd: str,
+    home: str,
+) -> Option<config_repo_Repo> {
+    let resolved_repo = config_repo_resolve_path(repo_path, cwd, home)
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..repos.len() {
+        let configured = config_repo_resolve_path(repos[i].path, cwd, home)
+        if !config_repo_is_within(resolved_repo, configured) { continue }
+        if best is .None || configured.len() > best_len {
+            best = .Some(i)
+            best_len = configured.len()
+        }
+    }
+    match best {
+        .Some(i) => .Some(repos[i].repo.clone()),
+        .None => .None,
+    }
+}
+
+/// `config` with the matching `repos` entry overlaid, like `applyRepoConfig`:
+/// `gitHooksPath` falls back to the top-level value only when the repo does not set one, and
+/// `hooks` are the matched repo's alone.
+pub fn config_repo_apply(cfg: Config, repo_path: str, cwd: str, home: str) -> config_repo_Effective {
+    let eff = config_repo_Effective {}
+    match config_repo_find(cfg.repos, repo_path, cwd, home) {
+        .Some(repo) => {
+            if repo.git_hooks_path.disabled {
+                eff.git_hooks_path = config_repo_hooks_path_disabled()
+            } else if repo.git_hooks_path.path is .Some(path) {
+                eff.git_hooks_path = config_repo_hooks_path_path(path)
+            } else {
+                eff.git_hooks_path = cfg.git_hooks_path.clone()
+            }
+            eff.hooks = repo.hooks.clone()
+        }
+        .None => eff.git_hooks_path = cfg.git_hooks_path.clone(),
+    }
+    eff
+}
+
+/// The hook for operation `id` in an effective config.
+pub fn config_repo_hook(eff: config_repo_Effective, id: str) -> Option<config_repo_Hook> {
+    for h in eff.hooks {
+        if h.id == id { return .Some(h.hook.clone()) }
+    }
+    .None
+}
+
+/// Sets `id` in `hooks`, replacing an existing hook with the same id.
+pub fn config_repo_set_hook(mut hooks: Vec<config_repo_HookEntry>, id: str, hook: config_repo_Hook) {
+    for i in 0..hooks.len() {
+        if hooks[i].id == id {
+            hooks[i].hook = hook.clone()
+            return
+        }
+    }
+    hooks.push(config_repo_HookEntry { id: id.clone(), hook: hook.clone() })
+}
+
+priv fn config_repo_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn config_repo_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                if ks[i] == key { return .Some(vs[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn config_repo_note(mut cfg: Config, msg: str) {
+    if cfg.notice.is_empty() { cfg.notice = msg.clone() }
+}
+
+priv fn config_repo_parse_hooks_path(
+    mut cfg: Config,
+    v: std.json.Value,
+    field: str,
+) -> config_repo_HooksPath {
+    if v is std.json.Value.Str { value } {
+        return config_repo_hooks_path_path(value)
+    }
+    if v is std.json.Value.Bool { value } {
+        if !value { return config_repo_hooks_path_disabled() }
+    }
+    config_repo_note(mut cfg, "config: \"${field}\" must be a string or false")
+    config_repo_hooks_path_unset()
+}
+
+priv fn config_repo_parse_env(
+    mut cfg: Config,
+    v: std.json.Value,
+    field: str,
+) -> Vec<config_repo_EnvVar> {
+    let vars: Vec<config_repo_EnvVar> = []
+    if !config_repo_is_object(v) {
+        config_repo_note(mut cfg, "config: \"${field}\" must be an object of strings")
+        return vars
+    }
+    match v {
+        .Object { keys, values } => {
+            let ks = keys.view_of()
+            let vs = values.view_of()
+            let n = std.num.min<u64>(ks.len(), vs.len())
+            for i in 0..n {
+                let name = ks[i].clone()
+                let item = vs[i].clone()
+                if item is std.json.Value.Str { value } {
+                    vars.push(config_repo_EnvVar { name, value: value.clone() })
+                } else {
+                    config_repo_note(mut cfg, "config: \"${field}.${name}\" must be a string")
+                }
+            }
+        }
+        _ => {}
+    }
+    vars
+}
+
+priv fn config_repo_parse_command(
+    mut cfg: Config,
+    v: std.json.Value,
+    field: str,
+) -> Option<config_repo_HookCommand> {
+    if v is std.json.Value.Str { value } {
+        return .Some(config_repo_HookCommand { command: value.clone(), env: [] })
+    }
+    if !config_repo_is_object(v) {
+        config_repo_note(mut cfg, "config: \"${field}\" must be a string or an object")
+        return .None
+    }
+    let command = ""
+    let have_command = false
+    if config_repo_get(v, "command") is .Some(cv) {
+        if cv is std.json.Value.Str { value } {
+            if value.is_empty() {
+                config_repo_note(mut cfg, "config: \"${field}.command\" must not be empty")
+            } else {
+                command = value.clone()
+                have_command = true
+            }
+        } else {
+            config_repo_note(mut cfg, "config: \"${field}.command\" must be a string")
+        }
+    } else {
+        config_repo_note(mut cfg, "config: \"${field}.command\" is required")
+    }
+    let env: Vec<config_repo_EnvVar> = []
+    if config_repo_get(v, "env") is .Some(ev) {
+        env = config_repo_parse_env(mut cfg, ev, "${field}.env")
+    }
+    if !have_command { return .None }
+    .Some(config_repo_HookCommand { command, env })
+}
+
+priv fn config_repo_parse_hook(
+    mut cfg: Config,
+    v: std.json.Value,
+    field: str,
+    drop_only_in: bool,
+) -> Option<config_repo_Hook> {
+    if !config_repo_is_object(v) {
+        config_repo_note(mut cfg, "config: \"${field}\" must be an object")
+        return .None
+    }
+    let hook = config_repo_Hook {}
+    if !drop_only_in {
+        if config_repo_get(v, "onlyIn") is .Some(ov) {
+            if ov is std.json.Value.Str { value } {
+                hook.only_in = value.clone()
+            } else {
+                config_repo_note(mut cfg, "config: \"${field}.onlyIn\" must be a string")
+            }
+        }
+    }
+    if config_repo_get(v, "pre") is .Some(pv) {
+        match pv {
+            .List { items } => {
+                let n = items.len()
+                for i in 0..n {
+                    let item = items[i].clone()
+                    if config_repo_parse_command(mut cfg, item, "${field}.pre[${i}]") is .Some(cmd) {
+                        hook.pre.push(cmd)
+                    }
+                }
+            }
+            _ => config_repo_note(mut cfg, "config: \"${field}.pre\" must be an array"),
+        }
+    }
+    .Some(hook)
+}
+
+priv fn config_repo_parse_repo(mut cfg: Config, v: std.json.Value, field: str) -> config_repo_Repo {
+    let repo = config_repo_Repo {}
+    if !config_repo_is_object(v) {
+        config_repo_note(mut cfg, "config: \"${field}\" must be an object")
+        return repo
+    }
+    if config_repo_get(v, "gitHooksPath") is .Some(gv) {
+        repo.git_hooks_path = config_repo_parse_hooks_path(mut cfg, gv, "${field}.gitHooksPath")
+    }
+    if config_repo_get(v, "hooks") is .Some(hv) {
+        if !config_repo_is_object(hv) {
+            config_repo_note(mut cfg, "config: \"${field}.hooks\" must be an object")
+        } else {
+            match hv {
+                .Object { keys, values } => {
+                    let ks = keys.view_of()
+                    let vs = values.view_of()
+                    let n = std.num.min<u64>(ks.len(), vs.len())
+                    for i in 0..n {
+                        let id = ks[i].clone()
+                        let item = vs[i].clone()
+                        if config_repo_parse_hook(mut cfg, item, "${field}.hooks.${id}", false) is .Some(hook) {
+                            config_repo_set_hook(mut repo.hooks, id, hook)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    repo
+}
+
+/// Reads `gitHooksPath`, `repos` and migrates legacy top-level `hooks` into `repos`, matching
+/// the TypeScript app's schema and `migrateLegacyHooks`.
+pub fn config_repo_read(mut cfg: Config, root: std.json.Value) {
+    if config_repo_get(root, "gitHooksPath") is .Some(v) {
+        cfg.git_hooks_path = config_repo_parse_hooks_path(mut cfg, v, "gitHooksPath")
+    }
+    let repos: Vec<config_repo_Entry> = []
+    if config_repo_get(root, "repos") is .Some(rv) {
+        if !config_repo_is_object(rv) {
+            config_repo_note(mut cfg, "config: \"repos\" must be an object")
+        } else {
+            match rv {
+                .Object { keys, values } => {
+                    let ks = keys.view_of()
+                    let vs = values.view_of()
+                    let n = std.num.min<u64>(ks.len(), vs.len())
+                    for i in 0..n {
+                        let path = ks[i].clone()
+                        let item = vs[i].clone()
+                        let field = "repos.${path}"
+                        if !config_repo_is_object(item) {
+                            config_repo_note(mut cfg, "config: \"${field}\" must be an object")
+                            continue
+                        }
+                        let repo = config_repo_parse_repo(mut cfg, item, field)
+                        let existing: Option<u64> = .None
+                        for j in 0..repos.len() {
+                            if repos[j].path == path { existing = .Some(j) }
+                        }
+                        match existing {
+                            .Some(j) => repos[j].repo = repo,
+                            .None => repos.push(config_repo_Entry { path, repo }),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Legacy top-level hooks: move each into repos[onlyIn or "/"].hooks, without onlyIn.
+    if config_repo_get(root, "hooks") is .Some(hv) {
+        if config_repo_is_object(hv) {
+            match hv {
+                .Object { keys, values } => {
+                    let ks = keys.view_of()
+                    let vs = values.view_of()
+                    let n = std.num.min<u64>(ks.len(), vs.len())
+                    for i in 0..n {
+                        let id = ks[i].clone()
+                        let item = vs[i].clone()
+                        if !config_repo_is_object(item) { continue }
+                        let only_in = ""
+                        if config_repo_get(item, "onlyIn") is .Some(ov) {
+                            if ov is std.json.Value.Str { value } {
+                                if !value.is_empty() { only_in = value.clone() }
+                            }
+                        }
+                        let repo_path = if only_in.is_empty() { "/" } else { only_in.clone() }
+                        if config_repo_parse_hook(mut cfg, item, "hooks.${id}", true) is .Some(hook) {
+                            let found: Option<u64> = .None
+                            for j in 0..repos.len() {
+                                if repos[j].path == repo_path { found = .Some(j) }
+                            }
+                            match found {
+                                .Some(j) => config_repo_set_hook(mut repos[j].repo.hooks, id, hook),
+                                .None => {
+                                    let repo = config_repo_Repo {}
+                                    config_repo_set_hook(mut repo.hooks, id, hook)
+                                    repos.push(config_repo_Entry { path: repo_path, repo })
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg.repos = repos
+}

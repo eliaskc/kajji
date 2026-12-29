@@ -19,7 +19,7 @@ plan to track completion; this file retains the earlier observations.
 - **Change:** Read `inputRef.plainText` at submission, with the signal as a
   fallback when there is no renderable. The same no-wait test now passes.
 - **Regression coverage:** `submits bookmark text and Enter in one input packet`
-  in `tests/e2e/workflows.test.ts`. There is deliberately no paint/idle wait
+  in `../tests/e2e/workflows.test.ts` (at the repository root). There is deliberately no paint/idle wait
   between the text and Enter. Other input modals have not been audited here.
 
 ## Open: fast log pagination did not preserve all requested movement
