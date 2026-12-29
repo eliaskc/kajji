@@ -50,6 +50,17 @@ priv fn detail_draw_row(mut v: tui.View<Msg>, s: State, row: DetailRow, width: u
         }
         .BinaryPreview => detail_draw_binary_row(mut v, s, row, width),
         .Note => detail_draw_note(mut v, s, row),
+        .RangeCount => detail_draw_range(mut v, s, row.kind),
+        .RangeAuthors => detail_draw_range(mut v, s, row.kind),
+        .RangeCommitted => detail_draw_range(mut v, s, row.kind),
+        .Raw => {
+            let line = s.detail.raw[row.index.to_u64()]
+            kit_text_row_clipped(mut v, kit_text_scrolled(line, 0, s.detail_x), tui.TextOptions {
+                width: .Fill,
+                foreground: s.pal.text,
+                background: s.pal.background,
+            }, width)
+        }
     }
 }
 
@@ -90,7 +101,13 @@ priv fn detail_draw_visible_rows(
 ) {
     let cache = detail_lex_new()
     let end = std.num.min<u64>(rows.len(), top + height)
-    for i in top..end {
+    let from = top
+    // The header of the file at the top stays in view while its lines scroll under it.
+    if detail_sticky_file(s, top) is .Some(file) {
+        detail_draw_row(mut v, s, DetailRow { kind: DetailRowKind.FileHeader, file, index: file }, width, mut cache)
+        from += 1
+    }
+    for i in from..end {
         detail_draw_row(mut v, s, rows[i], width, mut cache)
     }
 }
@@ -119,13 +136,28 @@ priv fn detail_auto_width(s: State) -> u64 {
 priv fn detail_ensure_cache(mut s: State, width: u64) {
     let split = detail_effective_split(s)
     let wrap = s.diff_wrap
-    let no_header = s.files_open
+    let head = if !s.bookmark_diff.is_empty() {
+        DetailHead.Compare
+    } else if s.files_open {
+        DetailHead.None
+    } else {
+        DetailHead.Full
+    }
     let c = s.detail_cache
     if c.valid && c.gen == s.detail_gen && c.rev == s.detail.rev
-        && c.split == split && c.wrap == wrap && c.width == width && c.no_header == no_header {
+        && c.split == split && c.wrap == wrap && c.width == width && c.head == head {
         return
     }
-    let rows = detail_build_rows_mode(s.detail, split, wrap, width, no_header)
+    let rows = detail_build_rows_head(s.detail, split, wrap, width, head)
+    let head_rows = rows.len()
+    let last_file: u64 = 0
+    for i in 0..rows.len() {
+        let kind = rows[i].kind
+        if kind == DetailRowKind.Raw || kind == DetailRowKind.FileHeader {
+            if i < head_rows { head_rows = i }
+            if kind == DetailRowKind.FileHeader && rows[i].file > 0 { last_file = i }
+        }
+    }
     let num_w = detail_diff_num_width(s.detail)
     let max_unified: u64 = 0
     let max_left: u64 = 0
@@ -145,8 +177,10 @@ priv fn detail_ensure_cache(mut s: State, width: u64) {
         split,
         wrap,
         width,
-        no_header,
+        head,
         rows,
+        head_rows,
+        last_file,
         num_w,
         max_unified,
         max_left,
@@ -186,8 +220,10 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
                     ref_line: Text { s: s.detail.ref_line.s.clone(), spans: s.detail.ref_line.spans.clone() },
                     subject: Text { s: s.detail.subject.s.clone(), spans: s.detail.subject.spans.clone() },
                     body: s.detail.body.clone(),
+                    range: s.detail.range.clone(),
                 }
-                let rows = detail_build_rows(header, false, s.diff_wrap, width)
+                let head = if !s.bookmark_diff.is_empty() { DetailHead.Compare } else if s.files_open { DetailHead.None } else { DetailHead.Full }
+                let rows = detail_build_rows_head(header, false, s.diff_wrap, width, head)
                 let cache = detail_lex_new()
                 let n = std.num.min<u64>(rows.len(), height)
                 for i in 0..n {
@@ -207,9 +243,9 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
         } else if height > 0 {
             let width = detail_content_width(r)
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let top = kit_scroll(s.detail_top, 0, total, height)
-            let empty = s.detail.files.len() == 0 && !s.detail_loading
+            let empty = !s.detail.has_changes() && !s.detail_loading
             if empty && top == 0 && total < height {
                 v.row(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
                     v.col(tui.Box { width: .Fill, height: .fixed(height.to_u16()) }) { mut v =>
@@ -237,17 +273,15 @@ pub fn detail_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
 }
 
 /// A new `Detail` arrived.
-pub fn detail_loaded(mut s: State) {
+/// `keep` is where the diff was scrolled to when it shows a revision that was already shown.
+pub fn detail_loaded(mut s: State, keep: DetailAnchor) {
     s.detail_cache.valid = false
     files_reorder_detail(mut s)
     detail_clamp_top(mut s)
-    if s.files_open {
+    if keep.valid {
+        detail_anchor_restore(mut s, keep)
+    } else if s.files_open && s.detail_top == 0 && s.file_sel != log_first_file_index(s) {
         let path = if s.file_sel < s.files.len() { s.files[s.file_sel].path.clone() } else { "" }
-        if !path.is_empty() {
-            detail_scroll_to_file(mut s, path)
-        } else if s.detail.files.len() > 0 {
-            let first = s.detail.files[0].path.clone()
-            detail_scroll_to_file(mut s, first)
-        }
+        detail_scroll_to_file(mut s, path)
     }
 }

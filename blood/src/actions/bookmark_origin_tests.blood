@@ -108,8 +108,11 @@ test "compare to origin checks availability and requests a from/to detail" {
     assert ok.detail_rev == "main"
     assert ok.detail_from == "main@origin"
     assert ok.detail_loading
-    assert ok.outbox.len() == 1
-    assert ok.outbox[0] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
+    assert ok.files_open
+    assert ok.ctx() == Ctx.Files
+    assert ok.outbox.len() == 2
+    assert ok.outbox[0] is Req.Files { rev: "main", from: "main@origin" }
+    assert ok.outbox[1] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
 }
 
 test "reset to origin confirms and runs bookmark set with the origin revset" {
@@ -123,6 +126,11 @@ test "reset to origin confirms and runs bookmark set with the origin revset" {
     s.bookmark_sel = 0
     s.outbox.clear()
     bookmark_reset_origin(mut s)
+    // It first finds out which commits only the local bookmark reaches: none here.
+    assert s.modal.kind == ModalKind.None
+    assert s.outbox[0] is Req.Run { tag: "bookmark.plan", .. }
+    s.outbox.clear()
+    bookmark_extras_ran(mut s, "bookmark.plan", true, "", "")
     assert s.modal.kind == ModalKind.Confirm
     assert s.modal.purpose == Purpose.BookmarkResetOrigin
     assert s.modal.title == "Reset main to origin?"
@@ -140,6 +148,41 @@ test "reset to origin confirms and runs bookmark set with the origin revset" {
     assert args[3] == "-r"
     assert args[4] == "remote_bookmarks(exact:\"main\", exact:\"origin\")"
     assert args[5] == "--allow-backwards"
+}
+
+test "reset with local commits offers to abandon them once the bookmark has moved" {
+    let s = test_state()
+    s.focus = Focus.Bookmarks
+    s.bookmarks_all = true
+    s.bookmarks = [
+        bookmark_extras_test_local("main", "aaaa", "1111"),
+        bookmark_extras_test_origin("main", "2222"),
+    ]
+    s.bookmark_sel = 0
+    bookmark_reset_origin(mut s)
+    bookmark_extras_ran(mut s, "bookmark.plan", true, "D@3333\nL-1111\n", "")
+    assert s.modal.kind == ModalKind.None
+    bookmark_extras_ran(mut s, "bookmark.same", true, "", "")
+    assert s.modal.kind == ModalKind.Menu
+    assert s.modal.body == "1 local commit is not on origin, but the content is the same. What do you want to do with it?"
+    assert s.modal.note == "Note: @ is based on it, so abandoning it rebases @."
+    s.outbox.clear()
+    modal_submit(mut s)
+    assert bookmark_extras_test_args(s)[1] == "set"
+    assert s.after_args.len() == 2
+    let set = s.after_command.clone()
+
+    // A failed move leaves the commits alone.
+    let failed = s.clone()
+    let _ = app_update(mut failed, Msg.OpDone { entry: CmdEntry { command: set.clone(), ok: false } })
+    assert failed.after_args.len() == 0
+
+    s.outbox.clear()
+    let _ = app_update(mut s, Msg.OpDone { entry: CmdEntry { command: set, ok: true } })
+    let args = bookmark_extras_test_args(s)
+    assert args.len() == 2
+    assert args[0] == "abandon"
+    assert args[1] == "1111"
 }
 
 test "reset to origin notices why a bookmark cannot be reset" {
@@ -189,7 +232,7 @@ test "reset restores a deleted local bookmark" {
 test "reset submit ignores an empty subject" {
     let s = test_state()
     s.outbox.clear()
-    bookmark_reset_origin_submit(mut s, [])
+    bookmark_reset_origin_submit(mut s, [], false)
     assert s.outbox.len() == 0
 }
 
@@ -204,19 +247,21 @@ test "detail requests switch between bookmark comparison and revisions" {
     s.bookmark_sel = 0
     s.outbox.clear()
     bookmark_compare_origin(mut s)
-    assert s.outbox[0] is Req.Detail { from: "main@origin", .. }
-    // A selection-driven request leaves the comparison for the selected revision.
-    s.outbox.clear()
+    assert s.outbox[1] is Req.Detail { from: "main@origin", .. }
+    // The comparison stays on a refresh and while the cursor moves.
+    s.request_refresh()
+    assert s.bookmark_diff == "main"
+    s.focus = Focus.Bookmarks
+    log_files_follow_revision(mut s)
     s.request_detail(false)
+    assert s.detail_from == "main@origin"
+    // Leaving the files layout goes back to the selected revision.
+    s.outbox.clear()
+    log_exit_files(mut s)
     assert s.bookmark_diff.is_empty()
     assert s.detail_from == ""
     assert s.detail_rev == "aaaa"
-    assert s.outbox.len() == 1
     assert s.outbox[0] is Req.Detail { rev: "aaaa", from: "", .. }
-    // Refreshing clears the comparison.
-    s.bookmark_diff = "main"
-    s.request_refresh()
-    assert s.bookmark_diff.is_empty()
 }
 
 test "parsed bookmarks keep the styled display strings" {
@@ -230,7 +275,7 @@ test "parsed bookmarks keep the styled display strings" {
     assert list[0].description_display.contains("\u{1b}[38;5;2m(empty) ")
 }
 
-test "starting a comparison leaves the log files view" {
+test "a comparison takes over the files layout" {
     let s = test_state()
     s.focus = Focus.Bookmarks
     s.bookmarks_all = true
@@ -243,12 +288,13 @@ test "starting a comparison leaves the log files view" {
     s.bookmark_sel = 0
     s.outbox.clear()
     bookmark_compare_origin(mut s)
-    assert !s.files_open
+    assert s.files_open
     assert s.bookmark_diff == "main"
     assert s.detail_rev == "main"
     assert s.detail_from == "main@origin"
-    assert s.outbox.len() == 1
-    assert s.outbox[0] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
+    assert s.outbox.len() == 2
+    assert s.outbox[0] is Req.Files { rev: "main", from: "main@origin" }
+    assert s.outbox[1] is Req.Detail { rev: "main", path: "", from: "main@origin", .. }
     // Comparing the same bookmark again does not reload it.
     let gen = s.detail_gen
     bookmark_compare_origin(mut s)
@@ -334,6 +380,7 @@ test "a pending origin action keeps the selected bookmark after the full list lo
     assert s.bookmark_pending.is_empty()
     assert s.bookmark_pending_name.is_empty()
     assert s.bookmark_sel == 3
+    bookmark_extras_ran(mut s, "bookmark.plan", true, "", "")
     assert s.modal.kind == ModalKind.Confirm
     assert s.modal.title == "Reset main to origin?"
     assert s.modal.subject[0] == "main"

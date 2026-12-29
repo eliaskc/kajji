@@ -184,6 +184,8 @@ pub struct ModalState {
     input: tui.TextInputState
     /// A second text field, for modals with two inputs such as describe subject and body.
     input2: tui.TextInputState
+    /// A warning under a `Menu`'s rows, or "".
+    note: str = ""
     /// Which text field has focus in a two-field modal: 0 or 1.
     field: u8 = 0
     /// Validation message shown under the field or list, empty when there is none.
@@ -276,12 +278,25 @@ pub struct State {
     marked: Vec<str> = []
     visual: bool = false
     visual_anchor: u64 = 0
+    /// Commit ids inside a visual range that the log leaves out, so the range has no gaps.
+    marked_hidden: Vec<str> = []
+    /// The ends of the visual range `marked_hidden` belongs to, "" when it needs no lookup.
+    marked_span: str = ""
+    /// The revision to select when the next log arrives, for a changed revset: a revision id,
+    /// "first" for the first row, or "" to keep the selected row.
+    log_select: str = ""
+    /// The revision that was selected before a revset replaced the default log.
+    filter_prev_rev: str = ""
 
     // Log panel, files of the selected revision.
     files_open: bool = false
     files_rev: str = ""
     files: Vec<FileChange> = []
     file_sel: u64 = 0
+    /// The folder under the cursor in the files list ("" is the repository), unless a file is.
+    file_dir: Option<str> = .None
+    /// Fuzzy filter of the files list, "" for none.
+    file_filter: str = ""
     file_top: u64 = 0
     file_tree: bool = true
     /// Folder paths that are folded in the tree.
@@ -310,6 +325,13 @@ pub struct State {
     /// The selected bookmark's name and remote when the pending action was requested.
     bookmark_pending_name: str = ""
     bookmark_pending_remote: str = ""
+    /// Rows the selection still has to move once the bookmarks being loaded arrive.
+    bookmark_pending_move: i64 = 0
+    /// The reset to origin being prepared.
+    bookmark_reset: BookmarkReset = BookmarkReset {}
+    /// A `jj` command to run when `after_command` has succeeded.
+    after_command: str = ""
+    after_args: Vec<str> = []
 
     // Detail panel.
     detail: Detail = Detail {}
@@ -323,13 +345,15 @@ pub struct State {
     detail_gen: u64 = 0
     detail_top: u64 = 0
     detail_x: u64 = 0
+    /// The width the shown diff was asked for, which only the jj-formatter engine depends on.
+    detail_cols: u64 = 0
     diff_split: bool = false
     diff_wrap: bool = true
     /// `diff.layout` from the config: auto, unified or split.
     diff_layout: ConfigDiffLayout = ConfigDiffLayout.Auto
     /// `diff.autoSwitchWidth`: switch to split when the effective panel width reaches it.
     diff_auto_switch_width: u64 = 120
-    /// `diff.engine`: textual or structural (jj-formatter falls back to textual here).
+    /// `diff.engine`: textual, structural (Difftastic) or jj-formatter (what `jj diff` prints).
     diff_engine: ConfigDiffEngine = ConfigDiffEngine.Textual
     /// True once the missing-difft command log entry was added.
     difft_missing_notified: bool = false
@@ -363,6 +387,8 @@ pub struct State {
 
     /// Which panel's inline filter bar is open, or .None.
     filter_panel: Option<Focus> = .None
+    /// True when the open bar filters the files list, which shares the log's panel.
+    filter_files: bool = false
     /// The text typed into the open filter bar.
     filter_input: tui.TextInputState
     /// The revset active before the revision filter bar opened, restored on escape.
@@ -424,9 +450,33 @@ pub fn State.selected_rev(s: State) -> str {
     if s.log_sel < s.commits.len() { s.commits[s.log_sel].rev() } else { "" }
 }
 
-/// The revisions an action applies to: the marked ones, or else the one under the cursor.
+/// The commit ids of the marked revisions, newest first, when there are at least two.
+pub fn State.multi_ids(s: State) -> Vec<str> {
+    let ids: Vec<str> = []
+    if s.marked.len() < 2 { return ids }
+    for c in s.commits {
+        if s.marked.contains(c.rev()) { ids.push(if c.commit_id.is_empty() { c.rev() } else { c.commit_id.clone() }) }
+    }
+    if ids.len() < 2 { return [] }
+    for h in s.marked_hidden { ids.push(h.clone()) }
+    ids
+}
+
+/// The revision the detail panel and the files list show: the one under the cursor, or a revset
+/// of all marked ones when there are at least two.
+pub fn State.shown_rev(s: State) -> str {
+    let ids = s.multi_ids()
+    if ids.len() > 1 { std.text.join(ids, " | ") } else { s.selected_rev() }
+}
+
+/// The revisions an action applies to: the marked ones when there are at least two, or else the
+/// one under the cursor.
 pub fn State.target_revs(s: State) -> Vec<str> {
-    if s.marked.len() > 0 { return s.marked.clone() }
+    if s.marked.len() > 1 {
+        let revs = s.marked.clone()
+        for h in s.marked_hidden { revs.push(h.clone()) }
+        return revs
+    }
     let rev = s.selected_rev()
     if rev.is_empty() { [] } else { [rev] }
 }
@@ -457,6 +507,7 @@ pub enum Msg {
     PickTab { tab: LogTab }
     PickCommit { index: u64 }
     PickFile { index: u64 }
+    PickFolder { path: str }
     PickOp { index: u64 }
     PickBookmark { index: u64 }
     PickModalItem { index: u64 }
@@ -473,11 +524,13 @@ pub enum Req {
     /// Answers `Msg.RepoState`.
     RepoState
     Oplog { limit: u64 }
-    Files { rev: str }
+    /// The files `rev` changes, or those that differ between `from` and `rev`.
+    Files { rev: str, from: str = "" }
     /// `path` is "" for the whole revision. `from` diffs from that revision instead of the
     /// revision's parent, for comparing a bookmark with its origin copy. `engine` picks the
-    /// diff engine the worker builds the detail with.
-    Detail { gen: u64, rev: str, path: str, from: str, engine: ConfigDiffEngine = ConfigDiffEngine.Textual }
+    /// diff engine the worker builds the detail with. `cols` is the width jj may use for its own
+    /// output (the jj-formatter engine).
+    Detail { gen: u64, rev: str, path: str, from: str, engine: ConfigDiffEngine = ConfigDiffEngine.Textual, cols: u64 = 0 }
     /// Run `jj` with `args` to change the repository. `command` is what the command log shows.
     Op { command: str, args: Vec<str> }
     /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
@@ -566,29 +619,32 @@ pub fn State.request_bookmarks(mut s: State) {
 pub fn State.request_refresh(mut s: State) {
     // Near the top, go back to the first page: it answers at once, and the rest follows.
     if s.log_sel * 2 < log_page && s.log_top < log_page { s.log_limit = log_page }
-    s.bookmark_diff = ""
     s.request_log()
     s.request_bookmarks()
     s.request_oplog()
-    if s.files_open { s.outbox.push(Req.Files { rev: s.files_rev.clone() }) }
+    if s.files_open { s.request_files() }
     s.request_detail(true)
+}
+
+/// Asks the worker for the files of what the files layout shows.
+pub fn State.request_files(mut s: State) {
+    if s.bookmark_diff.is_empty() {
+        s.outbox.push(Req.Files { rev: s.files_rev.clone() })
+    } else {
+        s.outbox.push(Req.Files { rev: s.bookmark_diff.clone(), from: "${s.bookmark_diff}@origin" })
+    }
 }
 
 /// Points the detail panel at what is selected now and asks the worker for it. Call it whenever
 /// the selection may have changed: it does nothing when the target is the same, unless `force`.
 pub fn State.request_detail(mut s: State, force: bool) {
-    // A bookmark comparison is reloaded when explicitly forced (starting the comparison and
-    // refreshing); an ordinary selection-driven request leaves it for the revision at the cursor.
-    if !s.bookmark_diff.is_empty() && (!force || s.files_open) {
-        s.bookmark_diff = ""
-    }
     let comparing = !s.bookmark_diff.is_empty()
     let rev = if comparing {
         s.bookmark_diff.clone()
     } else if s.files_open {
         s.files_rev.clone()
     } else {
-        s.selected_rev()
+        s.shown_rev()
     }
     // The files layout loads the whole revision once and scrolls to the selected file.
     let path = ""
@@ -615,7 +671,9 @@ pub fn State.request_detail(mut s: State, force: bool) {
     s.detail_error = ""
     s.detail_gen += 1
     s.detail_loading = true
-    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from, engine: s.diff_engine })
+    let cols = detail_content_width(s.layout.detail)
+    s.detail_cols = cols
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev, path, from, engine: s.diff_engine, cols })
 }
 
 /// Asks for the working copy's diff without waiting for the log, so both arrive together when
@@ -626,7 +684,9 @@ pub fn State.request_start_detail(mut s: State) {
     s.detail_from = ""
     s.detail_gen += 1
     s.detail_loading = true
-    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "", engine: s.diff_engine })
+    let cols = detail_content_width(s.layout.detail)
+    s.detail_cols = cols
+    s.outbox.push(Req.Detail { gen: s.detail_gen, rev: "@", path: "", from: "", engine: s.diff_engine, cols })
 }
 
 /// Reloads the diff when it shows an older commit of the selected revision than the log has.
@@ -640,13 +700,14 @@ pub fn State.refresh_stale_detail(mut s: State) {
     if s.detail.commit_id != c.commit_id { s.request_detail(true) }
 }
 
-/// An argument as the command log shows it: a full change id is cut to the 8 characters jj
-/// prints, since kajji passes full ids to jj but nobody reads them.
+/// An argument as the command log shows it: a full change or commit id is cut to the 8
+/// characters jj prints, since kajji passes full ids to jj but nobody reads them.
 pub fn display_arg(arg: str) -> str {
-    if arg.len() != 32 { return arg.clone() }
+    if arg.len() != 32 && arg.len() != 40 { return arg.clone() }
     for i in 0..arg.len() {
         let b = arg.byte(i)
-        if b < 'k' || b > 'z' { return arg.clone() }
+        let is_id = if arg.len() == 32 { b >= 'k' && b <= 'z' } else { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+        if !is_id { return arg.clone() }
     }
     let short: view str = arg[0..8]
     short.to_owned()

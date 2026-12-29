@@ -13,11 +13,132 @@ priv fn detail_clamp_top(mut s: State) {
     let height = detail_panel_height(s.layout.detail)
     let width = detail_content_width(s.layout.detail)
     detail_ensure_cache(mut s, width)
-    let total = s.detail_cache.rows.len()
+    let total = detail_total(s, height)
     s.detail_top = kit_scroll(s.detail_top, 0, total, height)
 }
 
+/// How many rows the diff scrolls over: its own, and as many blank ones as it takes for the last
+/// file's header to reach the top of the panel.
+priv fn detail_total(s: State, height: u64) -> u64 {
+    let n = s.detail_cache.rows.len()
+    if n <= height || s.detail_cache.last_file == 0 { return n }
+    std.num.max<u64>(n, s.detail_cache.last_file + height)
+}
+
+/// The file whose header stays at the top of the panel when row `top` is the first one shown.
+priv fn detail_sticky_file(s: State, top: u64) -> Option<u32> {
+    let rows = s.detail_cache.rows
+    if top == 0 || top < s.detail_cache.head_rows || top >= rows.len() || s.detail.files.len() == 0 { return .None }
+    // The blank row above a file belongs to the file before it.
+    if rows[top].kind == DetailRowKind.Blank { return if top > 0 { .Some(rows[top - 1].file) } else { .None } }
+    .Some(rows[top].file)
+}
+
+/// Whether long lines wrap. jj's own output never does.
+priv fn detail_wraps(s: State) -> bool {
+    s.diff_wrap && !s.detail.is_raw
+}
+
+/// The line of source at the top of the diff, to find it again after the rows were laid out anew.
+@derive(Copy)
+pub struct DetailAnchor {
+    /// False when the top is above the first line of the diff.
+    valid: bool = false
+    file: u32 = 0
+    old_no: u32 = 0
+    new_no: u32 = 0
+    /// How far below the top row the line was, negative when it was above.
+    offset: i64 = 0
+    /// Rows below the start of the diff, for when there is no line to look for.
+    below: u64 = 0
+}
+
+priv fn detail_row_numbers(s: State, row: DetailRow) -> (u32, u32) {
+    let fi = row.file.to_u64()
+    if fi >= s.detail.files.len() || row.hunk.to_u64() >= s.detail.files[fi].hunks.len() { return (0, 0) }
+    let lines = s.detail.files[fi].hunks[row.hunk.to_u64()].lines
+    let old_no: u32 = if row.raw_left && row.line.to_u64() < lines.len() { lines[row.line.to_u64()].old_no } else { 0 }
+    let new_no: u32 = if row.raw_right && row.line_right.to_u64() < lines.len() { lines[row.line_right.to_u64()].new_no } else { 0 }
+    (old_no, new_no)
+}
+
+/// Where the diff is scrolled to now. Take it before a change that lays the rows out anew.
+pub fn detail_anchor(mut s: State) -> DetailAnchor {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    let rows = s.detail_cache.rows
+    let top = kit_scroll(s.detail_top, 0, detail_total(s, height), height)
+    if top == 0 || top <= s.detail_cache.head_rows || top >= rows.len() { return DetailAnchor {} }
+    let below = top - s.detail_cache.head_rows
+    if s.detail.is_raw { return DetailAnchor { valid: true, below } }
+    let file = rows[top].file
+    if rows[top].kind == DetailRowKind.Blank { file = rows[top - 1].file }
+    let found = top
+    let have = false
+    for i in top..rows.len() {
+        if rows[i].kind == DetailRowKind.FileHeader && rows[i].file != file { break }
+        if rows[i].kind == DetailRowKind.Line && rows[i].file == file {
+            found = i
+            have = true
+            break
+        }
+    }
+    let k = top
+    while !have && k > 0 {
+        k -= 1
+        if rows[k].kind == DetailRowKind.FileHeader { break }
+        if rows[k].kind == DetailRowKind.Line {
+            found = k
+            have = true
+        }
+    }
+    if !have { return DetailAnchor { valid: true, file, below } }
+    let (old_no, new_no) = detail_row_numbers(s, rows[found])
+    DetailAnchor { valid: true, file, old_no, new_no, offset: found.to_i64() - top.to_i64(), below }
+}
+
+/// Scrolls the diff, laid out anew, back to `a`.
+pub fn detail_anchor_restore(mut s: State, a: DetailAnchor) {
+    let width = detail_live_width(mut s)
+    let height = detail_live_height(mut s)
+    detail_ensure_cache(mut s, width)
+    if a.valid {
+        let rows = s.detail_cache.rows
+        let target = s.detail_cache.head_rows + a.below
+        let best: u64 = 0
+        // Split view pairs lines that are separate rows in unified view: prefer the pair, then
+        // the new line, then the old one.
+        for i in 0..rows.len() {
+            if rows[i].kind != DetailRowKind.Line || rows[i].file != a.file || rows[i].part != 0 { continue }
+            let (old_no, new_no) = detail_row_numbers(s, rows[i])
+            let both = a.old_no > 0 && a.new_no > 0
+            let rank: u64 = if old_no == a.old_no && new_no == a.new_no { 3 }
+                else if a.new_no > 0 && new_no == a.new_no { 2 }
+                else if a.old_no > 0 && old_no == a.old_no { 1 }
+                else { 0 }
+            if rank > best {
+                best = rank
+                let at = i.to_i64() - a.offset
+                target = if at > 0 { at.to_u64() } else { 0 }
+                if rank == 3 && both { break }
+            }
+        }
+        s.detail_top = target
+    } else if s.detail_top > s.detail_cache.head_rows {
+        s.detail_top = 0
+    }
+    detail_clamp_top(mut s)
+}
+
+/// Asks for jj's own output again when the panel's width changed since: jj lays it out.
+pub fn detail_check_width(mut s: State) {
+    if !s.detail.is_raw || s.detail_loading { return }
+    if detail_content_width(s.layout.detail) != s.detail_cols { s.request_detail(true) }
+}
+
 pub fn detail_toggle_style(mut s: State) {
+    let anchor = detail_anchor(mut s)
     if detail_effective_split(s) {
         s.diff_layout = ConfigDiffLayout.Unified
         s.diff_split = false
@@ -25,17 +146,23 @@ pub fn detail_toggle_style(mut s: State) {
         s.diff_layout = ConfigDiffLayout.Split
         s.diff_split = true
     }
-    detail_clamp_top(mut s)
+    detail_anchor_restore(mut s, anchor)
 }
 
 pub fn detail_toggle_wrap(mut s: State) {
+    let anchor = detail_anchor(mut s)
     s.diff_wrap = !s.diff_wrap
     s.detail_x = 0
-    detail_clamp_top(mut s)
+    detail_anchor_restore(mut s, anchor)
 }
 
 priv fn detail_max_scroll_left(s: State, width: u64) -> u64 {
-    if s.diff_wrap { return 0 }
+    if detail_wraps(s) { return 0 }
+    if s.detail.is_raw {
+        let widest: u64 = 0
+        for l in s.detail.raw { widest = std.num.max<u64>(widest, text_width(l)) }
+        return if widest > width { widest - width } else { 0 }
+    }
     let c = s.detail_cache
     let num_w = c.num_w
     let prefix = num_w + 5
@@ -74,7 +201,7 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
     match act {
         .NavDown => {
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let old = s.detail_top
             s.detail_top = kit_scroll(s.detail_top, 1, total, height)
             detail_scroll_synced(mut s, old)
@@ -82,7 +209,7 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
         }
         .NavUp => {
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let old = s.detail_top
             s.detail_top = kit_scroll(s.detail_top, -1, total, height)
             detail_scroll_synced(mut s, old)
@@ -90,7 +217,7 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
         }
         .PageDown => {
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let old = s.detail_top
             s.detail_top = kit_scroll(s.detail_top, detail_page_step(height), total, height)
             detail_scroll_synced(mut s, old)
@@ -98,7 +225,7 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
         }
         .PageUp => {
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let old = s.detail_top
             s.detail_top = kit_scroll(s.detail_top, 0 - detail_page_step(height), total, height)
             detail_scroll_synced(mut s, old)
@@ -112,20 +239,20 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
         }
         .NavBottom => {
             detail_ensure_cache(mut s, width)
-            let total = s.detail_cache.rows.len()
+            let total = detail_total(s, height)
             let old = s.detail_top
             s.detail_top = if total > height { total - height } else { 0 }
             detail_scroll_synced(mut s, old)
             true
         }
         .ScrollLeft => {
-            if !s.diff_wrap {
+            if !detail_wraps(s) {
                 s.detail_x = if s.detail_x > 5 { s.detail_x - 5 } else { 0 }
             }
             true
         }
         .ScrollRight => {
-            if !s.diff_wrap {
+            if !detail_wraps(s) {
                 detail_ensure_cache(mut s, width)
                 let max_x = detail_max_scroll_left(s, width)
                 let next = s.detail_x + 5
@@ -148,42 +275,38 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
         .PrevHunk => {
             detail_ensure_cache(mut s, width)
             let old = s.detail_top
-            let target = detail_prev_hunk(s.detail_cache.rows, s.detail_top)
-            s.detail_top = target
+            s.detail_top = detail_prev_hunk(s.detail_cache.rows, s.detail_top)
+            detail_clamp_top(mut s)
             detail_scroll_synced(mut s, old)
             true
         }
         .NextHunk => {
             detail_ensure_cache(mut s, width)
             let old = s.detail_top
-            let target = detail_next_hunk(s.detail_cache.rows, s.detail_top)
-            s.detail_top = target
+            s.detail_top = detail_next_hunk(s.detail_cache.rows, s.detail_top)
+            detail_clamp_top(mut s)
             detail_scroll_synced(mut s, old)
             true
         }
         .PrevFile => {
             detail_ensure_cache(mut s, width)
             let old = s.detail_top
-            let target = detail_prev_file(s.detail_cache.rows, s.detail_top)
-            s.detail_top = target
+            s.detail_top = detail_prev_file(s.detail_cache.rows, s.detail_top)
+            detail_clamp_top(mut s)
             detail_scroll_synced(mut s, old)
             true
         }
         .NextFile => {
             detail_ensure_cache(mut s, width)
             let old = s.detail_top
-            let target = detail_next_file(s.detail_cache.rows, s.detail_top)
-            s.detail_top = target
+            s.detail_top = detail_next_file(s.detail_cache.rows, s.detail_top)
+            detail_clamp_top(mut s)
             detail_scroll_synced(mut s, old)
             true
         }
         .Escape => {
             if s.files_open {
                 log_exit_files(mut s)
-                true
-            } else if !s.bookmark_diff.is_empty() {
-                s.bookmark_diff = ""
-                s.request_detail(true)
                 true
             } else {
                 false
@@ -195,7 +318,7 @@ pub fn detail_act(mut s: State, act: Act) -> bool {
 
 /// Sideways wheel over the diff. Does nothing while long lines wrap.
 pub fn detail_hwheel(mut s: State, right: bool) {
-    if s.diff_wrap { return }
+    if detail_wraps(s) { return }
     let width = detail_live_width(mut s)
     detail_ensure_cache(mut s, width)
     let max_x = detail_max_scroll_left(s, width)
@@ -207,7 +330,7 @@ pub fn detail_wheel(mut s: State, down: bool) {
     let width = detail_live_width(mut s)
     let height = detail_live_height(mut s)
     detail_ensure_cache(mut s, width)
-    let total = s.detail_cache.rows.len()
+    let total = detail_total(s, height)
     let delta: i64 = if down { 3 } else { -3 }
     let old = s.detail_top
     s.detail_top = kit_scroll(s.detail_top, delta, total, height)
@@ -220,7 +343,7 @@ pub fn detail_scroll_to(mut s: State, num: u64, den: u64) {
     let height = detail_live_height(mut s)
     detail_ensure_cache(mut s, width)
     let old = s.detail_top
-    s.detail_top = kit_scroll_to(s.detail_cache.rows.len(), height, num, den)
+    s.detail_top = kit_scroll_to(detail_total(s, height), height, num, den)
     detail_scroll_synced(mut s, old)
 }
 
@@ -243,7 +366,16 @@ pub fn detail_scroll_to_file(mut s: State, path: str) {
     let target = for i in 0..rows.len() {
         if rows[i].kind == DetailRowKind.FileHeader && rows[i].file == fi { break i }
     } else { rows.len() }
-    if target < rows.len() { s.detail_top = kit_scroll(target, 0, rows.len(), height) }
+    if target < rows.len() { s.detail_top = kit_scroll(target, 0, detail_total(s, height), height) }
+}
+
+/// The index of the file at the top of the diff, if there is one.
+pub fn detail_top_file(mut s: State) -> Option<u64> {
+    if s.detail.files.len() == 0 { return .None }
+    let width = detail_live_width(mut s)
+    detail_ensure_cache(mut s, width)
+    if detail_sticky_file(s, s.detail_top) is .Some(file) { return .Some(file.to_u64()) }
+    .Some(0)
 }
 
 /// The line number at the top of the diff for `path`, for opening the editor; 0 when unknown.
@@ -254,7 +386,7 @@ pub fn detail_current_line(mut s: State, path: str) -> u64 {
     detail_ensure_cache(mut s, width)
     let rows = s.detail_cache.rows
     if rows.len() == 0 { return 0 }
-    let top = kit_scroll(s.detail_top, 0, rows.len(), height)
+    let top = std.num.min<u64>(kit_scroll(s.detail_top, 0, detail_total(s, height), height), rows.len() - 1)
     let mut_fi: i64 = -1i64
     if rows[top].kind == DetailRowKind.Blank {
         for i in top..rows.len() {
@@ -306,14 +438,19 @@ pub fn detail_current_line(mut s: State, path: str) -> u64 {
 
 /// After a scroll in the files layout, the selected file follows the file at the top.
 priv fn detail_scroll_synced(mut s: State, old_top: u64) {
-    if !s.files_open || s.detail_top == old_top { return }
+    if s.detail_top != old_top { detail_sync_file(mut s) }
+}
+
+/// In the files layout, selects the file at the top of the diff.
+pub fn detail_sync_file(mut s: State) {
+    if !s.files_open { return }
     if s.files.len() == 0 || s.detail.files.len() == 0 { return }
     let width = detail_live_width(mut s)
     let height = detail_live_height(mut s)
     detail_ensure_cache(mut s, width)
     let rows = s.detail_cache.rows
     if rows.len() == 0 { return }
-    let top = kit_scroll(s.detail_top, 0, rows.len(), height)
+    let top = std.num.min<u64>(kit_scroll(s.detail_top, 0, detail_total(s, height), height), rows.len() - 1)
     let mut_fi: i64 = -1i64
     if rows[top].kind == DetailRowKind.Blank {
         for i in top..rows.len() {
@@ -334,6 +471,7 @@ priv fn detail_scroll_synced(mut s: State, old_top: u64) {
         if s.files[j].path == path || (!old_path.is_empty() && s.files[j].path == old_path) {
             if s.file_sel != j {
                 s.file_sel = j
+                s.file_dir = .None
                 log_sel_sync_top(mut s)
             }
             break

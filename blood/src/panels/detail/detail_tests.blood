@@ -143,7 +143,9 @@ test "scrolling the detail panel changes the visible rows" {
     }
     s.detail_top = target
     app.draw { mut v => app_draw(mut s, mut v) }
-    assert app.contains("line-41-end")
+    // The file's header stays on the first row, over line 41.
+    assert app.contains("line-42-end")
+    assert app.contains("many.txt")
     assert !app.contains("line-1-end")
 }
 
@@ -178,14 +180,14 @@ test "wheel scrolls three rows and loaded clamps the top" {
     let s = test_state()
     s.detail = detail_panel_test_long_lines(80)
     s.layout = layout_compute(140, 40, s)
-    detail_loaded(mut s)
+    detail_loaded(mut s, DetailAnchor {})
     assert s.detail_top == 0
     detail_wheel(mut s, true)
     assert s.detail_top == 3
     detail_wheel(mut s, false)
     assert s.detail_top == 0
     s.detail_top = 100000
-    detail_loaded(mut s)
+    detail_loaded(mut s, DetailAnchor {})
     let h = if s.layout.detail.h > 1 { s.layout.detail.h.to_u64() - 1 } else { 0 }
     let width = if s.layout.detail.w > 2 { s.layout.detail.w.to_u64() - 2 } else { 0 }
     let rows = detail_build_rows(s.detail, s.diff_split, s.diff_wrap, width)

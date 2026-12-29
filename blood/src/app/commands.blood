@@ -35,13 +35,13 @@ pub fn commands() -> Vec<Command> {
         cmd_hint(.JjNew, "n", "new", .Revisions),
         cmd(.JjNewMenu, "N", "new menu", .Revisions),
         cmd(.JjDuplicate, "D", "duplicate", .Revisions),
-        cmd(.JjResolve, "R", "resolve", .Revisions),
+        cmd_hint(.JjResolve, "R", "resolve", .Revisions),
         cmd(.JjEdit, "e", "edit", .Revisions),
         cmd_hint(.JjSquash, "s", "squash", .Revisions),
         cmd_hint(.JjRebase, "r", "rebase", .Revisions),
         cmd(.JjSplit, "S", "split", .Revisions),
         cmd_hint(.JjDescribe, "d", "describe", .Revisions),
-        cmd(.OpenPr, "o", "open PR", .Revisions),
+        cmd_hint(.OpenPr, "o", "open PR", .Revisions),
         cmd(.OpenPrDirect, "O", "open (direct)", .Revisions),
         cmd(.JjAbandon, "a", "abandon", .Revisions),
         cmd(.BookmarkSet, "b", "set bookmark", .Revisions),
@@ -57,8 +57,10 @@ pub fn commands() -> Vec<Command> {
         cmd(.NavTop, "g,home", "top", .Files),
         cmd(.NavBottom, "G,end", "bottom", .Files),
         cmd(.Enter, "enter", "toggle folder", .Files),
+        cmd(.Search, "/", "filter", .Files),
         cmd(.Escape, "escape", "back", .Files),
         cmd_hint(.JjRestore, "d", "discard", .Files),
+        cmd_hint(.BookmarkResetOrigin, "R", "reset to origin", .Files),
         cmd_hint(.ToggleFileTree, "-", "tree/list", .Files),
         cmd_hint(.OpenEditor, "e", "open", .Files),
         cmd_hint(.OpenEditorAll, "E", "open all", .Files),
@@ -81,37 +83,39 @@ pub fn commands() -> Vec<Command> {
         cmd(.PageUp, "ctrl+u,pageup", "page up", .Bookmarks),
         cmd(.NavTop, "g,home", "top", .Bookmarks),
         cmd(.NavBottom, "G,end", "bottom", .Bookmarks),
-        cmd_hint(.Enter, "enter", "view revisions", .Bookmarks),
+        cmd(.Enter, "enter", "view revisions", .Bookmarks),
+        cmd_hint(.JjNew, "n", "new", .Bookmarks),
+        cmd_hint(.JjEdit, "e", "edit", .Bookmarks),
+        cmd(.Search, "/", "filter", .Bookmarks),
+        cmd(.BookmarkCycleView, "-", "cycle view", .Bookmarks),
         cmd_hint(.BookmarkCreate, "c", "create", .Bookmarks),
-        cmd_hint(.BookmarkMove, "m", "move", .Bookmarks),
-        cmd_hint(.BookmarkRename, "r", "rename", .Bookmarks),
         cmd_hint(.BookmarkDelete, "d", "delete", .Bookmarks),
-        cmd(.BookmarkForget, "x", "forget", .Bookmarks),
-        cmd(.BookmarkCompareOrigin, "C", "compare to origin", .Bookmarks),
-        cmd(.BookmarkResetOrigin, "R", "reset to origin", .Bookmarks),
-        cmd(.OpenPr, "o", "open PR", .Bookmarks),
+        cmd_hint(.BookmarkRename, "r", "rename", .Bookmarks),
+        cmd_hint(.OpenPr, "o", "open PR", .Bookmarks),
         cmd(.OpenPrDirect, "O", "open (direct)", .Bookmarks),
-        cmd(.JjNew, "n", "new", .Bookmarks),
-        cmd(.JjEdit, "e", "edit", .Bookmarks),
-        cmd_hint(.Search, "/", "filter", .Bookmarks),
-        cmd_hint(.BookmarkCycleView, "-", "cycle view", .Bookmarks),
+        cmd(.BookmarkForget, "x", "forget", .Bookmarks),
+        cmd(.BookmarkMove, "m", "move", .Bookmarks),
+        cmd_hint(.BookmarkCompareOrigin, "C", "compare to origin", .Bookmarks),
+        cmd_hint(.BookmarkResetOrigin, "R", "reset to origin", .Bookmarks),
         cmd(.Escape, "escape", "clear filter", .Bookmarks),
 
         cmd(.NavDown, "j,down", "scroll down", .Detail),
         cmd(.NavUp, "k,up", "scroll up", .Detail),
-        cmd(.PageDown, "ctrl+d,pagedown", "page down", .Detail),
-        cmd(.PageUp, "ctrl+u,pageup", "page up", .Detail),
         cmd(.NavTop, "g,home", "top", .Detail),
         cmd(.NavBottom, "G,end", "bottom", .Detail),
         cmd(.ScrollLeft, "h,left", "scroll left", .Detail),
         cmd(.ScrollRight, "l,right", "scroll right", .Detail),
+        cmd_hint(.OpenEditor, "e", "open", .Detail),
+        cmd_hint(.OpenEditorAll, "E", "open all", .Detail),
         cmd_hint(.ToggleDiffStyle, "v", "diff view", .Detail),
         cmd_hint(.ToggleDiffWrap, "w", "wrap", .Detail),
         cmd_hint(.CycleDiffEngine, "-", "diff engine", .Detail),
         cmd_hint(.PrevHunk, "[", "previous hunk", .Detail),
         cmd_hint(.NextHunk, "]", "next hunk", .Detail),
-        cmd_hint(.PrevFile, "{", "previous file", .Detail),
-        cmd_hint(.NextFile, "}", "next file", .Detail),
+        cmd_hint(.PageUp, "ctrl+u,pageup", "page up", .Detail),
+        cmd_hint(.PageDown, "ctrl+d,pagedown", "page down", .Detail),
+        cmd(.PrevFile, "{", "previous file", .Detail),
+        cmd(.NextFile, "}", "next file", .Detail),
 
         cmd_hint(.NavDown, "j,down", "scroll down", .CommandLog),
         cmd_hint(.NavUp, "k,up", "scroll up", .CommandLog),
@@ -232,6 +236,49 @@ pub fn commands_with(keybinds: ConfigKeybinds) -> Vec<Command> {
 /// The command table for `s`, with the keybinds loaded into the state.
 pub fn State.commands(s: State) -> Vec<Command> {
     commands_with(s.keybinds)
+}
+
+/// Why `act` can't run on what is selected now, or "" when it can. The palette lists such a
+/// command as unavailable, the status bar leaves it out, and its key says why.
+pub fn State.unavailable(s: State, act: Act) -> str {
+    let single_only = "only works for a single revision"
+    match s.ctx() {
+        .Revisions => {
+            let single = act == Act.JjResolve || act == Act.JjEdit || act == Act.JjSplit || act == Act.JjDescribe
+                || act == Act.OpenPr || act == Act.OpenPrDirect || act == Act.BookmarkSet
+            if single && s.marked.len() > 1 { return single_only }
+            ""
+        }
+        .Files => {
+            if act == Act.JjRestore && !files_rev_is_single(s) { return single_only }
+            if act == Act.BookmarkResetOrigin && s.bookmark_diff.is_empty() { return "needs a bookmark comparison" }
+            ""
+        }
+        .Bookmarks => {
+            if s.bookmark_sel >= s.bookmarks.len() { return "" }
+            let b = s.bookmarks[s.bookmark_sel]
+            let needs_target = act == Act.Enter || act == Act.JjNew || act == Act.JjEdit || act == Act.BookmarkDelete
+                || act == Act.BookmarkRename || act == Act.OpenPr || act == Act.OpenPrDirect || act == Act.BookmarkCompareOrigin
+            if needs_target && b.remote.is_empty() && b.change_id.is_empty() { return "needs a bookmark that is not deleted" }
+            ""
+        }
+        _ => "",
+    }
+}
+
+/// Whether the status bar shows `c` as a hint now: some only make sense for certain selections.
+pub fn State.shows_hint(s: State, c: Command) -> bool {
+    if !c.hint || c.ctx != s.ctx() || !s.unavailable(c.act).is_empty() { return false }
+    let diff_only = c.act == Act.ToggleDiffStyle || c.act == Act.ToggleDiffWrap || c.act == Act.PrevHunk || c.act == Act.NextHunk
+        || (c.ctx == Ctx.Detail && (c.act == Act.OpenEditor || c.act == Act.OpenEditorAll))
+    if diff_only && s.diff_engine == ConfigDiffEngine.JjFormatter { return false }
+    if c.act == Act.JjResolve { return s.log_sel < s.commits.len() && s.commits[s.log_sel].conflict }
+    if c.ctx == Ctx.Bookmarks && s.bookmark_sel < s.bookmarks.len() {
+        let b = s.bookmarks[s.bookmark_sel]
+        if c.act == Act.BookmarkCompareOrigin { return bookmark_origin_changed(b, s.bookmarks) }
+        if c.act == Act.BookmarkResetOrigin { return bookmark_reset_unavailable_reason(.Some(b.clone()), s.bookmarks).is_empty() }
+    }
+    true
 }
 
 /// The first key bound to `act` in `all`, as the status bar and palette show it.

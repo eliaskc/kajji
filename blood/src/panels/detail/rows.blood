@@ -17,6 +17,19 @@ pub enum DetailRowKind {
     Line
     BinaryPreview
     Note
+    RangeCount
+    RangeAuthors
+    RangeCommitted
+    Raw
+}
+
+/// What the detail panel shows above the diff: the commit or the marked revisions, nothing (the
+/// files layout), or the two sides of a bookmark comparison.
+@derive(Copy, Eq, Show)
+pub enum DetailHead {
+    Full
+    None
+    Compare
 }
 
 /// One row of the detail panel. Which fields matter depends on `kind`.
@@ -52,9 +65,12 @@ pub struct DetailRowCache {
     split: bool = false
     wrap: bool = false
     width: u64 = 0
-    /// True in the files layout, which shows the diff without the commit header.
-    no_header: bool = false
+    head: DetailHead = DetailHead.Full
     rows: Vec<DetailRow> = []
+    /// How many rows come before the diff.
+    head_rows: u64 = 0
+    /// The last file's header row when there are several files, else 0.
+    last_file: u64 = 0
     num_w: u64 = 1
     max_unified: u64 = 0
     max_left: u64 = 0
@@ -391,9 +407,27 @@ pub fn detail_build_rows(d: Detail, split: bool, wrap: bool, width: u64) -> Vec<
 /// Like `detail_build_rows`; `no_header` leaves out the commit header and stat summary, as the
 /// files layout shows only the diff.
 pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no_header: bool) -> Vec<DetailRow> {
+    detail_build_rows_head(d, split, wrap, width, if no_header { DetailHead.None } else { DetailHead.Full })
+}
+
+/// Like `detail_build_rows`, below the given kind of header.
+pub fn detail_build_rows_head(d: Detail, split: bool, wrap: bool, width: u64, head: DetailHead) -> Vec<DetailRow> {
     let rows: Vec<DetailRow> = []
     let n_files = d.files.len()
-    if !no_header {
+    if head == DetailHead.Compare {
+        rows.push(DetailRow { kind: DetailRowKind.HeaderId })
+        rows.push(DetailRow { kind: DetailRowKind.HeaderAuthor })
+    } else if head == DetailHead.Full && d.range.count > 0 {
+        rows.push(DetailRow { kind: DetailRowKind.RangeCount })
+        rows.push(DetailRow { kind: DetailRowKind.RangeAuthors })
+        rows.push(DetailRow { kind: DetailRowKind.RangeCommitted })
+        if n_files > 0 {
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+            rows.push(DetailRow { kind: DetailRowKind.StatSummary })
+            rows.push(DetailRow { kind: DetailRowKind.Rule })
+            rows.push(DetailRow { kind: DetailRowKind.Blank })
+        }
+    } else if head == DetailHead.Full {
         rows.push(DetailRow { kind: DetailRowKind.HeaderId })
         let author_line = "Author: ${d.author} <${d.email}>"
         let author_w = author_line.str_width()
@@ -425,6 +459,8 @@ pub fn detail_build_rows_mode(d: Detail, split: bool, wrap: bool, width: u64, no
             rows.push(DetailRow { kind: DetailRowKind.Blank })
         }
     }
+
+    for i in 0..d.raw.len() { rows.push(DetailRow { kind: DetailRowKind.Raw, index: i.to_u32() }) }
 
     let num_w = detail_diff_num_width(d)
     for fi in 0..n_files {

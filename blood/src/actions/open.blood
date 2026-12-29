@@ -118,7 +118,7 @@ priv fn act_open_palette(mut s: State) {
         let c = all[i].clone()
         let active = (c.ctx == Ctx.Global || c.ctx == ctx) && !act_is_nav(c.act)
         let item = act_item(command_first_key(c), c.title, c.keys, i.to_u32())
-        item.unavailable = !active
+        item.unavailable = !active || !s.unavailable(c.act).is_empty()
         items.push(item)
     }
     open_choose(mut s, Purpose.Palette, "Commands", "", move items, [])
@@ -243,10 +243,12 @@ priv fn act_open_bookmark_set(mut s: State) {
 
 priv fn act_open_discard_file(mut s: State) {
     if s.file_sel >= s.files.len() { return }
-    let path = s.files[s.file_sel].path.clone()
+    // A folder stands for everything in it, and the top one for the whole revision.
+    let path = if s.file_dir is .Some(dir) { dir.clone() } else { s.files[s.file_sel].path.clone() }
+    let shown = if path.is_empty() { s.repo_name.clone() } else { path.clone() }
     let rev = s.files_rev.clone()
     if rev.is_empty() { return }
-    open_confirm(mut s, Purpose.DiscardFile, "Discard changes to ${path}?", "", [rev, path])
+    open_confirm(mut s, Purpose.DiscardFile, "Discard changes to ${shown}?", "", [rev, path])
 }
 
 priv fn act_open_op_restore(mut s: State) {

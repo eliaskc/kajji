@@ -44,6 +44,7 @@ pub struct Commit {
     author: str = ""
     email: str = ""
     timestamp: str = ""
+    committed: str = ""
     bookmarks: Vec<str> = []
     working_copies: Vec<str> = []
     immutable: bool = false
@@ -156,6 +157,19 @@ pub struct DiffFile {
     hunks: Vec<Hunk> = []
 }
 
+/// What the detail panel says about several revisions shown as one diff. `count` is 0 when the
+/// panel shows a single revision.
+pub struct DetailRange {
+    count: u64 = 0
+    /// How many of them jj left out of the log ("elided").
+    hidden: u64 = 0
+    /// The oldest and the newest change id, shortened: "aaaa..bbbb".
+    span: str = ""
+    authors_label: str = ""
+    authors: str = ""
+    committed: str = ""
+}
+
 /// Everything the detail panel shows for one revision.
 pub struct Detail {
     /// The revision this was loaded for.
@@ -177,6 +191,16 @@ pub struct Detail {
     subject: Text = Text {}
     /// Trimmed body of the description, without the subject line.
     body: str = ""
+    /// Set when several revisions are shown together.
+    range: DetailRange = DetailRange {}
+    /// jj's own diff output, one entry per line, for the jj-formatter engine. `files` is empty then.
+    raw: Vec<Text> = []
+    is_raw: bool = false
+}
+
+/// Whether the diff has anything to show.
+pub fn Detail.has_changes(d: Detail) -> bool {
+    d.files.len() > 0 || d.raw.len() > 0
 }
 
 /// One command kajji ran, for the command log panel.

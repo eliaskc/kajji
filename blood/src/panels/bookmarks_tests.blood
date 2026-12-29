@@ -263,13 +263,12 @@ test "bookmarks compare draws the diff header and origin description" {
     assert app.contains("local vs origin for main")
 }
 
-test "bookmarks escape clears a comparison when no filter is active" {
+test "escape in the files layout leaves a comparison" {
     let s = test_state()
-    s.bookmark_diff = "main"
-    s.detail_rev = "main"
-    s.detail_from = "main@origin"
+    log_enter_files(mut s, "main")
+    assert s.detail_from == "main@origin"
     s.outbox.clear()
-    assert bookmarks_act(mut s, Act.Escape)
+    assert log_act(mut s, Act.Escape)
     assert s.bookmark_diff.is_empty()
     assert s.detail_from.is_empty()
     assert s.outbox.len() == 1

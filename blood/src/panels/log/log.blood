@@ -5,7 +5,7 @@ pub fn log_draw(mut s: State, mut v: tui.View<Msg>, r: Rect) {
     let focused = s.focus == Focus.Log
     v.col_keyed("log", tui.Box { width: .fixed(r.w), height: .fixed(r.h) }) { mut v =>
         if s.files_open {
-            log_draw_files(s, mut v, r, focused)
+            log_draw_files(mut s, mut v, r, focused)
         } else if s.log_tab == LogTab.Oplog {
             log_draw_oplog(s, mut v, r, focused)
         } else {
@@ -64,6 +64,14 @@ pub fn log_hwheel(mut s: State, r: Rect, ops: bool, right: bool) {
 /// New commits, files or operations arrived: keep the selection inside the lists.
 pub fn log_loaded(mut s: State) {
     let n = s.commits.len()
+    if n > 0 && !s.log_loading && !s.log_select.is_empty() && s.log_error.is_empty() {
+        s.log_sel = 0
+        for i in 0..n {
+            if s.commits[i].rev() == s.log_select { s.log_sel = i }
+        }
+        s.log_select = ""
+        s.log_top = log_rev_window(s.commits, s.log_sel, 0, log_list_height(if s.files_open { s.layout.bookmarks } else { s.layout.log }, log_rev_footer_rows(s) + log_rev_more_rows(s)))
+    }
     if n == 0 { s.log_sel = 0 } else if s.log_sel >= n { s.log_sel = n - 1 }
     let m = s.ops.len()
     if m == 0 { s.op_sel = 0 } else if s.op_sel >= m { s.op_sel = m - 1 }
@@ -98,6 +106,8 @@ pub fn log_loaded(mut s: State) {
         // away from the selection, and jumping back to it would undo their scrolling.
         s.log_top = kit_scroll(s.log_top, 0, log_commits_total(s.commits), height)
     }
+    // Marked revisions are shown by commit id, which a snapshot or a rewrite changes.
+    if s.files_open && !files_rev_is_single(s) { log_files_follow_revision(mut s) }
     s.request_detail(false)
 }
 

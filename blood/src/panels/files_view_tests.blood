@@ -325,6 +325,7 @@ test "editing a revision reloads the files and selects the first visible file" {
         ],
     }
     // Simulate the worker answering FilesLoaded and DetailLoaded.
+    s.files.clear()
     let _ = app_update(mut s, Msg.FilesLoaded {
         rev: "aaaa",
         files: [
@@ -334,12 +335,11 @@ test "editing a revision reloads the files and selects the first visible file" {
         ],
     })
     assert s.file_sel == 1
-    // FilesLoaded reorders the diff like the tree (docs/ before README.md), and the selected
-    // file is the first visible one, so the diff is positioned at it.
-    assert s.detail.files[0].path == "docs/guide.md"
-    assert s.detail.files[2].path == "src/main.rs"
+    // The loaded diff is ordered like the tree (docs/ before README.md), and the selected file is
+    // the first visible one, so the diff is positioned at it.
     let _ = app_update(mut s, Msg.DetailLoaded { gen: s.detail_gen, detail: s.detail.clone(), error: "" })
     assert s.detail.files[0].path == "docs/guide.md"
+    assert s.detail.files[2].path == "src/main.rs"
     assert s.detail.files[0].path == s.files[s.file_sel].path
     assert s.detail_cache.rows[s.detail_top].kind == DetailRowKind.FileHeader
     assert s.detail_cache.rows[s.detail_top].file == 0
