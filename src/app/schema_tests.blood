@@ -1,0 +1,28 @@
+/// `schema.json` against the command table, so editors suggest the keys the app really has.
+namespace kajji
+
+test "the site serves the same schema.json" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        assert std.sys.Fs.read_text("site/public/schema.json")? == std.sys.Fs.read_text("schema.json")?
+    }
+}
+
+test "schema.json lists every configurable keybind with its default keys" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let doc = std.json.Doc.parse(std.sys.Fs.read_text("schema.json")?)?
+        let .Some(top) = doc.root().get("properties") else { assert false; return }
+        let .Some(keybinds) = top.get("keybinds") else { assert false; return }
+        let .Some(listed) = keybinds.get("properties") else { assert false; return }
+        // An action can have several rows. The first has the default the schema shows.
+        let names: Vec<str> = []
+        for c in commands() {
+            let name = command_keybind_name(c.act)
+            if name == "" || names.contains(name) { continue }
+            let keys = listed.get(name).and_then { move n => n.get("default") }.and_then { move n => n.as_str() } ?? "(missing)"
+            std.test.assert_eq_str(name, keys, c.keys)
+            names.push(name)
+        }
+        assert names.len() > 50
+        assert listed.len() == names.len()
+    }
+}

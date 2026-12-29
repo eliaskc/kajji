@@ -1,0 +1,97 @@
+/// The system check in the site's `install.sh`, run with stand-ins for the commands it calls.
+namespace kajji.tests
+
+priv struct Installed {
+    ok: bool
+    stderr: str
+    /// What ended up in `~/.kajji/bin/kajji`, or "" when nothing did.
+    binary: str
+}
+
+/// Runs the installer for `version` on a pretend system. `existing` is a version already there.
+priv fn install(version: str, os: str, glibc: str, macos: str, existing: str) -> Installed needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts
+} fails { std.sys.IoError } {
+    let root = std.r#test.TempDir.with_prefix("kajji-install-")?.keep()
+    let binary = "${root}/.kajji/bin/kajji"
+    std.sys.Fs.make_dir_all("${root}/fake")?
+    std.sys.Fs.make_dir_all("${root}/.kajji/bin")?
+    for (name, body) in [
+        ("uname", "[ \"$$1\" = \"-m\" ] && echo x86_64 || echo \"$$FAKE_OS\""),
+        ("sw_vers", "echo \"$$FAKE_MACOS\""),
+        ("getconf", "[ -n \"$$FAKE_GLIBC\" ] && echo \"glibc $$FAKE_GLIBC\""),
+        ("curl", "while [ $$# -gt 0 ]; do [ \"$$1\" = \"-o\" ] && : > \"$$2\"; shift; done"),
+        ("tar", "while [ $$# -gt 0 ]; do [ \"$$1\" = \"-C\" ] && echo new > \"$$2/kajji\"; shift; done"),
+        ("unzip", "while [ $$# -gt 0 ]; do [ \"$$1\" = \"-d\" ] && echo new > \"$$2/kajji\"; shift; done"),
+    ] {
+        std.sys.write_text("${root}/fake/${name}", "#!/bin/sh\n${body}\nexit 0\n")?
+    }
+    if existing != "" { std.sys.write_text(binary, "#!/bin/sh\necho ${existing}\n")? }
+    run(["sh", "-c", "chmod +x fake/* .kajji/bin/* 2>/dev/null || true"], root, root)
+    let cmd = std.sys.argv_command(["bash", "../site/public/install.sh", "--version", version.clone(), "--no-modify-path"])
+    cmd.env = .Some([
+        "HOME=${root}", "PATH=${root}/fake:/usr/bin:/bin", "FAKE_OS=${os}", "FAKE_GLIBC=${glibc}", "FAKE_MACOS=${macos}",
+    ])
+    let (ok, stderr) = try { (true, std.sys.Process.run(cmd)?.stderr) } catch {
+        std.sys.Nonzero { output } => (false, output.stderr),
+        std.sys.IoError { kind, .. } => (false, kind.message()),
+    }
+    let result = Installed { ok, stderr, binary: std.sys.Fs.read_text(binary) ?? "" }
+    std.sys.Fs.remove_tree(root)?
+    result
+}
+
+test "install.sh refuses the Blood build on an older glibc" {
+    provide { std.sys.Host, std.os.Libc } {
+        for glibc in ["2.17", "2.31", "2.33"] {
+            let r = install("0.21.0", "Linux", glibc, "", "")?
+            assert !r.ok
+            assert r.stderr.contains("needs glibc 2.34 or newer, and this system has ${glibc}")
+            assert r.stderr.contains("--version 0.20.1")
+            assert r.binary == ""
+        }
+    }
+}
+
+test "install.sh refuses the Blood build on an older macOS" {
+    provide { std.sys.Host, std.os.Libc } {
+        for macos in ["13.7.8", "14.8"] {
+            let r = install("0.21.0", "Darwin", "", macos, "")?
+            assert !r.ok
+            assert r.stderr.contains("needs macOS 15 or newer, and this system has ${macos}")
+            assert !r.stderr.contains("Ubuntu")
+            assert r.binary == ""
+        }
+    }
+}
+
+test "install.sh installs where the build runs" {
+    provide { std.sys.Host, std.os.Libc } {
+        for (version, os, glibc, macos) in [
+            ("0.21.0", "Darwin", "", "15.0"),
+            ("0.21.0", "Darwin", "", "27.0.1"),
+            ("0.21.0", "Darwin", "", ""),
+            ("0.20.1", "Darwin", "", "13.7.8"),
+            ("0.21.0", "Darwin", "2.31", "15.0"),
+            ("0.21.0", "Linux", "2.34", ""),
+            ("0.21.0", "Linux", "2.41", ""),
+            ("0.21.0", "Linux", "3.0", ""),
+            ("0.21.0", "Linux", "", ""),
+            ("0.20.1", "Linux", "2.31", ""),
+        ] {
+            let r = install(version, os, glibc, macos, "")?
+            std.test.assert_eq_str("${version} on ${os} ${glibc}${macos}", r.stderr, "")
+            assert r.ok
+            assert r.binary == "new\n"
+        }
+    }
+}
+
+test "install.sh keeps the installed version when it refuses an update" {
+    provide { std.sys.Host, std.os.Libc } {
+        let r = install("1.0.0", "Linux", "2.31", "", "0.20.1")?
+        assert !r.ok
+        assert r.stderr.contains("kajji v0.20.1 is still installed")
+        assert r.binary.contains("0.20.1")
+    }
+}

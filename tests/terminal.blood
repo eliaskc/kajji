@@ -1,0 +1,248 @@
+/// Drives the built app in a real pseudo-terminal, with `vt` as the terminal it draws on.
+namespace kajji.tests
+
+/// How long to wait for something to appear before the test fails.
+priv const patience_ms: u64 = 20000
+
+/// A scratch folder with a home, a jj config and one repository.
+pub struct Fixture {
+    root: str
+    repo: str
+    home: str
+}
+
+/// The running app, and the screen it has drawn so far.
+pub struct Kajji {
+    pty: pty.Pty
+    screen: vt.Terminal
+    repo: str
+    /// When the app last wrote something.
+    drew_at: u64
+}
+
+/// Runs `argv` in `cwd` with jj configured for `root`, and returns what it printed.
+pub fn run(argv: Vec<str>, cwd: str, root: str) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let env: Vec<str> = ["JJ_CONFIG=${root}/jj.toml"]
+    for name in ["PATH", "HOME", "TMPDIR", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("${name}=${value}") }
+    }
+    cmd.env = .Some(move env)
+    let shown = std.text.join(argv, " ")
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg_tag("`${shown}` did not run: ${kind.message()}"),
+        std.sys.Nonzero { output } => std.test.fail_msg_tag("`${shown}` failed: ${output.stderr}"),
+    }
+}
+
+pub fn Fixture.jj(f: Fixture, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    let argv: Vec<str> = ["jj"]
+    for a in args { argv.push(a.clone()) }
+    run(argv, f.repo, f.root)
+}
+
+pub fn Fixture.write(f: Fixture, name: str, text: str) needs { std.sys.Fs, std.test.Asserts } {
+    let done = try std.sys.write_text("${f.repo}/${name}", text)
+    std.test.assert_msg(done is .Ok(_), "could not write ${name}")
+}
+
+/// The description of the working copy.
+pub fn Fixture.description(f: Fixture) -> str needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    f.jj(["log", "-r", "@", "--no-graph", "-T", "description"])
+}
+
+pub fn Fixture.has_bookmark(f: Fixture, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.test.Asserts } {
+    "\n${f.jj(["bookmark", "list", "--template", "name ++ \"\\n\""])}".contains("\n${name}\n")
+}
+
+/// `n` lines made by `line`.
+pub fn lines(n: u64, line: u64 -> str) -> str {
+    let out = ""
+    for i in 0..n {
+        out.push(line(i))
+        out.push("\n")
+    }
+    out
+}
+
+/// `n` as three digits.
+pub fn three(n: u64) -> str {
+    let s = "${n}"
+    while s.len() < 3 { s = "0${s}" }
+    s
+}
+
+/// A repository with three revisions: base, a parser change, and a UI change to two files.
+pub fn fixture() -> Fixture needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let root = std.r#test.TempDir.with_prefix("kajji-e2e-")?.keep()
+    let f = Fixture { root: root.clone(), repo: "${root}/repo", home: "${root}/home" }
+    std.sys.Fs.make_dir_all(f.repo)?
+    std.sys.Fs.make_dir_all("${f.home}/.config/kajji")?
+    std.sys.write_text("${root}/jj.toml", "[user]\nname = \"Kajji E2E\"\nemail = \"kajji-e2e@example.com\"\n")?
+    f.jj(["git", "init"])
+    f.write("base.txt", "base\n")
+    f.jj(["commit", "-m", "fixture: base"])
+    f.write("parser.txt", "parser\n")
+    f.jj(["commit", "-m", "fixture: parser change"])
+    let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    f.write("ui.txt", lines(30) { i => "ui detail marker ${i} ${pad}" })
+    f.write("view.txt", lines(30) { i => "view detail marker ${i} ${pad}" })
+    f.jj(["describe", "-m", "fixture: UI change"])
+    f
+}
+
+pub fn Fixture.config(f: Fixture, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${f.home}/.config/kajji/config.json", json)?
+}
+
+/// The app under test: `KAJJI_E2E_BIN`, or `./kajji` in the repository. Tests run in `tests/`.
+priv fn binary() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let path = std.sys.Env.var("KAJJI_E2E_BIN") ?? "${run(["pwd", "-P"], ".", "").trim()}/../kajji"
+    std.test.assert_msg(std.sys.Fs.exists(path) ?? false, "no app at ${path}: run `blood build -o kajji` first")
+    path
+}
+
+/// Opens the app in the fixture's repository, waits for the log and for `ready`, runs `body`,
+/// then closes the app and deletes the fixture.
+pub fn open(f: Fixture, ready: str, body: (mut Kajji) -> ()) needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc
+} fails { std.sys.IoError } {
+    let options = pty.SpawnOptions.new(pty.WinSize.new(36, 120))
+    options.cwd = f.repo.clone()
+    options.env = .Overlay {
+        set: [
+            ("HOME", f.home.clone()), ("XDG_CONFIG_HOME", "${f.home}/.config"),
+            ("XDG_STATE_HOME", "${f.home}/.local/state"), ("JJ_CONFIG", "${f.root}/jj.toml"),
+            ("TERM", "xterm-256color"), ("NODE_ENV", "development"),
+        ],
+    }
+    let k = Kajji {
+        pty: pty.Pty.spawn(binary(), [], options)?
+        screen: vt.Terminal.new(36, 120)
+        repo: f.repo.clone()
+        drew_at: std.sys.Clock.now()
+    }
+    k.see(["fixture: UI change", ready.clone()])
+    k.settle(250)
+    body(mut k)
+    let Kajji { pty: p, .. } = move k
+    p.kill_and_close()
+    std.sys.Fs.remove_tree(f.root)?
+}
+
+/// The visible screen, one line per row.
+pub fn Kajji.text(k: Kajji) -> str {
+    let out = ""
+    for row in 0..k.screen.rows() {
+        out.push(k.screen.row_text(row))
+        out.push("\n")
+    }
+    out
+}
+
+/// Reads what the app writes for up to `ms`, and answers what it asks the terminal.
+/// Returns false when it wrote nothing.
+priv fn Kajji.pump(mut k: Kajji, ms: i64) -> bool needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let n = k.pty.read_within(mut bytes, std.time.millis(ms)) ?? 0
+    if n == 0 { return false }
+    k.screen.feed(bytes)
+    k.drew_at = std.sys.Clock.now()
+    let events: Vec<vt.Event> = []
+    k.screen.drain_events(mut events)
+    for e in events {
+        if e is .Reply(answer) { k.send(answer) }
+    }
+    true
+}
+
+priv fn Kajji.send(mut k: Kajji, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let _ = try k.pty.write_all(bytes)
+}
+
+pub const enter: str = "\r"
+pub const escape: str = "\u{1b}"
+pub const end: str = "\u{1b}[F"
+pub const ctrl_p: str = "\u{10}"
+pub const ctrl_r: str = "\u{12}"
+pub const ctrl_x: str = "\u{18}"
+pub const focus_in: str = "\u{1b}[I"
+pub const focus_out: str = "\u{1b}[O"
+
+/// Sends `text` in one go, so several keys arrive together.
+pub fn Kajji.keys(mut k: Kajji, text: str) needs { pty.PtySys, std.os.Libc } {
+    k.send(std.bytes.of_str(text))
+}
+
+/// Waits until `done` holds for a fully drawn screen, and fails with the screen after 20 seconds.
+pub fn Kajji.until(mut k: Kajji, what: str, done: Kajji -> bool) needs {
+    std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc
+} {
+    let end = std.sys.Clock.now() + patience_ms * 1000000
+    loop {
+        // More output right behind means the frame isn't finished.
+        while k.pump(5) {}
+        if !k.screen.modes().sync_output && done(k) { return }
+        if std.sys.Clock.now() > end {
+            std.test.fail_msg("timed out waiting for ${what}. The screen:\n${k.text()}")
+            return
+        }
+        let _ = k.pump(50)
+    }
+}
+
+/// Waits for a screen with all of `present` and none of `absent`.
+pub fn Kajji.see_only(mut k: Kajji, present: Vec<str>, absent: Vec<str>) needs {
+    std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc
+} {
+    k.until("[${std.text.join(present, " | ")}] without [${std.text.join(absent, " | ")}]") { k =>
+        let text = k.text()
+        for p in present { if !text.contains(p) { return false } }
+        for a in absent { if text.contains(a) { return false } }
+        true
+    }
+}
+
+pub fn Kajji.see(mut k: Kajji, present: Vec<str>) needs { std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc } {
+    k.see_only(present, [])
+}
+
+/// Lets `ms` pass while the app draws.
+pub fn Kajji.wait(mut k: Kajji, ms: u64) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let end = std.sys.Clock.now() + ms * 1000000
+    while std.sys.Clock.now() < end { let _ = k.pump(1) }
+}
+
+/// Waits until the app has written nothing for `ms`.
+pub fn Kajji.settle(mut k: Kajji, ms: u64) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let end = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < end && std.sys.Clock.now() < k.drew_at + ms * 1000000 { let _ = k.pump(10) }
+}
+
+/// Waits until `done` holds for something outside the app, such as the repository.
+pub fn Kajji.eventually(mut k: Kajji, what: str, done: () -> bool) needs {
+    std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc
+} {
+    let end = std.sys.Clock.now() + patience_ms * 1000000
+    while !done() {
+        if std.sys.Clock.now() > end {
+            std.test.fail_msg("timed out waiting for ${what}. The screen:\n${k.text()}")
+            return
+        }
+        let _ = k.pump(100)
+    }
+}
+
+/// Waits for a text cursor, and for the app to be done with opening the field.
+pub fn Kajji.input(mut k: Kajji) needs { std.sys.Clock, std.test.Asserts, pty.PtySys, std.os.Libc } {
+    k.until("a text cursor") { k => k.screen.modes().cursor_visible }
+    k.settle(50)
+}
+
+pub fn Kajji.resize(mut k: Kajji, cols: u64, rows: u64) needs { pty.PtySys, std.os.Libc } {
+    k.screen.resize(rows, cols)
+    let _ = try k.pty.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+}
