@@ -53,6 +53,7 @@ pub fn jj_root(dir: str) -> JjOutput needs { std.sys.Process } {
 priv const jj_log_marker: str = "__LJ__"
 priv const jj_bookmark_marker: str = "__BJ__"
 priv const jj_detail_marker: str = "__JD__"
+priv const jj_detail_diff_marker: str = "__JDDIFF__"
 
 priv fn jj_log_template() -> str {
     r#""__LJ__" ++ change_id ++ "__LJ__" ++ commit_id ++ "__LJ__" ++ parents.map(|c| c.commit_id()).join(",") ++ "__LJ__" ++ immutable ++ "__LJ__" ++ self.contained_in("::trunk()") ++ "__LJ__" ++ "" ++ "__LJ__" ++ divergent ++ "__LJ__" ++ conflict ++ "__LJ__" ++ description.first_line() ++ "__LJ__" ++ author.name() ++ "__LJ__" ++ author.email() ++ "__LJ__" ++ author.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ committer.timestamp().local().format("%Y-%m-%d %H:%M:%S %:z") ++ "__LJ__" ++ bookmarks.map(|b| b.name()).join(",") ++ "__LJ__" ++ working_copies.map(|wc| wc.name()).join(",") ++ "__LJ__" ++ builtin_log_compact"#
@@ -406,6 +407,17 @@ priv fn jj_body_from_description(description: str) -> str {
     std.text.join(parts, "\n").trim()
 }
 
+/// The git diff that follows the header in the output of `jj_load_detail`, or `.None` when it is
+/// not exactly what `jj diff --git` prints. In a template jj gives an error for text that is not
+/// UTF-8, and replaces escape characters with a visible "␛".
+pub fn jj_inline_diff(out: str) -> Option<str> {
+    let at = try { out.find(jj_detail_diff_marker)? } catch { std.NotFound {} => return .None }
+    let rest: view str = out[at + jj_detail_diff_marker.len()..out.len()]
+    if rest.is_empty() { return .Some("") }
+    if !rest.starts_with("diff --git ") || rest.contains("␛") { return .None }
+    .Some(rest.to_owned())
+}
+
 /// Loads the commit header for `rev`. Several revisions ("a | b") have none: the app builds that
 /// one from the log. The error is "" on success.
 priv fn jj_load_header(repo: str, rev: str) -> (Detail, str) needs { std.sys.Process } {
@@ -414,7 +426,13 @@ priv fn jj_load_header(repo: str, rev: str) -> (Detail, str) needs { std.sys.Pro
     let log_args: Vec<str> = ["--ignore-working-copy", "log", "--no-graph", "-r", rev.clone(), "-T", jj_detail_template()]
     let log_out = jj_run(repo, log_args, true)
     if !log_out.ok { return (detail, log_out.stderr.clone()) }
-    let parts = log_out.stdout.split(jj_detail_marker)
+    (jj_parse_header(rev, log_out.stdout), "")
+}
+
+/// The commit header in what `jj log` printed with `jj_detail_template`.
+priv fn jj_parse_header(rev: str, out: str) -> Detail {
+    let detail = Detail { rev: rev.clone() }
+    let parts = out.split(jj_detail_marker)
     if parts.len() >= 10 {
         detail.change_id = ansi_strip(parts[1]).trim()
         detail.commit_id = ansi_strip(parts[2]).trim()
@@ -429,12 +447,26 @@ priv fn jj_load_header(repo: str, rev: str) -> (Detail, str) needs { std.sys.Pro
         detail.subject = ansi_parse(jj_trim_end_ws(parts[9]))
         detail.body = jj_body_from_description(detail.description)
     }
-    (detail, "")
+    detail
 }
 
 /// Loads what the detail panel shows for `rev`, limited to `path` unless it is "".
 /// The error is "" on success.
+///
+/// One `jj` run gives both the header and the diff, which takes half the time and CPU of two.
 pub fn jj_load_detail(repo: str, rev: str, path: str) -> (Detail, str) needs { std.sys.Process } {
+    if path.is_empty() && !rev.contains(" | ") {
+        let template = "${jj_detail_template()} ++ \"${jj_detail_diff_marker}\" ++ stringify(self.diff().git())"
+        let args: Vec<str> = ["--ignore-working-copy", "log", "--no-graph", "-r", rev.clone(), "-T", template]
+        let out = jj_run(repo, args, true)
+        if out.ok && jj_inline_diff(out.stdout) is .Some(diff) {
+            let end = out.stdout.find(jj_detail_diff_marker) ?? out.stdout.len()
+            let head: view str = out.stdout[0..end]
+            let detail = jj_parse_header(rev, head.to_owned())
+            detail.files = diff_parse(diff)
+            return (detail, "")
+        }
+    }
     let (detail, error) = jj_load_header(repo, rev)
     if !error.is_empty() { return (detail, error) }
     let git_args: Vec<str> = ["--ignore-working-copy", "diff", "--git", "-r", rev.clone()]
