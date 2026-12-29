@@ -47,7 +47,7 @@ jj commands that modify history require confirmation flags. Two patterns:
 
 2. **Upfront confirmation** (abandon on immutable, undo, redo, bookmark delete or forget, operation restore): detect the condition before opening the modal and show a confirmation dialog first. Use when we can check the condition immediately.
 
-The TypeScript app's UI notes and the old `BorderBox` pattern are in [`ts/docs/PROJECT.md`](../ts/docs/PROJECT.md).
+The TypeScript app's UI notes and the old `BorderBox` pattern are in [`docs/PROJECT.md` at v0.20.1](https://github.com/eliaskc/kajji/blob/v0.20.1/docs/PROJECT.md).
 
 ---
 
@@ -60,14 +60,14 @@ Longer-term possibilities, not actively planned:
 - Interactive rebase UI
 - Bookmark filtering by author (show only bookmarks I've touched)
 
-GitHub PR stacking was removed from the Blood app. The old TypeScript design is kept in [`ts/docs/github-stacking.md`](../ts/docs/github-stacking.md).
+GitHub PR stacking was removed from the Blood app. The old TypeScript design is kept in [`github-stacking.md` at v0.20.1](https://github.com/eliaskc/kajji/blob/v0.20.1/docs/specs/github-stacking.md).
 
 ---
 
 ## Reference
 
 - **Specs:** [`docs/specs/`](./specs/) - Active specs for unimplemented features
-- **TypeScript specs and notes:** [`ts/docs/`](../ts/docs/) - Design notes for the old TypeScript app
+- **TypeScript specs and notes:** [`docs/` at v0.20.1](https://github.com/eliaskc/kajji/tree/v0.20.1/docs) - Design notes for the old TypeScript app
 - **Vault archive:** `~/oh-yeah/Projects/kajji/archive/` - Completed/superseded specs
 - **Vault references:** `~/oh-yeah/Projects/kajji/references/` - Tool analysis, research
 

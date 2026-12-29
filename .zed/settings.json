@@ -1,5 +1,5 @@
 // Project-specific Zed settings
-// Use oxlint + oxfmt for this repo so format-on-save matches `bun lint:fix`.
+// Use oxlint + oxfmt for scripts/ so format-on-save matches `bun run --cwd scripts lint:fix`.
 {
   "languages": {
     "TypeScript": {

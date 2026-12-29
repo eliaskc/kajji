@@ -1,4 +1,4 @@
-// Compares the Blood build of kajji with a compiled TypeScript kajji: startup, memory and CPU.
+// Compares the Blood build of kajji with the last TypeScript release (0.20.1): startup, memory and CPU.
 //
 //   bun scripts/bench.ts --ts PATH_TO_KAJJI [--blood PATH] [--cwd REPO] [--runs N]
 //

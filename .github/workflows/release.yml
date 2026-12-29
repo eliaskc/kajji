@@ -5,7 +5,7 @@ name: Release
 # Manual run on main:
 #   prepare-and-release  agent drafts notes → commit to main → build → publish
 #   prepare-pr           agent drafts notes → PR (merging it releases)
-#   release              release the prepared, untagged package.json version on main
+#   release              release the prepared, untagged package.blood version on main
 # A merged PR with the `release` label also releases.
 
 on:
@@ -74,11 +74,10 @@ jobs:
       - name: Install pinned pi
         run: npm install --global --ignore-scripts "@earendil-works/pi-coding-agent@$PI_VERSION"
 
-      # bunfig.toml skips the E2E suite in bun test.
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
 
       - name: Test release preparation
-        run: bun test tests/scripts/prepare-release.test.ts
+        run: bun test scripts/tests/prepare-release.test.ts
 
       - name: Collect release context
         env:
@@ -185,7 +184,7 @@ jobs:
           base: main
           delete-branch: true
           add-paths: |
-            package.json
+            package.blood
             CHANGELOG.md
             src/app/release_info.blood
           commit-message: "release: v${{ steps.release.outputs.version }}"
@@ -196,7 +195,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # Checks and tests on the commit being released (or, for prepare-and-release,
   # on the base commit before the release commit is pushed; the release commit
-  # only changes package.json, CHANGELOG.md, and src/app/release_info.blood).
+  # only changes package.blood, CHANGELOG.md, and src/app/release_info.blood).
   # ---------------------------------------------------------------------------
   verify:
     if: >-
@@ -296,17 +295,18 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
       - run: blood check
-      - run: bun run lint
+      - run: blood lint
+      - run: bun run --cwd scripts lint
       - name: Blood tests
         env:
           JJ_USER: kajji-ci
           JJ_EMAIL: kajji-ci@users.noreply.github.com
         run: blood test
       - name: Script tests
-        run: bun test tests/scripts
-      - run: bunx tsc --noEmit
+        run: bun run --cwd scripts test
+      - run: bun run --cwd scripts check
       - run: bun scripts/stamp.ts --check
 
   # ---------------------------------------------------------------------------
@@ -346,7 +346,7 @@ jobs:
             --body "$RUNNER_TEMP/release-body.md")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json CHANGELOG.md src/app/release_info.blood
+          git add package.blood CHANGELOG.md src/app/release_info.blood
           git commit -m "release: v$VERSION"
           # Not forced: fails if main moved after the proposal was drafted.
           git push origin HEAD:refs/heads/main
@@ -391,7 +391,8 @@ jobs:
           # release commit pushed earlier in this run. Fetch the real main.
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$SHA" origin/main || fail "$SHA is not on main"
-          VERSION=$(git show "$SHA:package.json" | jq -r .version)
+          VERSION=$(git show "$SHA:package.blood" | sed -nE 's/^    version: "([^"]+)"$/\1/p')
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "package.blood has no x.y.z version"
           TAG="v$VERSION"
 
           # A tag at the same commit means a re-run after the tag was pushed.
@@ -507,7 +508,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
 
       - name: Build binary
         run: bun run scripts/build.ts --target ${{ matrix.target }}
@@ -609,7 +610,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
 
       - name: Download platform artifacts
         uses: actions/download-artifact@v7

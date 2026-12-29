@@ -6,13 +6,13 @@
  *
  * `context` collects the commits since the latest release tag. An agent reads the
  * context and writes a JSON proposal (`{ version, notes }`). `apply` validates
- * the proposal and is the only step that writes `package.json` and `CHANGELOG.md`.
+ * the proposal and is the only step that writes `package.blood` and `CHANGELOG.md`.
  */
 
 import { execFileSync } from "node:child_process"
 import { readFileSync, writeFileSync } from "node:fs"
 import { parseArgs } from "node:util"
-import { RELEASE_INFO_PATH, renderReleaseInfo } from "./stamp"
+import { readVersion, RELEASE_INFO_PATH, renderReleaseInfo, setPackageVersion } from "./stamp"
 
 export const BUMPS = ["auto", "patch", "minor", "major"] as const
 export type Bump = (typeof BUMPS)[number]
@@ -111,7 +111,7 @@ function latestReleaseTag(): string | undefined {
 }
 
 function readPackageVersion(): string {
-    const version = JSON.parse(readFileSync("package.json", "utf-8")).version
+    const version = readVersion()
     parseVersion(version)
     return version
 }
@@ -123,7 +123,7 @@ export function createContext(bump: Bump): ReleaseContext {
     if (!previousTag) throw new Error("No vX.Y.Z release tag is reachable from HEAD")
     if (previousTag !== `v${version}`) {
         throw new Error(
-            `package.json version ${version} does not match the latest tag ${previousTag}. Finish the pending release before preparing another.`,
+            `package.blood version ${version} does not match the latest tag ${previousTag}. Finish the pending release before preparing another.`,
         )
     }
     const commits = parseCommitLog(
@@ -205,31 +205,21 @@ export function prependChangelog(changelog: string, version: string, notes: stri
     return `${CHANGELOG_HEADING}\n## ${version}\n\n${notes}\n\n${rest}`
 }
 
-export function setPackageVersion(packageJson: string, version: string): string {
-    let count = 0
-    const updated = packageJson.replace(/^(\s*"version":\s*")[^"]+(")/m, (_, start, end) => {
-        count += 1
-        return `${start}${version}${end}`
-    })
-    if (count !== 1) throw new Error("Could not find the package.json version field")
-    return updated
-}
-
 export interface NextReleaseFiles {
-    packageJson: string
+    packageBlood: string
     changelog: string
     releaseInfo: string
 }
 
 export function renderNextReleaseFiles(
-    packageJson: string,
+    packageBlood: string,
     changelog: string,
     version: string,
     notes: string,
 ): NextReleaseFiles {
     const nextChangelog = prependChangelog(changelog, version, notes)
     return {
-        packageJson: setPackageVersion(packageJson, version),
+        packageBlood: setPackageVersion(packageBlood, version),
         changelog: nextChangelog,
         releaseInfo: renderReleaseInfo(version, nextChangelog),
     }
@@ -244,13 +234,13 @@ export function applyProposal(proposal: unknown, snapshot: ReleaseContext): Rele
     }
     const accepted = validateProposal(proposal, snapshot)
     const next = renderNextReleaseFiles(
-        readFileSync("package.json", "utf-8"),
+        readFileSync("package.blood", "utf-8"),
         readFileSync("CHANGELOG.md", "utf-8"),
         accepted.version,
         accepted.notes,
     )
     writeFileSync("CHANGELOG.md", next.changelog)
-    writeFileSync("package.json", next.packageJson)
+    writeFileSync("package.blood", next.packageBlood)
     writeFileSync(RELEASE_INFO_PATH, next.releaseInfo)
     return accepted
 }

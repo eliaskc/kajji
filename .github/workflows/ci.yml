@@ -111,17 +111,18 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
       - run: blood check
-      - run: bun run lint
+      - run: blood lint
+      - run: bun run --cwd scripts lint
       - name: Blood tests
         env:
           JJ_USER: kajji-ci
           JJ_EMAIL: kajji-ci@users.noreply.github.com
         run: blood test
       - name: Script tests
-        run: bun test tests/scripts
-      - run: bunx tsc --noEmit
+        run: bun run --cwd scripts test
+      - run: bun run --cwd scripts check
       - run: bun scripts/stamp.ts --check
 
   # ---------------------------------------------------------------------------
@@ -223,7 +224,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd scripts
 
       - name: Build binary
         run: bun run scripts/build.ts --target ${{ matrix.target }}
@@ -338,13 +339,13 @@ jobs:
           cp artifact/bin/kajji kajji
           chmod +x kajji
           ./kajji --version
-          bun install --frozen-lockfile
+          bun install --frozen-lockfile --cwd scripts
 
       - name: End-to-end tests
         env:
           JJ_USER: kajji-ci
           JJ_EMAIL: kajji-ci@users.noreply.github.com
-        run: bun run test:e2e
+        run: bun run --cwd scripts test:e2e
 
   # ---------------------------------------------------------------------------
   # Windows is not released. This job only shows how far the app is from

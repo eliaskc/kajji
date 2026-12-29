@@ -10,20 +10,14 @@
  */
 
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { info } from "./npm/info"
+import { readVersion } from "./stamp"
 
 const root = resolve(import.meta.dir, "..")
 
-interface Pkg {
-    version: string
-    repository?: unknown
-    license?: unknown
-    author?: unknown
-}
-
-const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf-8")) as Pkg
-const version = pkg.version
+const version = readVersion(root)
 
 const allTargets = {
     "darwin-arm64": { os: "darwin", arch: "arm64", blood: "macos-arm64" },
@@ -153,9 +147,9 @@ for (const targetName of targets) {
             bin: {
                 kajji: "./bin/kajji",
             },
-            repository: pkg.repository,
-            license: pkg.license,
-            author: pkg.author,
+            repository: info.repository,
+            license: info.license,
+            author: info.author,
         }
         writeFileSync(join(outdir, "package.json"), JSON.stringify(platformPkg, null, 2))
 

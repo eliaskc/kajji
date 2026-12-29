@@ -20,7 +20,7 @@ A missing config file means defaults. A malformed or invalid config falls back t
 
 - `$schema`: JSON Schema URL for editor autocomplete.
 - `ui.themeMode`: `system`, `dark`, or `light`.
-- `ui.syntaxTheme`: syntax highlighting themes for diffs, with optional `dark` and `light` names (defaults `ayu-dark` and `ayu-light`; names match the TypeScript app).
+- `ui.syntaxTheme`: syntax highlighting themes for diffs, with optional `dark` and `light` names (defaults `ayu-dark` and `ayu-light`).
 - `ui.showFileTree`: show files as a tree (default `true`).
 - `diff.layout`: `auto`, `unified`, or `split`.
 - `diff.autoSwitchWidth`: detail panel width where `auto` switches to split view (default `120`).
@@ -40,7 +40,7 @@ The state file also stores `lastUpdateCheck` for the background update check.
 
 - Visibility: command palette only (`?` / `ctrl+p`), global context, no default key, not shown in the status bar.
 - Behavior:
-  - Creates `~/.config/kajji/config.json` (and its parent folders) when it is missing, with the TypeScript app's default JSONC content:
+  - Creates `~/.config/kajji/config.json` (and its parent folders) when it is missing, with this default JSONC content:
     ```json
     {
     	// JSON Schema for editor autocomplete (ctrl+space)

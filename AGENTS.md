@@ -21,9 +21,8 @@ Project work may be tracked in [GitHub Issues](https://github.com/eliaskc/kajji/
 
 kajji is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language. Everything in `src/` is Blood, including the TUI (`tui` package). `package.blood` pins the compiler.
 
-- `src/`: the app. `tests/e2e/`: terminal workflows that drive the built binary. `tests/scripts/`: tests for the release scripts.
-- `scripts/`: release tooling in TypeScript, run with Bun (`build.ts`, `prepare-release.ts`, `publish.ts`, `update-homebrew-tap.ts`), and development helpers (`shot.ts`, `fixture.sh`, `compare.py`, `bench.ts`). `package.json` holds the released version and the npm wrapper (`bin/kajji`).
-- `ts/`: the TypeScript app that kajji used to be, with its own `AGENTS.md`, tests and tooling. It is the reference for behavior and looks, and is not released. A change to the Blood app does not have to be mirrored there. Stacks exist only there.
+- `src/`: the app. `package.blood` also holds the released version.
+- `scripts/`: everything in TypeScript, run with Bun, with its own `package.json`: release tooling (`build.ts`, `prepare-release.ts`, `publish.ts`, `update-homebrew-tap.ts`), development helpers (`shot.ts`, `fixture.sh`, `compare.py`, `bench.ts`), the npm wrapper (`npm/`) and tests. `scripts/tests/`: tests for the release scripts. `scripts/tests/e2e/`: terminal workflows that drive the built binary. Run `bun install --cwd scripts` once.
 - `site/public/`: kajji.sh (`install.sh`, `schema.json`).
 
 Blood is new: you have not seen it before, so do not guess syntax. Copy the patterns below and the code already in `src/`, and compile often.
@@ -50,7 +49,6 @@ To see the real app, build it and take a text screenshot:
 
 ```sh
 bun scripts/shot.ts --cols 120 --rows 36 type:jj press:Enter wait:500 shot type:v
-bun scripts/shot.ts --ts --cols 120 --rows 36 type:jj press:Enter   # the TypeScript app, to compare
 ```
 
 Without `--cwd` the app opens this repository, which is real work: only look at it, never press keys that run jj commands in it (new, edit, describe, squash, abandon, rebase, undo, bookmark changes, fetch, push). To try those, make a scratch repository and point the app at it:
@@ -62,12 +60,12 @@ bun scripts/shot.ts --cwd THAT_DIR type:n wait:500
 
 The scratch repository has five revisions, bookmarks `main` and `feature/greeting`, a side branch, and a diff with added, changed and deleted files. Do not run `jj` or `git` commands that change this repository yourself either, and do not commit.
 
-Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. `--svg FILE` saves the final screen with its colors (run with `env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor`). A `wait` never returns while an animation is on screen (the start screen, an empty revision, a running command). `bun scripts/bench.ts --ts PATH_TO_TS_KAJJI --cwd REPO` measures startup, memory and CPU against a TypeScript build.
+Steps: `type:TEXT`, `press:KEY` (`Enter`, `Escape`, `Tab`, `Up`, `Down`, `Control+X`), `wait:MS`, `text:TEXT` (wait for text), `shot`. The final screen is always printed. `--svg FILE` saves the final screen with its colors (run with `env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor`). A `wait` never returns while an animation is on screen (the start screen, an empty revision, a running command). `bun scripts/bench.ts --ts PATH_TO_TS_KAJJI --cwd REPO` measures startup, memory and CPU against the last TypeScript release: download the 0.20.1 binary from GitHub.
 
-The end-to-end workflows in `tests/e2e/workflows.test.ts` drive the built binary in a real terminal with Terminal Control. Build first, then run them after a change to a workflow (about 40 seconds). `KAJJI_E2E_TS=1` runs the same workflows against the TypeScript app in `ts/`:
+The end-to-end workflows in `scripts/tests/e2e/workflows.test.ts` drive the built binary in a real terminal with Terminal Control. Build first, then run them after a change to a workflow (about 40 seconds).
 
 ```sh
-blood build -o kajji && bun run test:e2e
+blood build -o kajji && bun run --cwd scripts test:e2e
 ```
 
 `scripts/compare.py` compares two binaries through a pseudo-terminal: key latency, CPU, memory and output. Its header says how. Run it on copies of repositories, with nothing else heavy going on.
@@ -199,7 +197,7 @@ The flow:
 6. Animations redraw on `Msg.Tick`, sent by a ticker thread that only runs while `animation_active(s)` is true. Draw functions take the time from `s.anim_ms`. An idle screen must not tick.
 7. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
 
-Rules that keep the app consistent (this is where we improve on the TypeScript app):
+Rules that keep the app consistent:
 
 - Every list selects, scrolls and shows its scrollbar the same way, through the `kit_*` helpers.
 - Every modal uses `kit_modal`, with the same keys: `enter` confirms, `escape` cancels, `j`/`k` and the arrows move.
