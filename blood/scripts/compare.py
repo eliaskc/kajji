@@ -190,6 +190,12 @@ def once(binary, repo, keys, burst):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def wait_for_quiet(limit):
+    """Holds the next round until the machine has little else to do."""
+    while limit and os.getloadavg()[0] > limit:
+        time.sleep(10)
+
+
 def pct(values, p):
     v = sorted(values)
     return v[min(len(v) - 1, int(len(v) * p))]
@@ -202,6 +208,7 @@ def main():
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--keys", type=int, default=30)
     ap.add_argument("--burst", type=int, default=200)
+    ap.add_argument("--max-load", type=float, default=0, help="wait before each launch until the load average is below this")
     ap.add_argument("--out")
     o = ap.parse_args()
     split = lambda xs: [(x.split("=", 1)[0], os.path.realpath(x.split("=", 1)[1])) for x in xs]
@@ -210,6 +217,7 @@ def main():
         got = {a: [] for a, _ in apps}
         for i in range(o.runs + 1):  # The first round warms the file cache and is not counted.
             for a, binary in (apps if i % 2 else apps[::-1]):
+                wait_for_quiet(o.max_load)
                 r = once(binary, repo, o.keys if i else 3, o.burst if i else 10)
                 if i:
                     got[a].append(r)
