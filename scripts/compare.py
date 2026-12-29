@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compares two builds of kajji from the outside: startup, key latency, CPU, memory and output.
 
-  python3 blood/scripts/compare.py --out results.json --runs 7 \\
-      --app blood=blood/kajji --app ts=PATH_TO_COMPILED_KAJJI --repo NAME=PATH [--repo ...]
+  python3 scripts/compare.py --out results.json --runs 7 \\
+      --app blood=kajji --app ts=PATH_TO_COMPILED_KAJJI --repo NAME=PATH [--repo ...]
 
 Each run is a new process in a 120x36 pseudo-terminal that answers terminal queries, with its own
 home directory: no user config, no update check, no what's-new screen. The apps take turns, so

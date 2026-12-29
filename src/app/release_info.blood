@@ -1,0 +1,5 @@
+/// What this build is: its version. `scripts/stamp.ts` writes this file from `package.json`;
+/// do not edit it by hand.
+namespace kajji
+
+pub const release_version: str = "0.20.1"

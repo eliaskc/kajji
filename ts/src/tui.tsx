@@ -28,7 +28,7 @@ import { attachBenchmark } from "./utils/benchmark"
 import { getChangesSince, parseChangelog } from "./utils/changelog"
 import { getRecentRepos } from "./utils/state"
 
-import changelogContent from "../CHANGELOG.md" with { type: "text" }
+import changelogContent from "../../CHANGELOG.md" with { type: "text" }
 
 _trace("tui.tsx imports done")
 

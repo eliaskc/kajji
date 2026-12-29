@@ -31,8 +31,8 @@ const schema = relaxSchema(raw as JsonSchema)
 schema.allowComments = true
 schema.allowTrailingCommas = true
 const output = JSON.stringify(schema, null, 4)
-const outPath = resolve(import.meta.dir, "../schema.json")
-const siteOutPath = resolve(import.meta.dir, "../site/public/schema.json")
+const outPath = resolve(import.meta.dir, "../../schema.json")
+const siteOutPath = resolve(import.meta.dir, "../../site/public/schema.json")
 writeFileSync(outPath, `${output}\n`)
 writeFileSync(siteOutPath, `${output}\n`)
 // Keep the generated files aligned with the oxfmt config so

@@ -41,3 +41,12 @@ bench-syntax-results.json
 
 # opencode plans (local only)
 .opencode/plans
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/kajji
