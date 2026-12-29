@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.21.0
+
+### breaking
+- kajji is now a native app rewritten in blood, with the same tui workflows, cli, config, and self-update; release binaries need macos 15 or glibc 2.34 (ubuntu 22.04, debian 12, rhel 9) or newer, and 0.20.1 is the last version for older systems ([`02111f7`](../../commit/02111f7), [`92e8aed`](../../commit/92e8aed), [`a350dea`](../../commit/a350dea), [`b648e89`](../../commit/b648e89))
+- github pr stacking (`KAJJI_ENABLE_STACKING`) is removed ([`a350dea`](../../commit/a350dea))
+- building from source now requires the blood toolchain instead of bun ([`a350dea`](../../commit/a350dea))
+
+### improved
+- build: the installer stops with a clear message on macos older than 15 or glibc older than 2.34 and leaves an existing install in place ([`8515b67`](../../commit/8515b67), [`0ee8979`](../../commit/0ee8979))
+- ux: the config schema includes `keybinds`, so editors can autocomplete key overrides ([`6e57a7c`](../../commit/6e57a7c))
+- ux: pull request numbers are clickable links ([`4cf9105`](../../commit/4cf9105))
+- ux: scrollbars can be dragged with the mouse ([`d50d24d`](../../commit/d50d24d))
+- ux: kajji reloads when the repository changes outside kajji ([`98d50f5`](../../commit/98d50f5))
+- theming: diffs highlight swift, kotlin, yaml, toml, and more languages ([`2a6d1d4`](../../commit/2a6d1d4))
+
+### fixed
+- perf: the log loads in pages, remote bookmarks load on demand, and a revision header and its diff load with one jj command ([`924d8ac`](../../commit/924d8ac), [`a330444`](../../commit/a330444))
+
 ## 0.20.1
 
 ### fixed
