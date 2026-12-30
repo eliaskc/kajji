@@ -74,6 +74,7 @@ priv fn worker_run_op(
     hooks: config_repo_Effective,
     home: str,
     verify: bool,
+    host: HostInfo,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> Msg needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
@@ -82,7 +83,7 @@ priv fn worker_run_op(
             let _ = inbox.send(Msg.HookSkipped { message: "pre-hooks for ${hooks_operation_id(op)} skipped (--no-verify)" })
             let _ = waker.wake()
         }
-    } else if hooks_run_for_op(hooks, args, repo, home, inbox, waker) is false {
+    } else if hooks_run_for_op(hooks, args, repo, home, host.env, inbox, waker) is false {
         return Msg.HookFailed { command: command.clone(), message: "jj new skipped because pre-hook failed" }
     }
     let failed = "kajji: could not run jj. Is it installed?"
@@ -129,7 +130,7 @@ priv fn worker_run_op(
 priv fn worker(repo: str, host: HostInfo, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
         let msg = if req is Req.Op { command, args, hooks, home, verify } {
-            worker_run_op(repo, command, args, hooks, home, verify, inbox, waker)
+            worker_run_op(repo, command, args, hooks, home, verify, host, inbox, waker)
         } else {
             worker_serve(repo, host, move req)
         }

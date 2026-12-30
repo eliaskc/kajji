@@ -63,21 +63,50 @@ pub fn hooks_git_invocation(path: str, cwd: str) -> hooks_Invocation {
     }
 }
 
-/// The program and arguments to spawn for `inv`. A configured hook with environment overrides
-/// goes through `env KEY=VALUE...`, which keeps the inherited environment and applies the
-/// overrides on top, like the TypeScript app's `{ ...process.env, ...env }`.
-pub fn hooks_spawn_argv(inv: hooks_Invocation) -> (str, Vec<str>) {
-    let args: Vec<str> = []
-    if inv.env.len() == 0 {
-        for a in inv.args { args.push(a.clone()) }
-        return (inv.program.clone(), args)
+/// Where Git's own shell may be on Windows, best first. It is rarely on `PATH`. `git --exec-path`
+/// prints a folder inside Git's, such as `C:/Program Files/Git/mingw64/libexec/git-core`, and the
+/// layout around it differs between versions, so every folder above it counts, except
+/// the drive itself, where anyone may put files.
+pub fn hooks_windows_shells(exec_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let dir = files_parent_path(host_slashes(exec_path.trim()))
+    while dir.contains("/") {
+        for name in ["bin/sh.exe", "bin/bash.exe", "usr/bin/sh.exe"] { out.push("${dir}/${name}") }
+        dir = files_parent_path(dir)
     }
-    for e in inv.env {
-        args.push("${e.name}=${e.value}")
+    out
+}
+
+/// The shell that runs hooks.
+priv fn hooks_shell() -> str needs { std.sys.Process, std.sys.Fs } {
+    if !host_windows() { return "sh" }
+    let cmd = std.sys.command("git")
+    cmd.args = ["--exec-path"]
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch { std.sys.IoError { .. } => return "sh" }
+    for path in hooks_windows_shells(std.text.from_utf8_lossy(out.stdout)) {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
     }
-    args.push(inv.program.clone())
-    for a in inv.args { args.push(a.clone()) }
-    ("env", args)
+    "sh"
+}
+
+/// The command to spawn for `inv`, with the hook's variables on top of `env`. Windows can't start
+/// a script by itself, so there `shell` runs Git's hook files too.
+pub fn hooks_spawn_command(inv: hooks_Invocation, env: Vec<str>, shell: str, windows: bool) -> std.sys.Command {
+    let cmd = std.sys.command(inv.program)
+    cmd.args = inv.args.clone()
+    if inv.program == "sh" {
+        cmd.program = shell.clone()
+    } else if windows {
+        cmd.program = shell.clone()
+        cmd.args = ["-c", "\"$$0\"", inv.program.clone()]
+    }
+    if inv.env.len() > 0 {
+        let extra: Vec<str> = []
+        for e in inv.env { extra.push("${e.name}=${e.value}") }
+        cmd.env = .Some(host_env_with(env, extra))
+    }
+    cmd.cwd = inv.cwd.clone()
+    cmd
 }
 
 /// The Git hooks directory from `gitHooksPath` (`false` disables discovery), or from the
@@ -117,7 +146,7 @@ priv fn hooks_git_hooks_path_from_git_config(
 /// The `pre-commit` path inside a Git hooks directory, whether or not it exists.
 pub fn hooks_pre_commit_path(hooks_path: Option<str>) -> Option<str> {
     match hooks_path {
-        .Some(dir) => .Some(std.path.join(dir, "pre-commit")),
+        .Some(dir) => .Some(files_join_path(dir, "pre-commit")),
         .None => .None,
     }
 }
@@ -136,7 +165,8 @@ pub struct hooks_PreCommit {
 pub fn hooks_pre_commit_file(hooks_path: Option<str>, exists: bool, mode: u16) -> hooks_PreCommit {
     if !exists { return hooks_PreCommit {} }
     let .Some(hook_path) = hooks_pre_commit_path(hooks_path) else { return hooks_PreCommit {} }
-    if (mode & 73) == 0 { return hooks_PreCommit { skipped: hook_path } }
+    // Windows has no executable bit.
+    if !host_windows() && (mode & 73) == 0 { return hooks_PreCommit { skipped: hook_path } }
     hooks_PreCommit { path: hook_path }
 }
 
@@ -174,11 +204,11 @@ priv fn hooks_canonical_path(path: str, base: str, home: str) -> str needs { std
         std.sys.IoError { .. } => false,
     }
     if !exists { return resolved }
-    try {
+    host_slashes(try {
         std.sys.Fs.resolve(resolved)?
     } catch {
         std.sys.IoError { .. } => resolved,
-    }
+    })
 }
 
 priv fn hooks_git_config_value(repo: str) -> Option<str> needs { std.sys.Process } {
@@ -262,6 +292,7 @@ pub fn hooks_run_for_op(
     args: Vec<str>,
     repo: str,
     home: str,
+    env: Vec<str>,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> bool needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
@@ -270,25 +301,25 @@ pub fn hooks_run_for_op(
         if inbox.send(Msg.HookSkipped { message: message.clone() }).is_err() { return false }
         let _ = waker.wake()
     }
+    if plan.invocations.len() == 0 { return true }
+    let shell = hooks_shell()
     for inv in plan.invocations {
-        if !hooks_run_one(inv, repo, inbox, waker) { return false }
+        if !hooks_run_one(inv, env, shell, inbox, waker) { return false }
     }
     true
 }
 
 priv fn hooks_run_one(
     inv: hooks_Invocation,
-    repo: str,
+    env: Vec<str>,
+    shell: str,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> bool needs { std.sys.Process, terminal.TermWakeSys } {
     let display = inv.command.clone()
     let _ = inbox.send(Msg.HookStart { command: display.clone() })
     let _ = waker.wake()
-    let (program, args) = hooks_spawn_argv(inv)
-    let cmd = std.sys.command(program)
-    cmd.args = args
-    cmd.cwd = repo.clone()
+    let cmd = hooks_spawn_command(inv, env, shell, host_windows())
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = std.sys.StdinMode.Null
     opts.stderr = std.sys.Stream.MergeStdout
@@ -296,7 +327,7 @@ priv fn hooks_run_one(
         std.sys.spawn_io(cmd, opts)?
     } catch {
         std.sys.IoError { .. } => {
-            let failed = "kajji: could not run ${display}"
+            let failed = if host_windows() { "kajji: could not run ${display}. Hooks need the shell that comes with Git for Windows." } else { "kajji: could not run ${display}" }
             let _ = inbox.send(Msg.HookDone { entry: CmdEntry { command: display.clone(), ok: false, output: [text_plain(failed)] } })
             let _ = waker.wake()
             return false
