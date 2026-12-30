@@ -138,8 +138,6 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
         .Ran { tag, ok, stdout, stderr } => {
             if tag.starts_with("github.") {
                 github_ran(mut s, tag, ok, stdout, stderr)
-            } else if tag.starts_with("repos.") {
-                repos_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("bookmark.") {
                 bookmark_extras_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("log.") {
@@ -148,14 +146,17 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
                 start_screen_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("recovery.") {
                 recovery_ran(mut s, tag, ok, stdout, stderr)
-            } else if tag.starts_with("whatsnew.") {
-                whats_new_ran(mut s, tag, ok, stdout, stderr)
             } else if tag.starts_with("hooks.") {
                 hooks_probe_ran(mut s, ok, stdout)
             } else if tag.starts_with("update.") {
                 update_ran(mut s, tag, ok, stdout, stderr)
             }
         }
+        .LocalStateLoaded { wanted, local } => match wanted {
+            .Repos => repos_loaded(mut s, local),
+            .Start => start_screen_loaded(mut s, local),
+            .WhatsNew => whats_new_loaded(mut s, local),
+        },
         .Tick { now_ns } => {
             let action = start_screen_tick_apply(mut s, now_ns)
             update_tick(mut s)

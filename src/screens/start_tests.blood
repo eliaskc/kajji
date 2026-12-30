@@ -194,8 +194,7 @@ test "the listing answer fills the start screen state" {
     let s = screen_test_state()
     s.start.recent = []
     let body = "{\n  \"recentRepos\": [\n    {\"path\": \"/Users/me/proj\", \"lastOpened\": \"1970-01-01T00:00:00Z\"}\n  ]\n}"
-    let stdout = "100\n/Users/me\n/work/dir\n1\n${body}\n"
-    start_screen_ran(mut s, "start.list", true, stdout, "")
+    start_screen_loaded(mut s, LocalState { now_ns: 100_000_000_000i64, home: "/Users/me", dir: "/work/dir", git: true, state: body })
     assert s.start.loaded && s.start.git
     assert s.start.dir == "/work/dir"
     assert s.start.home == "/Users/me"

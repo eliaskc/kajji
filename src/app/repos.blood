@@ -211,33 +211,10 @@ pub fn repos_relative(iso: str, now_ns: i64) -> str {
     std.time.format_date(std.time.utc(t).date)
 }
 
-/// Splits the listing command's stdout: its wall-clock seconds, `$HOME`, and the state file text.
-pub fn repos_unwrap_listing(stdout: str) -> (i64, str, str) {
-    let nl1 = stdout.find("\n") ?? stdout.len()
-    let stamp: view str = stdout[0..nl1]
-    let now_s: i64 = std.num.parse_i64(stamp) ?? 0i64
-    let home = ""
-    let body = ""
-    if nl1 < stdout.len() {
-        let rest: str = {
-            let r: view str = stdout[nl1 + 1..]
-            r.to_owned()
-        }
-        let nl2 = rest.find("\n") ?? rest.len()
-        let h: view str = rest[0..nl2]
-        home = h.to_owned()
-        if nl2 < rest.len() {
-            let b: view str = rest[nl2 + 1..]
-            body = b.to_owned()
-        }
-    }
-    (now_s, home, body)
-}
-
 /// Remembers that `repo` was opened now. On any error it does nothing.
 pub fn repos_record(repo: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if repo.is_empty() { return }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     if home.is_empty() { return }
     let path = repos_state_path(home)
     let exists = try {
@@ -286,15 +263,9 @@ pub fn repos_record(repo: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } 
 }
 
 /// Opens the modal that lists the recent repositories. The worker reads the state file, so the
-/// UI thread needs no filesystem capability; `repos_ran` opens the modal with the answer.
+/// UI thread needs no filesystem capability; `repos_loaded` opens the modal with the answer.
 pub fn repos_open(mut s: State) {
-    let script = "echo \"$$(date +%s)\"; echo \"$$HOME\"; cat \"$$HOME/.local/state/kajji/state.json\""
-    let args: Vec<str> = ["-c", script]
-    s.outbox.push(Req.Run {
-        tag: "repos.list",
-        program: "/bin/sh",
-        args,
-    })
+    s.outbox.push(Req.LocalState { wanted: LocalStateFor.Repos })
 }
 
 /// The user picked `item` in the modal. `item.key` carries the full repository path.
@@ -304,20 +275,15 @@ pub fn repos_submit(mut s: State, item: MenuItem) {
     s.quit = true
 }
 
-/// The answer to a `Req.Run` whose tag starts with "repos.".
-pub fn repos_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
-    if tag != "repos.list" { return }
-    let _ = ok
-    let _ = stderr
-    let (now_s, home, body) = repos_unwrap_listing(stdout)
-    let now_ns: i64 = now_s * 1_000_000_000i64
+/// The answer to `repos_open`.
+pub fn repos_loaded(mut s: State, local: LocalState) {
     let items: Vec<MenuItem> = []
-    for e in repos_parse(body) {
+    for e in repos_parse(local.state) {
         if e.path == s.repo { continue }
         items.push(MenuItem {
             key: e.path.clone(),
-            label: repos_abbrev(e.path, home),
-            detail: repos_relative(e.opened, now_ns),
+            label: repos_abbrev(e.path, local.home),
+            detail: repos_relative(e.opened, local.now_ns),
             code: 0,
         })
     }

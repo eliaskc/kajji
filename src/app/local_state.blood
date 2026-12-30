@@ -1,0 +1,49 @@
+/// kajji's own files as the worker reads them for the UI thread: the state file with the recent
+/// repositories and the last seen version, and a changelog given for testing.
+namespace kajji
+
+/// The part of the app that asked.
+@derive(Copy, Eq, Show)
+pub enum LocalStateFor {
+    /// The recent repositories modal.
+    Repos
+    /// The start screen.
+    Start
+    WhatsNew
+}
+
+pub struct LocalState {
+    now_ns: i64 = 0
+    home: str = ""
+    /// The folder kajji was opened in.
+    dir: str = ""
+    /// Whether that folder has a `.git`.
+    git: bool = false
+    /// The text of the state file, "" when there is none.
+    state: str = ""
+    /// The text of `$KAJJI_CHANGELOG`, "" when it isn't set.
+    changelog: str = ""
+}
+
+priv fn local_state_text(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+pub fn local_state_read(repo: str, host: HostInfo) -> LocalState needs { std.sys.Fs, std.sys.Clock } {
+    let start = if repo.is_empty() { "." } else { repo.clone() }
+    let dir = try { std.path.resolve(start)? } catch { std.sys.IoError { .. } => repo.clone() }
+    let state = ""
+    if !host.home.is_empty() {
+        state = local_state_text(repos_state_path(host.home))
+        if state.is_empty() { state = local_state_text(repos_legacy_state_path(host.home)) }
+    }
+    LocalState {
+        now_ns: std.time.wall_ns(),
+        home: host.home.clone(),
+        dir: host_slashes(dir),
+        git: std.sys.Fs.exists("${dir}/.git") ?? false,
+        state,
+        changelog: local_state_text(host.changelog),
+    }
+}
