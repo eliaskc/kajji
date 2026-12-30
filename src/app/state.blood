@@ -262,11 +262,9 @@ pub struct State {
     /// A `jj` command that needs the terminal for itself (`jj split`, `jj resolve`). When set
     /// together with `quit`, the screen is handed to it and kajji comes back when it ends.
     interactive: Vec<str> = []
-    /// The program `interactive` runs; "" means `jj`.
-    interactive_program: str = ""
-    /// What the command log and status notice call that interactive command.
-    interactive_command: str = ""
-    /// The editor command from `$VISUAL` / `$EDITOR` / "vi", read once at startup.
+    /// An editor to hand the screen to, the same way.
+    editor_run: Option<FilesEditorRun> = .None
+    /// The user's editor command (`files_editor_from_env`), read once at startup.
     editor: str = "vi"
     /// True while `open config` is handing the screen to the editor: `main` creates the default
     /// config file if needed before the editor starts and reloads the config when it exits.
@@ -628,17 +626,14 @@ pub enum Req {
 
 /// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.
 pub fn State.run_interactive(mut s: State, move args: Vec<str>) {
-    s.interactive_program = ""
-    s.interactive_command = ""
     s.interactive = args
     s.quit = true
 }
 
-/// Leaves the screen to another program with `args`, such as the user's editor.
-pub fn State.run_interactive_program(mut s: State, program: str, move args: Vec<str>, command: str) {
-    s.interactive_program = program.clone()
-    s.interactive_command = command.clone()
-    s.interactive = args
+/// Leaves the screen to the user's editor.
+pub fn State.run_editor(mut s: State, move run: FilesEditorRun) {
+    s.interactive = []
+    s.editor_run = .Some(run)
     s.quit = true
 }
 

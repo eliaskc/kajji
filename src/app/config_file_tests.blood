@@ -165,12 +165,11 @@ test "the palette has open config and running it opens the config file in the ed
     assert s.modal.kind == ModalKind.None
     assert s.config_file_pending
     assert s.quit
-    assert s.interactive_program == "sh"
-    assert s.interactive.len() == 2
-    assert s.interactive[0] == "-lc"
-    let script = s.interactive[1].clone()
-    assert script.contains("exec fake-editor /home/me/.config/kajji/config.json")
-    assert s.interactive_command == "fake-editor /home/me/.config/kajji/config.json"
+    let .Some(run) = s.editor_run.clone() else { assert false; return }
+    assert run.editor == "fake-editor"
+    assert run.working && run.repo.is_empty()
+    assert run.paths == ["/home/me/.config/kajji/config.json"]
+    assert run.display == "fake-editor /home/me/.config/kajji/config.json"
 }
 
 test "open config without HOME sets a notice and does not start an editor" {

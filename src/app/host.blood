@@ -56,3 +56,34 @@ pub fn host_read() -> HostInfo needs { std.sys.Env, std.sys.Process } {
         changelog: std.os.env("KAJJI_CHANGELOG") ?? "",
     }
 }
+
+/// A failed file operation in words.
+pub fn host_io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .NotPermitted => "not permitted",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        .NotEmpty => "folder is not empty",
+        .Other { code } => "system error ${code}",
+        _ => "failed",
+    }
+}
+
+/// Makes a new empty folder for temporary files, or `.None` when that fails.
+pub fn host_make_temp(temp: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(temp)
+    for n in 0..64u64 {
+        let path = "${temp}/${name}-${pid}-${nonce % 1_000_000_000 + n}"
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { false } else { return .None },
+        }
+        if made { return .Some(path) }
+    }
+    .None
+}

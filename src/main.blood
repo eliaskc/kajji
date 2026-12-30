@@ -19,31 +19,9 @@ priv fn base_name(path: str) -> str {
     path.clone()
 }
 
-/// Runs `program` (default `jj` when empty) with `args` on the terminal itself, for commands
-/// that talk to the user.
-priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -> CmdEntry needs { std.sys.Process } {
-    let use_jj = program.is_empty() || program == "jj"
-    let command = if !display.is_empty() {
-        display.clone()
-    } else if use_jj {
-        let cmd = "jj"
-        for a in args {
-            cmd.push(" ")
-            cmd.push(display_arg(a))
-        }
-        cmd
-    } else {
-        let cmd = program.clone()
-        for a in args {
-            cmd.push(" ")
-            cmd.push(display_arg(a))
-        }
-        cmd
-    }
-    let words: Vec<str> = if use_jj { ["jj", "-R", repo.clone()] } else { [program.clone()] }
-    for a in args {
-        words.push(a.clone())
-    }
+/// Runs a program on the terminal itself and waits for it. `raw` is its command line on Windows
+/// when it needs one of its own.
+pub fn run_inherit(words: Vec<str>, raw: Option<str>, cwd: str) -> bool needs { std.sys.Process } {
     let argv: Vec<std.bytes.Bytes> = []
     for w in words {
         let one = std.bytes.Bytes.with_capacity(w.len())
@@ -57,15 +35,27 @@ priv fn run_on_terminal(repo: str, program: str, args: Vec<str>, display: str) -
         own_group: false,
         reset_sigpipe: false,
     }
-    let ok = try {
-        let raw = std.sys.RawCommand.new(move argv)
-        raw.in_dir(repo)
-        let exit = std.sys.run_raw_inherit(raw, opts)?
+    try {
+        let cmd = std.sys.RawCommand.new(move argv)
+        cmd.raw_win_args = raw.clone()
+        cmd.in_dir(cwd)
+        let exit = std.sys.run_raw_inherit(cmd, opts)?
         if exit is std.sys.Exit.Code { code } { code == 0 } else { false }
     } catch {
         std.sys.IoError { .. } => false
     }
-    CmdEntry { command, ok, output: [] }
+}
+
+/// Runs `jj` on the terminal, for commands that talk to the user.
+priv fn run_jj_on_terminal(repo: str, args: Vec<str>) -> CmdEntry needs { std.sys.Process } {
+    let command = "jj"
+    let words: Vec<str> = ["jj", "-R", repo.clone()]
+    for a in args {
+        command.push(" ")
+        command.push(display_arg(a))
+        words.push(a.clone())
+    }
+    CmdEntry { command, ok: run_inherit(words, .None, repo), output: [] }
 }
 
 pub fn main() -> u8 {
@@ -194,10 +184,9 @@ pub fn main() -> u8 {
                 }
                 continue
             }
-            if status != 0 || state.interactive.len() == 0 { break }
+            if status != 0 || (state.interactive.len() == 0 && state.editor_run is .None) { break }
             // The screen is back to normal here: give it to the program, then come back and reload.
-            let program = std.mem.take(mut state.interactive_program)
-            let display = std.mem.take(mut state.interactive_command)
+            let editor = std.mem.take(mut state.editor_run)
             let args = std.mem.take(mut state.interactive)
             let editing_config = state.config_file_pending
             state.config_file_pending = false
@@ -205,7 +194,10 @@ pub fn main() -> u8 {
             if editing_config && !config_file_ensure_default(state.start.home) {
                 config_notice = "config: could not create ${config_file_path_in(state.start.home)}"
             }
-            let entry = run_on_terminal(repo, program, args, display)
+            let entry = match move editor {
+                .Some(run) => files_run_editor(run, host.temp),
+                .None => run_jj_on_terminal(repo, args),
+            }
             state.quit = false
             state.outbox.clear()
             let reload_notice = config_notice.clone()
