@@ -2,7 +2,7 @@
 namespace kajji
 
 /// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
-priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
+priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     match move req {
         .Log { gen, revset, limit } => {
             // One revision past the limit tells whether there are more.
@@ -56,6 +56,7 @@ priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { st
             let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
             Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
         }
+        .LocalState { wanted } => Msg.LocalStateLoaded { wanted, local: local_state_read(repo, host) },
         .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
         // Served by `worker_run_op`, which needs the inbox to report output as it comes.
         .Op { command, .. } => Msg.OpDone { entry: CmdEntry { command, ok: false, output: [] } },
@@ -124,7 +125,7 @@ priv fn worker_run_op(
     Msg.OpDone { entry: CmdEntry { command: command.clone(), ok, output: ansi_parse_lines(all) } }
 }
 
-priv fn worker(repo: str, host: HostInfo, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn worker(repo: str, host: HostInfo, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
         let msg = if req is Req.Op { command, args, hooks, home, verify } {
             worker_run_op(repo, command, args, hooks, home, verify, inbox, waker)

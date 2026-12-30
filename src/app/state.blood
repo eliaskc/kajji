@@ -575,6 +575,8 @@ pub enum Msg {
     HookSkipped { message: str }
     /// The answer to `Req.Run`.
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
+    /// The answer to `Req.LocalState`.
+    LocalStateLoaded { wanted: LocalStateFor, local: LocalState }
     /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
     Tick { now_ns: u64 }
     /// The watcher saw files change (see `app/auto_refresh.blood`).
@@ -620,6 +622,8 @@ pub enum Req {
     /// Run any program in the repository and answer with `Msg.Ran` carrying the same `tag`.
     /// The tag's prefix up to the first "." names the module that gets the answer.
     Run { tag: str, program: str, args: Vec<str> }
+    /// Read kajji's own files. Answers `Msg.LocalStateLoaded` for the same part of the app.
+    LocalState { wanted: LocalStateFor }
 }
 
 /// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.

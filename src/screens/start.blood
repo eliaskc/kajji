@@ -197,48 +197,27 @@ pub fn start_screen_draw(s: State, mut v: tui.View<Msg>) {
 /// Asks the worker for the recent repositories, home directory, current directory and whether
 /// this directory is a git repository. The UI thread needs no filesystem capability.
 pub fn start_screen_request(mut s: State) {
-    let script = "printf '%s\\n' \"$$(date +%s)\"; printf '%s\\n' \"$$HOME\"; pwd; if [ -d .git ] || [ -f .git ]; then echo 1; else echo 0; fi; cat \"$$HOME/.local/state/kajji/state.json\" 2>/dev/null"
-    let args: Vec<str> = ["-c", script]
-    s.outbox.push(Req.Run { tag: "start.list", program: "/bin/sh", args })
+    s.outbox.push(Req.LocalState { wanted: LocalStateFor.Start })
 }
 
-/// Splits the listing script's output into its clock seconds, `$HOME`, directory, git flag and
-/// the state file text.
-pub fn start_screen_unwrap(stdout: str) -> (i64, str, str, bool, str) {
-    let lines = stdout.lines()
-    if lines.len() < 4 {
-        return (0i64, "", "", false, "")
+/// The answer to `start_screen_request`.
+pub fn start_screen_loaded(mut s: State, local: LocalState) {
+    s.start.now_ns = local.now_ns
+    if !local.home.is_empty() { s.start.home = local.home.clone() }
+    if !local.dir.is_empty() {
+        s.start.dir = local.dir.clone()
+        if s.repo.is_empty() { s.repo = local.dir.clone() }
     }
-    let now_s = std.num.parse_i64(lines[0].trim()) ?? 0i64
-    let home = lines[1].clone()
-    let dir = lines[2].clone()
-    let git = lines[3].trim() == "1"
-    let body = ""
-    for i in 4..lines.len() {
-        if i > 4 { body.push("\n") }
-        body.push(lines[i])
-    }
-    (now_s, home, dir, git, body)
+    s.start.git = local.git
+    s.start.recent = repos_parse(local.state)
+    if s.start.sel > s.start.recent.len() { s.start.sel = s.start.recent.len() }
+    s.start.git_sel = 0
+    s.start.loaded = true
 }
 
 /// The answer to a `Req.Run` whose tag starts with "start.".
 pub fn start_screen_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
-    if tag == "start.list" {
-        let (now_s, home, dir, git, body) = start_screen_unwrap(stdout)
-        let _ = ok
-        s.start.now_ns = now_s * 1_000_000_000i64
-        if !home.is_empty() { s.start.home = home }
-        if !dir.is_empty() {
-            s.start.dir = dir.clone()
-            if s.repo.is_empty() { s.repo = dir }
-        }
-        s.start.git = git
-        s.start.recent = repos_parse(body)
-        if s.start.sel > s.start.recent.len() { s.start.sel = s.start.recent.len() }
-        s.start.git_sel = 0
-        s.start.loaded = true
-        return
-    }
+    let _ = stdout
     if tag == "start.init" {
         if ok {
             let target = if !s.start.dir.is_empty() {

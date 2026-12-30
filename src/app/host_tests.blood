@@ -1,0 +1,19 @@
+namespace kajji
+
+test "the worker reads the state file, or the old one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
+        std.test.with_temp_dir("kajji-state") { base =>
+            let home = host_slashes(base)
+            let host = HostInfo { home: home.clone() }
+            assert local_state_read(home, host).state.is_empty()
+            std.sys.Fs.make_dir_all("${home}/.config/kajji")?
+            std.sys.write_text(repos_legacy_state_path(home), "old")?
+            assert local_state_read(home, host).state == "old"
+            std.sys.Fs.make_dir_all(repos_state_dir(home))?
+            std.sys.write_text(repos_state_path(home), "new")?
+            let local = local_state_read(home, host)
+            assert local.state == "new"
+            assert local.home == home && !local.git && local.now_ns > 0
+        }?
+    }
+}
