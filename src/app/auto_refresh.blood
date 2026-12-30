@@ -22,9 +22,9 @@ pub fn auto_refresh_op_heads(repo: str) -> str needs { std.sys.Fs } {
 
 /// `auto_refresh_op_heads` for a workspace whose `.jj/repo` file holds `target`.
 pub fn auto_refresh_store_path(repo: str, target: str) -> str {
-    let t = target.trim()
+    let t = host_slashes(target.trim())
     if t.is_empty() { return "" }
-    if t.starts_with("/") { return "${t}/op_heads" }
+    if std.path.is_abs(t) { return "${t}/op_heads" }
     "${repo}/.jj/${t}/op_heads"
 }
 
@@ -61,7 +61,7 @@ pub fn auto_refresh_loop(
         let changed = w.take_overflow(mut over) > 0
         over.clear()
         for e in batch {
-            if auto_refresh_relevant(e.path) { changed = true }
+            if auto_refresh_relevant(host_slashes(e.path)) { changed = true }
         }
         batch.clear()
         if changed {

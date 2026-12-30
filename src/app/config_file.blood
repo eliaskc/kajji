@@ -17,7 +17,7 @@ pub fn config_file_path_in(home: str) -> str {
 
 /// The config file path, from `$HOME`. "" when HOME is unset.
 pub fn config_file_path() -> str needs { std.sys.Env } {
-    config_file_path_in(std.os.env("HOME") ?? "")
+    config_file_path_in(host_home())
 }
 
 /// Creates `path` with `content` unless something already exists there, creating its parent

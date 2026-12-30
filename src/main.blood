@@ -74,14 +74,15 @@ pub fn main() -> u8 {
         if cli_wants(args.clone()) {
             return cli_main(args)
         }
-        let dir = if args.len() > 0 { args[0].clone() } else { "" }
-        let process_cwd = std.path.resolve(".") ?? "."
+        let dir = if args.len() > 0 { host_slashes(args[0]) } else { "" }
+        let host = host_read()
+        let process_cwd = host_slashes(std.path.resolve(".") ?? ".")
         let root = jj_root(dir)
         let repo = if root.ok { root.stdout.clone() } else { dir.clone() }
         let cfg = config_load()
         let state = State.new(repo.clone(), base_name(repo))
         state.editor = files_editor_from_env()
-        state.start.home = std.os.env("HOME") ?? ""
+        state.start.home = host.home.clone()
         state.config_cwd = process_cwd.clone()
         config_apply(mut state, cfg)
         let inspect = recovery_inspect_dir(dir, root.ok, if root.ok { root.stdout.clone() } else { "" })
@@ -116,13 +117,12 @@ pub fn main() -> u8 {
             let watch_stop = std.sync.Channel.new<u8>(1)
             defer std.sync.Channel.release(watch_stop)
             let waker = wake.waker()
-            let home = state.start.home.clone()
             let watched = if state.screen != AppScreen.Main { "" } else { repo.clone() }
             scope {
                 // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
-                let task = fork { worker(repo, home, reqs, inbox, waker) }
-                let task2 = fork { worker(repo, home, reqs, inbox, waker) }
-                let task3 = fork { worker(repo, home, reqs, inbox, waker) }
+                let task = fork { worker(repo, host, reqs, inbox, waker) }
+                let task2 = fork { worker(repo, host, reqs, inbox, waker) }
+                let task3 = fork { worker(repo, host, reqs, inbox, waker) }
                 let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
                 let watch_task = fork { auto_refresh_loop(watched, watch_stop, inbox, waker) }
                 state.repo_checking = false
@@ -172,7 +172,7 @@ pub fn main() -> u8 {
                     repo = next.stdout.clone()
                     state = State.new(repo.clone(), base_name(repo))
                     state.editor = files_editor_from_env()
-                    state.start.home = std.os.env("HOME") ?? ""
+                    state.start.home = host.home.clone()
                     state.config_cwd = process_cwd.clone()
                     config_apply(mut state, cfg)
                     let next_inspect = recovery_inspect_dir("", true, next.stdout)

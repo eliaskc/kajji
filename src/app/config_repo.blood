@@ -76,19 +76,25 @@ pub fn config_repo_expand_home(path: str, home: str) -> str {
     path.clone()
 }
 
-/// `path` expanded and resolved against `base` (posix lexical `path.resolve`).
+/// `path` expanded and resolved against `base`, without looking at the disk.
 pub fn config_repo_resolve_path(path: str, base: str, home: str) -> str {
-    let expanded = config_repo_expand_home(path, home)
-    if expanded.starts_with("/") { return std.path.normalize(expanded) }
-    if expanded.is_empty() { return std.path.normalize(base) }
-    if base.is_empty() { return std.path.normalize(expanded) }
-    std.path.normalize(std.path.join(base, expanded))
+    let expanded = config_repo_expand_home(host_slashes(path), home)
+    let full = if expanded.is_empty() {
+        base.clone()
+    } else if base.is_empty() || std.path.is_abs(expanded) {
+        expanded
+    } else {
+        std.path.join(base, expanded)
+    }
+    host_slashes(std.path.normalize(full))
 }
 
-/// Whether `path` is `parent` or under it (`path === parent || path.startsWith(parent + "/")`).
+/// Whether `path` is `parent` or under it. Windows doesn't tell `C:/Work` and `c:/work` apart.
 pub fn config_repo_is_within(path: str, parent: str) -> bool {
-    if path == parent { return true }
-    path.starts_with("${parent}/")
+    let p = if host_windows() { std.text.lower(path) } else { path.clone() }
+    let root = if host_windows() { std.text.lower(parent) } else { parent.clone() }
+    if p == root { return true }
+    p.starts_with(if root.ends_with("/") { root } else { "${root}/" })
 }
 
 /// The repo entry in `repos` that applies to `repo_path`: the longest resolved path that is

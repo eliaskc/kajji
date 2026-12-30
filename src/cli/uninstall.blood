@@ -109,7 +109,7 @@ pub fn cli_lower_ascii(s: str) -> str {
 
 pub fn cli_exec_path() -> Option<str> needs { std.sys.Process } {
     try {
-        .Some(std.sys.Process.self_path()?)
+        .Some(host_slashes(std.sys.Process.self_path()?))
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -556,7 +556,7 @@ pub fn cli_uninstall_main(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys
         dry_run: cli_parsed_flag(parsed, "dry-run"),
         force: cli_parsed_flag(parsed, "force"),
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     let shell_env = std.sys.Env.var("SHELL") ?? ""
     let xdg_env = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     let exec_path = cli_exec_path() ?? ""
