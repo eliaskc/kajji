@@ -92,6 +92,7 @@ pub fn main() -> u8 {
             state.request_start_detail()
             state.request_bookmarks()
             state.request_oplog()
+            github_prs_cache_load(mut state)
             github_prs_start(mut state)
             whats_new_request(mut state)
             hooks_probe_start(mut state)
@@ -136,6 +137,7 @@ pub fn main() -> u8 {
                         send_outbox(mut s, reqs)
                         whats_new_flush(mut s)
                         update_flush(mut s)
+                        github_prs_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
@@ -144,6 +146,7 @@ pub fn main() -> u8 {
                         send_outbox(mut s, reqs)
                         whats_new_flush(mut s)
                         update_flush(mut s)
+                        github_prs_flush(mut s)
                         animation_sync(mut s, std.perf.now_ns(), tick_ctl)
                         action
                     },
@@ -179,6 +182,7 @@ pub fn main() -> u8 {
                         state.request_start_detail()
                         state.request_bookmarks()
                         state.request_oplog()
+                        github_prs_cache_load(mut state)
                         github_prs_start(mut state)
                         whats_new_request(mut state)
                         hooks_probe_start(mut state)

@@ -559,6 +559,38 @@ test "github PR refresh lists the open pull requests when there are many bookmar
     assert github_parse_pr_pages(false, first).len() == 0
 }
 
+test "saved pull requests read back the same and stay until GitHub answers" {
+    let pr = GithubPr {
+        branch: "fix/a\"b", number: 42, url: "https://github.com/acme/repo/pull/42", state: "OPEN",
+        base: "main", updated_at: "2026-01-02T00:00:00Z", created_at: "2026-01-01T00:00:00Z",
+    }
+    let prs: Vec<GithubPr> = [pr.clone(), GithubPr { branch: "feature", number: 7, state: "OPEN" }]
+    assert github_parse_prs(true, github_prs_cache_text(prs)) == prs
+    assert github_parse_prs(true, github_prs_cache_text([])).len() == 0
+
+    // Starting before the bookmarks are there keeps what was loaded.
+    let s = github_test_state()
+    let bookmarks = s.bookmarks.clone()
+    s.bookmarks = []
+    s.github_prs = prs.clone()
+    github_prs_start(mut s)
+    assert s.github_prs == prs
+    s.bookmarks = bookmarks
+    s.github_prs_repo = "acme/repo"
+
+    // A failure keeps the list, and there is nothing to save.
+    github_prs_refresh(mut s)
+    github_ran(mut s, "github.prs.data", false, "", "offline")
+    assert s.github_prs == prs && !s.github_prs_unsaved && !s.github_prs_loading
+
+    // An answer replaces it, also when the last pull request was closed.
+    github_ran(mut s, "github.prs.data", true, github_prs_cache_text([]), "")
+    assert s.github_prs.len() == 0 && s.github_prs_unsaved
+    s.github_prs_unsaved = false
+    github_ran(mut s, "github.prs.data", true, github_prs_cache_text([]), "")
+    assert !s.github_prs_unsaved
+}
+
 test "github PR refresh falls back to gh repo view and fails silently" {
     let s = github_test_state()
     s.github_prs_enabled = true

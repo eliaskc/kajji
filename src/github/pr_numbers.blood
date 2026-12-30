@@ -269,7 +269,7 @@ priv fn github_pr_start_query(mut s: State, heads: Vec<str>) {
 
 /// Fetch the open pull requests for the local bookmarks in the background. Does nothing when
 /// the app has not enabled it (`main` does), while another fetch is in flight, or when there
-/// are no local bookmarks with a target. A failure clears the list without a notice.
+/// are no local bookmarks with a target. A failure keeps the last known list without a notice.
 pub fn github_prs_refresh(mut s: State) {
     if !s.github_prs_enabled || s.github_prs_loading { return }
     let heads = github_prs_heads(s.bookmarks)
@@ -294,7 +294,56 @@ pub fn github_prs_refresh_now(mut s: State) {
 /// Enables the background fetch and starts it when bookmarks are already loaded.
 pub fn github_prs_start(mut s: State) {
     s.github_prs_enabled = true
-    github_prs_refresh(mut s)
+    if s.bookmarks.len() > 0 { github_prs_refresh(mut s) }
+}
+
+/// Takes over a fresh answer from GitHub.
+priv fn github_prs_store(mut s: State, move prs: Vec<GithubPr>) {
+    if s.github_prs != prs { s.github_prs_unsaved = true }
+    s.github_prs = prs
+}
+
+/// The file that keeps the last known pull requests of `repo`, so that their numbers show at
+/// once on the next start.
+pub fn github_prs_cache_path(home: str, repo: str) -> str {
+    "${cli_repo_state_dir(home, repo)}/pull-requests.json"
+}
+
+/// `prs` in the shape of GitHub's own answer, which `github_parse_prs` reads back.
+pub fn github_prs_cache_text(prs: Vec<GithubPr>) -> str {
+    let nodes = ""
+    for pr in prs {
+        if !nodes.is_empty() { nodes.push(",") }
+        nodes.push("{\"number\":${pr.number},\"url\":${github_pr_quote(pr.url)},\"headRefName\":${github_pr_quote(pr.branch)}")
+        nodes.push(",\"baseRefName\":${github_pr_quote(pr.base)},\"state\":\"OPEN\",\"merged\":${pr.merged}")
+        nodes.push(",\"updatedAt\":${github_pr_quote(pr.updated_at)},\"createdAt\":${github_pr_quote(pr.created_at)}}")
+    }
+    "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[${nodes}]}}}}\n"
+}
+
+/// Shows the pull requests saved by an earlier run until GitHub answers. Called by `main`.
+pub fn github_prs_cache_load(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { return }
+    let text: str = try { std.sys.Fs.read_text(github_prs_cache_path(home, s.repo))? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    s.github_prs = github_parse_prs(true, text)
+}
+
+/// Saves the pull requests of the local bookmarks when they changed. Called by `main` after
+/// each update, like `update_flush`.
+pub fn github_prs_flush(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.github_prs_unsaved { return }
+    s.github_prs_unsaved = false
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { return }
+    let kept: Vec<GithubPr> = []
+    for head in github_prs_heads(s.bookmarks) {
+        if github_pr_for_branch(s.github_prs, head) is .Some(pr) { kept.push(pr) }
+    }
+    update_write_text_file(cli_repo_state_dir(home, s.repo), github_prs_cache_path(home, s.repo), github_prs_cache_text(kept))
 }
 
 /// The answer to a `Req.Run` whose tag starts with "github.prs.".
@@ -331,17 +380,16 @@ pub fn github_prs_ran(mut s: State, tag: str, ok: bool, stdout: str) {
             }
         }
         s.github_prs_loading = false
-        s.github_prs = []
         return
     }
     if tag == "github.prs.data" {
         s.github_prs_loading = false
-        s.github_prs = github_parse_prs(ok, stdout)
+        if ok { github_prs_store(mut s, github_parse_prs(ok, stdout)) }
         return
     }
     if tag == "github.prs.list" {
         s.github_prs_loading = false
-        s.github_prs = github_parse_pr_pages(ok, stdout)
+        if ok { github_prs_store(mut s, github_parse_pr_pages(ok, stdout)) }
         return
     }
 }

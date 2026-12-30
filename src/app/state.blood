@@ -442,6 +442,8 @@ pub struct State {
     github_prs_repo: str = ""
     /// True while a background PR fetch is in flight.
     github_prs_loading: bool = false
+    /// True when `github_prs` changed since it was saved (see `github_prs_flush`).
+    github_prs_unsaved: bool = false
     /// True once `main` started the background PR fetch; tests leave it off.
     github_prs_enabled: bool = false
 

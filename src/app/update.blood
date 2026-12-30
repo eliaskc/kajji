@@ -421,7 +421,7 @@ pub fn update_read_state_text() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Writes `text` to `path`, creating `dir` first. Stops quietly when either step fails.
-priv fn update_write_text_file(dir: str, path: str, text: str) needs { std.sys.Fs } {
+pub fn update_write_text_file(dir: str, path: str, text: str) needs { std.sys.Fs } {
     let made = try {
         std.sys.Fs.make_dir_all(dir)?
         true

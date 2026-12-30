@@ -339,8 +339,8 @@ pub fn cli_comments_state_json(state: CliCommentsState) -> CliJson {
     CliJson.Obj { obj: root }
 }
 
-/// The comments file for `repo_root` under `home`, like `getCommentsPath`.
-pub fn cli_comments_path(home: str, repo_root: str) -> str {
+/// The folder under `home` for what kajji remembers about the repository at `repo_root`.
+pub fn cli_repo_state_dir(home: str, repo_root: str) -> str {
     let base = if home.len() > 1 && home.ends_with("/") {
         let cut: view str = home[0..home.len() - 1]
         cut.to_owned()
@@ -350,7 +350,12 @@ pub fn cli_comments_path(home: str, repo_root: str) -> str {
     let hash_input = repo_root.clone()
     let digest = std.crypto.sha256(hash_input)
     let hex = std.enc.hex_32(digest)
-    "${base}/.local/state/kajji/repos/${hex}/comments.json"
+    "${base}/.local/state/kajji/repos/${hex}"
+}
+
+/// The comments file for `repo_root` under `home`, like `getCommentsPath`.
+pub fn cli_comments_path(home: str, repo_root: str) -> str {
+    "${cli_repo_state_dir(home, repo_root)}/comments.json"
 }
 
 pub fn cli_comments_read_from(home: str, repo_root: str) -> CliCommentsState needs { std.sys.Fs } {
