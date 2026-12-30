@@ -1,0 +1,116 @@
+/// What kajji does with the machine around it: its own files, the editor, hooks and broken
+/// repositories. These differ most between Windows and the rest.
+namespace kajji.tests
+
+priv const windows: bool = std.os.target() is .Windows
+
+test "the start screen offers the recent repositories and opens one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        std.sys.Fs.make_dir_all("${f.home}/.local/state/kajji")?
+        std.sys.write_text("${f.home}/.local/state/kajji/state.json",
+            "{\"recentRepos\": [{\"path\": \"${f.repo}\", \"lastOpened\": \"2026-01-01T00:00:00Z\"}]}")?
+        std.sys.Fs.make_dir_all("${f.root}/empty")?
+        launch(f, Launch { dir: "${f.root}/empty", ready: ["Recent repositories", "1. "] }) { mut k =>
+            k.keys("1")
+            k.see(["fixture: UI change", "ui detail marker"])
+            k.eventually("the repository to be remembered") {
+                (std.sys.Fs.read_text("${f.home}/.local/state/kajji/state.json") ?? "").contains("lastSeenVersion")
+            }
+        }?
+    }
+}
+
+test "the start screen makes a repository" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        std.sys.Fs.make_dir_all("${f.root}/empty")?
+        launch(f, Launch { dir: "${f.root}/empty", ready: ["jj git init"] }) { mut k =>
+            k.keys("i")
+            k.see(["1 Revisions"])
+            assert std.sys.Fs.exists("${f.root}/empty/.jj/repo") ?? false
+        }?
+    }
+}
+
+/// An editor that writes down the files it gets and what is in them, and returns at once.
+priv fn fake_editor(f: Fixture) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let log = "${f.root}/edited"
+    if windows {
+        // Paths with spaces and a command file, as VS Code has.
+        let script = "${f.root}/my editor.cmd"
+        std.sys.write_text(script, "@echo %~1>>\"${log}\"\r\n@type %1 >>\"${log}\"\r\n")?
+        return "\"${script.replace("/", "\\")}\""
+    }
+    let script = "${f.root}/my editor"
+    std.sys.write_text(script, "#!/bin/sh\nprintf '%s\\n' \"$$1\" >> '${log}'\ncat \"$$1\" >> '${log}'\n")?
+    run(["chmod", "+x", script.clone()], f.root, f.root)
+    "'${script}'"
+}
+
+test "opens a file of the working copy and of an older revision in the editor" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        let editor = fake_editor(f)?
+        launch(f, Launch { dir: f.repo.clone(), env: [("VISUAL", editor)], ready: ["ui detail marker"] }) { mut k =>
+            k.keys("3e")
+            k.eventually("the editor to get ui.txt") {
+                let log = slashes(std.sys.Fs.read_text("${f.root}/edited") ?? "")
+                log.contains("/repo/ui.txt") && log.contains("ui detail marker 29")
+            }
+            k.see(["fixture: UI change", "ui detail marker"])
+            k.keys("1j")
+            k.see_only(["parser.txt"], ["ui.txt"])
+            k.keys("3e")
+            k.eventually("the editor to get a copy of parser.txt") {
+                let log = slashes(std.sys.Fs.read_text("${f.root}/edited") ?? "")
+                log.contains("kajji-revision-") && log.contains("\nparser")
+            }
+            k.see(["fixture: parser change"])
+        }?
+    }
+}
+
+test "a hook runs in the shell with its variables before jj new" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.config("{\"repos\": {\"${f.repo}\": {\"hooks\": {\"jj.new\": {\"pre\": [{\"command\": \"echo hooked-$$MARK > hook.txt\", \"env\": {\"MARK\": \"yes\"}}]}}}}}")?
+        open(f, "ui detail marker") { mut k =>
+            k.keys("n")
+            k.eventually("the hook to run") { (std.sys.Fs.read_text("${f.repo}/hook.txt") ?? "").contains("hooked-yes") }
+            k.eventually("the new revision") { f.description() == "" }
+        }?
+    }
+}
+
+test "repairs a repository with broken metadata" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        let broken = "${f.root}/broken"
+        std.sys.Fs.make_dir_all("${broken}/.jj/repo")?
+        std.sys.write_text("${broken}/mine.txt", "mine\n")?
+        launch(f, Launch { dir: broken.clone(), ready: ["Broken repository metadata"] }) { mut k =>
+            k.keys(enter)
+            k.settle(100)
+            k.keys(enter)
+            k.see(["1 Revisions", "mine.txt"])
+            assert std.sys.Fs.exists("${broken}/.jj/kajji-backups") ?? false
+        }?
+    }
+}
+
+test "structural diffs come from difft where it is installed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let f = fixture()?
+        f.write("a.rs", "fn main() {\n    let x = add(1, 2);\n    show(x);\n}\n")
+        f.jj(["new", "-m", "fixture: UI change"])
+        f.write("a.rs", "fn main() {\n    let x = add(1, 2);\n    if x > 0 {\n        show(x);\n    }\n}\n")
+        f.config("{ \"diff\": { \"engine\": \"structural\" } }")?
+        launch(f, Launch { dir: f.repo.clone(), ready: ["a.rs", "if x > 0"] }) { mut k =>
+            k.settle(500)
+            // Only the indentation of this line changed, which counts for a textual diff alone.
+            let structural = std.sys.which("difft", .BinaryOnly) is .Some(_)
+            assert k.text().split("show(x);").len() == if structural { 2 } else { 3 }
+        }?
+    }
+}
