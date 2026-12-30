@@ -157,6 +157,7 @@ pub fn app_update(mut s: State, move msg: Msg) -> tui.Action {
             .Start => start_screen_loaded(mut s, local),
             .WhatsNew => whats_new_loaded(mut s, local),
         },
+        .Repaired { result } => recovery_repaired(mut s, result),
         .Tick { now_ns } => {
             let action = start_screen_tick_apply(mut s, now_ns)
             update_tick(mut s)
