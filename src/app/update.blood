@@ -408,7 +408,7 @@ priv fn update_read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// The shared state file's text: the current location, or the legacy one when migrating.
 pub fn update_read_state_text() -> str needs { std.sys.Fs, std.sys.Env } {
-    let home = std.os.env("HOME") ?? ""
+    let home = host_home()
     if home.is_empty() { return "" }
     match update_read_text_file(repos_state_path(home)) {
         .Some(t) => return t,
@@ -442,7 +442,7 @@ pub fn update_write_text_file(dir: str, path: str, text: str) needs { std.sys.Fs
 pub fn update_flush(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.update_save_check { return }
     s.update_save_check = false
-    let home = std.os.env("HOME") ?? ""
+    let home = host_home()
     if home.is_empty() { return }
     let path = repos_state_path(home)
     let existing = match update_read_text_file(path) {
@@ -465,7 +465,7 @@ pub fn update_self_path() -> str needs { std.sys.Process } {
         std.sys.IoError { .. } => .None,
     }
     match got {
-        .Some(path) => path,
+        .Some(path) => host_slashes(path),
         .None => "",
     }
 }

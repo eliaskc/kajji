@@ -1,0 +1,58 @@
+/// The machine kajji runs on: home folder, temporary folder and environment, and the few places
+/// where Windows differs from macOS and Linux.
+///
+/// Inside kajji every path is written with `/`, on Windows too: Windows accepts it, and the rest
+/// of the code can then treat paths alike. Paths that come from outside go through
+/// `host_slashes` first.
+namespace kajji
+
+/// What the worker threads need to know. `main` reads it once, because the environment can't be
+/// read from another thread.
+pub struct HostInfo {
+    home: str = ""
+    /// The folder for temporary files.
+    temp: str = ""
+    /// The environment as `KEY=VALUE` lines.
+    env: Vec<str> = []
+    /// The path of the running kajji.
+    exe: str = ""
+    /// `$KAJJI_CHANGELOG`: a changelog to show instead of the built-in one.
+    changelog: str = ""
+}
+
+pub fn host_windows() -> bool {
+    std.os.target() is .Windows
+}
+
+/// `path` written with `/`. Only Windows separates folders with `\`: elsewhere it is an ordinary
+/// character in a file name.
+pub fn host_slashes(path: str) -> str {
+    if host_windows() { path.replace("\\", "/") } else { path.clone() }
+}
+
+/// `path` the way the system writes it, for handing to other programs.
+pub fn host_native_path(path: str) -> str {
+    if host_windows() { path.replace("/", "\\") } else { path.clone() }
+}
+
+/// The user's home folder: `$HOME`, or `%USERPROFILE%` on Windows, which rarely sets `HOME`.
+/// "" when neither is set.
+pub fn host_home() -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() && host_windows() { home = std.os.env("USERPROFILE") ?? "" }
+    host_slashes(home)
+}
+
+pub fn host_read() -> HostInfo needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        if !entry.0.is_empty() { env.push("${entry.0}=${entry.1}") }
+    }
+    HostInfo {
+        home: host_home(),
+        temp: host_slashes(std.sys.temp_dir()),
+        env,
+        exe: update_self_path(),
+        changelog: std.os.env("KAJJI_CHANGELOG") ?? "",
+    }
+}
