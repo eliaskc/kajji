@@ -17,7 +17,7 @@ propose ──► prepare-pr: open PR ──► merge PR (release label) ──�
         └─► commit to main (after verify passes) ────────────────────────────────┤
 release action ──────────────────────────────────────────────────────────────────┤
                                                                                  ▼
-            source ──► build (×4 platforms) ──► smoke (×4) ──► publish npm ──► tag vX.Y.Z ──► GH release ──► Homebrew
+            source ──► build (×5 platforms) ──► smoke (×5) ──► publish npm ──► tag vX.Y.Z ──► GH release ──► Homebrew
 ```
 
 ## Jobs
@@ -30,9 +30,9 @@ release action ─────────────────────�
 3. **`verify`**: installs the Blood toolchain pinned in `package.blood` and a pinned `jj`, then runs `blood check`, `blood lint`, `blood test`, the `lint`, `test` and `check` scripts in `scripts/package.json`, and `bun scripts/stamp.ts --check`. For `prepare-and-release` it runs on the base commit at the same time as `propose`, so a failure does not leave a release commit on `main`.
 4. **`commit`** (`prepare-and-release` only): applies the proposal and pushes `release: vX.Y.Z` to `main`. The commit includes `package.blood`, `CHANGELOG.md`, and `src/app/release_info.blood`. The push is not forced, so it fails if `main` moved during the run. Then run the workflow again.
 5. **`source`**: resolves the commit and version, and checks that `CHANGELOG.md` has a section for the version. It fails if the tag already exists at a different commit.
-6. **`build`**: compiles the binary with `bun run scripts/build.ts --target <target>`. Blood only publishes compiler toolchains for macOS arm64, Linux x64, and Linux arm64, so both macOS binaries are built on `macos-26` (`darwin-x64` is cross-compiled) and the Linux binaries are built on `ubuntu-22.04` and `ubuntu-22.04-arm` for older glibc. Clang 16+ is required; Ubuntu 22.04 runners install Clang 16 from apt.llvm.org when needed.
+6. **`build`**: compiles the binary with `bun run scripts/build.ts --target <target>`. Blood only publishes compiler toolchains for macOS arm64, Linux x64, Linux arm64, and Windows x64, so both macOS binaries are built on `macos-26` (`darwin-x64` is cross-compiled) and the Linux binaries are built on `ubuntu-22.04` and `ubuntu-22.04-arm` for older glibc. `windows-x64` is built on `windows-latest` with Microsoft's runtime linked in, so `kajji.exe` needs no Visual C++ package. Clang 16+ is required; Ubuntu 22.04 runners install Clang 16 from apt.llvm.org when needed.
 7. **`smoke`**: downloads each uploaded platform package and runs `kajji --version` on a runner of that architecture, including `macos-26-intel` for the cross-compiled `darwin-x64` binary. The output must contain the release version.
-8. **`publish`**: publishes the 5 npm packages, then tags the commit as `vX.Y.Z`, creates the GitHub release, and updates Homebrew. The tag is created only after npm publish succeeds.
+8. **`publish`**: publishes the 6 npm packages, then tags the commit as `vX.Y.Z`, creates the GitHub release, and updates Homebrew. The tag is created only after npm publish succeeds.
 
 ## Recovery
 
@@ -42,7 +42,7 @@ A version that reached npm cannot be published again. To fix a bad release, merg
 
 ## Blood toolchain
 
-The compiler version is pinned by `toolchain: "X.Y.Z"` in [`package.blood`](../package.blood). The workflows read that pin (no second copy in workflow files), cache `~/.blood/toolchains/vX.Y.Z` and `~/.cache/blood`, and install the compiler with Blood's own installer from the matching release tag, which verifies the archive against the release's `SHA256SUMS.txt`. `scripts/build.ts` passes `--release` to `blood build`, maps `darwin-*`/`linux-*` targets to Blood's `macos-*`/`linux-*` names, and refuses to build targets the host cannot build.
+The compiler version is pinned by `toolchain: "X.Y.Z"` in [`package.blood`](../package.blood). The workflows read that pin (no second copy in workflow files), cache `~/.blood/toolchains/vX.Y.Z` and `~/.cache/blood`, and install the compiler with Blood's own installer from the matching release tag, which verifies the archive against the release's `SHA256SUMS.txt`. `scripts/build.ts` passes `--release` to `blood build`, maps `darwin-*` targets to Blood's `macos-*` names, and refuses to build targets the host cannot build.
 
 `blood check`, `blood test`, and `blood build` need Clang 16+. Ubuntu 22.04 ships Clang 14, so the Linux jobs fall back to the LLVM apt repository when no Clang 16+ is installed. macOS 26 runners have Apple Clang 16+ with Xcode Command Line Tools.
 
@@ -62,12 +62,18 @@ Bun and jj versions are pinned in the workflow `env` block (`BUN_VERSION`, `JJ_V
 
 `prepare-and-release` pushes to `main` with `GITHUB_TOKEN`. If you enable branch protection on `main`, allow GitHub Actions to bypass it, or use `prepare-pr`.
 
-npm publishing uses OIDC trusted publishing instead of a repository secret. Configure GitHub Actions as the trusted publisher for each of `kajji`, `kajji-darwin-arm64`, `kajji-darwin-x64`, `kajji-linux-arm64`, and `kajji-linux-x64` with:
+npm publishing uses OIDC trusted publishing instead of a repository secret. Configure GitHub Actions as the trusted publisher for each of `kajji`, `kajji-darwin-arm64`, `kajji-darwin-x64`, `kajji-linux-arm64`, `kajji-linux-x64`, and `kajji-windows-x64` with:
 
 - Organization or user: `eliaskc`
 - Repository: `kajji`
 - Workflow filename: `release.yml`
 - Allowed action: `npm publish`
+
+A new package must exist on npm before it can have a trusted publisher. Publish a first version by hand, then run:
+
+```bash
+npm trust github kajji-windows-x64 --file release.yml --repo eliaskc/kajji --allow-publish
+```
 
 ## Verify after release
 
@@ -105,6 +111,7 @@ bun scripts/stamp.ts --check
 bun scripts/build.ts
 #   Apple Silicon: dist/kajji-darwin-arm64 and dist/kajji-darwin-x64
 #   Linux:         the host's own target (linux-x64 or linux-arm64)
+#   Windows:       dist/kajji-windows-x64
 #   A single target: bun scripts/build.ts --target darwin-arm64
 
 # 3. For the other targets, assemble dist/kajji-<target> (for example from the
@@ -115,7 +122,7 @@ bun scripts/build.ts
 bun run scripts/publish.ts --skip-build
 ```
 
-The full workflow also updates the GitHub release, tag, and Homebrew tap. `bun run scripts/release.ts <version>` runs the same host build followed by `publish.ts`, so it needs the Linux targets already present in `dist/` when run on a Mac (and the macOS targets when run on Linux).
+The full workflow also updates the GitHub release, tag, and Homebrew tap. `bun run scripts/release.ts <version>` runs the same host build followed by `publish.ts`, so it needs the targets for the other systems already present in `dist/`.
 
 ## Troubleshooting
 
@@ -124,7 +131,7 @@ The full workflow also updates the GitHub release, tag, and Homebrew tap. `bun r
 - **`commit` or `prepare-pr` failed with "Release context changed", or the push was rejected.** `main` moved during the run. Run the workflow again.
 - **`verify` failed on `bun scripts/stamp.ts --check`.** Run `bun scripts/stamp.ts` locally and commit `src/app/release_info.blood`.
 - **`verify` or `build` failed in `blood` with a Clang error.** The runner needs Clang 16+; the workflow installs it on Linux when missing. On a local machine, install Clang 16+ and put it on `PATH`.
-- **`build` failed with "Cannot build ... on ...".** Build macOS targets on an Apple Silicon Mac and Linux targets on the matching Linux architecture, or let CI run the matrix.
+- **`build` failed with "Cannot build ... on ...".** Build macOS targets on an Apple Silicon Mac Linux targets on the matching Linux architecture, and `windows-x64` on Windows, or let CI run the matrix.
 - **Wrong bump or wording after `prepare-and-release`.** Edit the GitHub release notes and `CHANGELOG.md` by hand. Use `prepare-pr` when you want to review first.
-- **`publish` did not run.** It needs `verify`, all four builds, and all four smoke tests to pass. Re-run failed jobs.
+- **`publish` did not run.** It needs `verify`, all five builds, and all five smoke tests to pass. Re-run failed jobs.
 - **Wrapper `kajji` package failed to publish but platform packages succeeded.** `publish.ts` deliberately skips the wrapper if any platform publish failed (so users never get a broken `npm i kajji`). Fix the platform package(s) and re-run.

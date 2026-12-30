@@ -32,6 +32,7 @@ const platforms = [
     { os: "darwin", arch: "x64" },
     { os: "linux", arch: "x64" },
     { os: "linux", arch: "arm64" },
+    { os: "windows", arch: "x64" },
 ]
 
 const failures: string[] = []
@@ -176,7 +177,9 @@ for (const { os, arch } of platforms) {
         await $`tar -czf ../../${archiveName}.tar.gz kajji`.cwd(distDir)
         console.log(`  -> dist/${archiveName}.tar.gz`)
     } else {
-        await $`zip -q ../../${archiveName}.zip kajji`.cwd(distDir)
+        await $`zip -q ../../${archiveName}.zip ${os === "windows" ? "kajji.exe" : "kajji"}`.cwd(
+            distDir,
+        )
         console.log(`  -> dist/${archiveName}.zip`)
     }
 }
