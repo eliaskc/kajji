@@ -81,23 +81,12 @@ test "repos_relative matches the TypeScript labels" {
     assert repos_relative("bad", 0) == ""
 }
 
-test "repos_unwrap_listing splits the clock, home and file body" {
-    let (now_s, home, body) = repos_unwrap_listing("100\n/home/me\n{\"recentRepos\":[]}")
-    assert now_s == 100
-    assert home == "/home/me"
-    assert body == "{\"recentRepos\":[]}"
-    let (_, missing_home, missing_body) = repos_unwrap_listing("100\n/home/me\n")
-    assert missing_home == "/home/me"
-    assert missing_body == ""
-}
-
-test "repos_ran opens the recent choose modal without the current repo" {
+test "repos_loaded opens the recent choose modal without the current repo" {
     let s = test_state()
     let now_s: i64 = 1766496000
     let iso = repos_iso_time(now_s * 1_000_000_000i64)
     let body = "{\n  \"recentRepos\": [\n    {\"path\": \"/Users/me/proj\", \"lastOpened\": \"${iso}\"},\n    {\"path\": \"/tmp/repo\", \"lastOpened\": \"${iso}\"}\n  ]\n}"
-    let stdout = "${now_s}\n/Users/me\n${body}"
-    repos_ran(mut s, "repos.list", true, stdout, "")
+    repos_loaded(mut s, LocalState { now_ns: now_s * 1_000_000_000i64, home: "/Users/me", state: body })
     assert s.modal.kind == ModalKind.Choose
     assert s.modal.purpose == Purpose.RecentRepos
     assert s.modal.title == "Recent repositories"
@@ -110,13 +99,13 @@ test "repos_ran opens the recent choose modal without the current repo" {
     assert s.quit
 }
 
-test "repos_ran shows a notice when nothing recent is left" {
+test "repos_loaded shows a notice when nothing recent is left" {
     let s = test_state()
-    repos_ran(mut s, "repos.list", true, "100\n/Users/me\n{\"recentRepos\":[{\"path\":\"/tmp/repo\",\"lastOpened\":\"1970-01-01T00:00:00Z\"}]}", "")
+    repos_loaded(mut s, LocalState { state: "{\"recentRepos\":[{\"path\":\"/tmp/repo\",\"lastOpened\":\"1970-01-01T00:00:00Z\"}]}" })
     assert s.modal.kind == ModalKind.None
     assert s.notice == "No recent repositories"
     let missing = test_state()
-    repos_ran(mut missing, "repos.list", false, "", "cat: no such file")
+    repos_loaded(mut missing, LocalState {})
     assert missing.modal.kind == ModalKind.None
     assert missing.notice == "No recent repositories"
 }
@@ -126,9 +115,5 @@ test "repos_open asks the worker for the listing" {
     s.outbox.clear()
     repos_open(mut s)
     assert s.outbox.len() == 1
-    if s.outbox[0] is Req.Run { tag, .. } {
-        assert tag == "repos.list"
-    } else {
-        assert false
-    }
+    assert s.outbox[0] is Req.LocalState { wanted: LocalStateFor.Repos }
 }

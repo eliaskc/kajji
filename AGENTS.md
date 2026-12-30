@@ -24,7 +24,7 @@ kajji is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha lan
 - `src/`: the app. `package.blood` also holds the released version.
 - `scripts/`: everything in TypeScript, run with Bun, with its own `package.json`: release tooling (`build.ts`, `prepare-release.ts`, `publish.ts`, `update-homebrew-tap.ts`), development helpers (`shot.ts`, `fixture.sh`, `compare.py`, `bench.ts`), the npm wrapper (`npm/`) and tests. `scripts/tests/`: tests for the release scripts. Run `bun install --cwd scripts` once.
 - `tests/`: a separate Blood package that tests from the outside: terminal workflows against the built app (`workflows_tests.blood`, driver in `terminal.blood`) and the site's `install.sh`. It is separate so that `blood test` in the root needs no built app.
-- `site/public/`: kajji.sh (`install.sh`, `schema.json`).
+- `site/public/`: kajji.sh (`install.sh`, `install.ps1` for Windows, `schema.json`).
 
 Blood is new: you have not seen it before, so do not guess syntax. Copy the patterns below and the code already in `src/`, and compile often.
 
@@ -177,7 +177,7 @@ The sources are in `src/`. Folders are only for finding things: every file is `n
 | Folder | What it holds |
 |---|---|
 | `src/main.blood` | `main`: opens the repository, starts the threads, runs the UI, and restarts it after an interactive command or a repository switch |
-| `src/app/` | The shell. `types` (data: `Text`, `Commit`, `Detail`, …), `state` (`State`, `Msg`, `Req`, `Act`, and the `State.request_*` and `State.run_op` helpers), `app` (`app_draw`, `app_update`, `app_event`), `layout`, `worker`, `commands` (the command table and key matching), `config`, `repos` (recent repositories), `animation` (the ticker), `auto_refresh` |
+| `src/app/` | The shell. `host` (home and temporary folders, the environment, and what differs on Windows), `local_state` (kajji's own files, read by the worker), `types` (data: `Text`, `Commit`, `Detail`, …), `state` (`State`, `Msg`, `Req`, `Act`, and the `State.request_*` and `State.run_op` helpers), `app` (`app_draw`, `app_update`, `app_event`), `layout`, `worker`, `commands` (the command table and key matching), `config`, `repos` (recent repositories), `animation` (the ticker), `auto_refresh` |
 | `src/actions/` | What every action does: `perform` (runs an `Act`, and `op_done`), `open` (opens the modals), `submit` (`modal_submit`), `bookmark_origin` (comparing a bookmark with its remote) |
 | `src/jj/` | Running `jj` and reading what it prints, with its colors (`ansi`) |
 | `src/diff/` | `parse` (git diffs into `DiffFile`s) and `structural` (Difftastic) |
@@ -185,7 +185,7 @@ The sources are in `src/`. Folders are only for finding things: every file is `n
 | `src/ui/` | Shared drawing: `theme` (`Palette`), `kit` (the `kit_*` widgets), `status_bar`, `filter_bar` (the `/` input row), `wave` (the background of the full screens) |
 | `src/panels/` | `log/` (panel 1: revisions, files, oplog), `bookmarks`, `detail/` (panel 3: `rows` decides what the rows are, `header` and `diff` draw them, `scroll` moves), `command_log`, `files_view` (the files layout and the editor), `file_tree` |
 | `src/modals/` | `modal` draws the open one and hands it its keys; one file per kind, and `text` for styled titles |
-| `src/screens/` | Full screens: `start` (outside a repository), `recovery` (broken or stale repository), `whats_new` |
+| `src/screens/` | Full screens: `start` (outside a repository), `recovery` (broken or stale repository), `repair` (replacing broken metadata), `whats_new` |
 | `src/cli/` | The subcommands (`changes`, `comment`, `uninstall`), dispatched at the top of `main` |
 
 The flow:
@@ -194,12 +194,13 @@ The flow:
 2. `perform` offers the act to the focused panel first (`log_act`, `bookmarks_act`, `detail_act`, `command_log_act`). A panel returns `true` when it handled it. Panels handle moving around and changing the view. Everything else (jj commands, opening modals, focus, quit) is handled in `src/actions/`.
 3. Nothing on the UI thread runs `jj`. Code pushes a `Req` to `s.outbox` (use `s.request_log()`, `s.request_detail(false)`, `s.request_refresh()`, `s.run_op(args)`), the worker thread runs it and sends back a `Msg`, and `app_update` stores the result and calls the panel's `*_loaded(mut s)`.
 4. To run a program other than a plain `jj` command, push `Req.Run { tag, program, args }`. The answer is `Msg.Ran` with the same tag, routed by the tag's prefix (`github.`, `repos.`, `bookmark.`, `log.`) to that module's `*_ran` function.
-5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.
+5. A command that needs the terminal (`jj split`) calls `s.run_interactive(args)`, and the editor `s.run_editor(run)`. To open another repository, set `s.switch_repo` and `s.quit`. `main` handles both after the screen closes, then shows the app again.
 6. Animations redraw on `Msg.Tick`, sent by a ticker thread that only runs while `animation_active(s)` is true. Draw functions take the time from `s.anim_ms`. An idle screen must not tick.
 7. A mouse click reaches a widget's `on_click` message (`Msg.PickCommit { index }` and so on), handled in `app_update`. The wheel calls the `*_wheel(mut s, down)` of the panel under the pointer.
 
 Rules that keep the app consistent:
 
+- kajji also runs on Windows. Write paths with `/` everywhere and pass those that come from outside through `host_slashes`. Get the home folder from `host_home()`. Don't start `/bin/sh`, `env`, `cp` or other Unix tools: do it in Blood, on the worker. The exception is what the user wrote for a shell (hooks, the editor setting).
 - Every list selects, scrolls and shows its scrollbar the same way, through the `kit_*` helpers.
 - Every modal uses `kit_modal`, with the same keys: `enter` confirms, `escape` cancels, `j`/`k` and the arrows move.
 - Every command is a row in `commands()`. The status bar and the palette only show what is in the table.

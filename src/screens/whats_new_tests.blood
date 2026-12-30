@@ -214,44 +214,19 @@ test "what's new panel width is 80% capped at 80 columns" {
     assert whats_new_panel_width(1) == 1
 }
 
-test "what's new unwraps the load output markers" {
-    let out = "/home/me\nBEGIN_STATE\n{\n  \"lastSeenVersion\": \"0.20.0\"\n}\nEND_STATE\nBEGIN_CHANGELOG\n# Changelog\n\n## 0.21.0\n### Added\n- One\nEND_CHANGELOG\n"
-    let (home, state, changelog) = whats_new_unwrap(out)
-    assert home == "/home/me"
-    assert state == "{\n  \"lastSeenVersion\": \"0.20.0\"\n}"
-    assert changelog == "# Changelog\n\n## 0.21.0\n### Added\n- One"
-    let (_, empty_state, empty_log) = whats_new_unwrap("/home/me\nBEGIN_STATE\n\nEND_STATE\nBEGIN_CHANGELOG\nEND_CHANGELOG\n")
-    assert empty_state == ""
-    assert empty_log == ""
-}
-
 test "whats_new_request asks the worker to load state and changelog" {
     let s = test_state()
     s.outbox.clear()
     whats_new_request(mut s)
     assert s.outbox.len() == 1
-    if s.outbox[0] is Req.Run { tag, program, args } {
-        assert tag == "whatsnew.load"
-        assert program == "/bin/sh"
-        assert args.len() == 2
-        assert args[0] == "-c"
-        let script = args[1].clone()
-        assert script.contains("BEGIN_STATE") && script.contains("END_STATE")
-        assert script.contains("BEGIN_CHANGELOG") && script.contains("END_CHANGELOG")
-        assert script.contains("\"$$HOME/.local/state/kajji/state.json\"")
-        assert script.contains("KAJJI_CHANGELOG")
-        assert !script.contains("$$$$HOME")
-    } else {
-        assert false
-    }
+    assert s.outbox[0] is Req.LocalState { wanted: LocalStateFor.WhatsNew }
 }
 
-test "whats_new_ran shows the screen for a qualifying update" {
+test "whats_new_loaded shows the screen for a qualifying update" {
     let s = test_state()
     s.version = "0.21.0"
     s.outbox.clear()
-    let stdout = "/home/me\nBEGIN_STATE\n${whats_test_state_text()}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
-    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    whats_new_loaded(mut s, LocalState { home: "/home/me", state: whats_test_state_text(), changelog: whats_test_changelog() })
     assert s.screen == AppScreen.WhatsNew
     assert s.whats.loaded
     assert s.whats.changes.len() == 2
@@ -260,11 +235,10 @@ test "whats_new_ran shows the screen for a qualifying update" {
     assert s.start.home == "/home/me"
 }
 
-test "whats_new_ran marks first runs and keeps the main screen" {
+test "whats_new_loaded marks first runs and keeps the main screen" {
     let s = test_state()
     s.version = "0.21.0"
-    let stdout = "/home/me\nBEGIN_STATE\n{}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
-    whats_new_ran(mut s, "whatsnew.load", true, stdout, "")
+    whats_new_loaded(mut s, LocalState { state: "{}", changelog: whats_test_changelog() })
     assert s.screen == AppScreen.Main
     assert s.whats.save_state
     assert s.whats.changes.len() == 0
@@ -272,8 +246,7 @@ test "whats_new_ran marks first runs and keeps the main screen" {
     let s2 = test_state()
     s2.version = "0.21.0"
     s2.whats.disabled = true
-    let disabled_stdout = "/home/me\nBEGIN_STATE\n${whats_test_state_text()}\nEND_STATE\nBEGIN_CHANGELOG\n${whats_test_changelog()}\nEND_CHANGELOG\n"
-    whats_new_ran(mut s2, "whatsnew.load", true, disabled_stdout, "")
+    whats_new_loaded(mut s2, LocalState { state: whats_test_state_text(), changelog: whats_test_changelog() })
     assert s2.screen == AppScreen.Main
     assert !s2.whats.save_state
 }

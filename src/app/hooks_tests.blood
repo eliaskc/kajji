@@ -21,11 +21,10 @@ test "configured hooks run through sh -lc with environment overrides" {
     assert plain.args[1] == "first"
     assert plain.env.len() == 0
     assert plain.cwd == "/tmp/repository"
-    let (program, args) = hooks_spawn_argv(plain)
-    assert program == "sh"
-    assert args.len() == 2
-    assert args[0] == "-lc"
-    assert args[1] == "first"
+    let run = hooks_spawn_command(plain, ["HOME=/home/u"], "sh", false)
+    assert run.program == "sh"
+    assert run.args == ["-lc", "first"]
+    assert run.env is .None
 
     let env_cmd = config_repo_HookCommand {
         command: "second",
@@ -38,14 +37,10 @@ test "configured hooks run through sh -lc with environment overrides" {
     assert inv.command == "second"
     assert inv.program == "sh"
     assert inv.env.len() == 2
-    let (env_program, env_args) = hooks_spawn_argv(inv)
-    assert env_program == "env"
-    assert env_args.len() == 5
-    assert env_args[0] == "TOKEN=yes"
-    assert env_args[1] == "MODE=test"
-    assert env_args[2] == "sh"
-    assert env_args[3] == "-lc"
-    assert env_args[4] == "second"
+    let run_env = hooks_spawn_command(inv, ["HOME=/home/u", "MODE=old"], "sh", false)
+    assert run_env.args == ["-lc", "second"]
+    let .Some(env) = run_env.env else { assert false; return }
+    assert env == ["HOME=/home/u", "TOKEN=yes", "MODE=test"]
 }
 
 test "a Git hook runs directly by path with no arguments" {
@@ -55,9 +50,21 @@ test "a Git hook runs directly by path with no arguments" {
     assert inv.args.len() == 0
     assert inv.env.len() == 0
     assert inv.cwd == "/repo"
-    let (program, args) = hooks_spawn_argv(inv)
-    assert program == "/repo/.githooks/pre-commit"
-    assert args.len() == 0
+    let run = hooks_spawn_command(inv, [], "sh", false)
+    assert run.program == "/repo/.githooks/pre-commit"
+    assert run.args.len() == 0
+}
+
+test "on Windows the shell from Git runs hooks" {
+    assert hooks_windows_shell("C:/Program Files/Git/mingw64/libexec/git-core\n") == "C:/Program Files/Git/bin/sh.exe"
+    assert hooks_windows_shell("") == "sh"
+    let sh = "C:/Program Files/Git/bin/sh.exe"
+    let configured = hooks_spawn_command(hooks_configured_invocation(config_repo_HookCommand { command: "first", env: [] }, "C:/repo"), [], sh, true)
+    assert configured.program == sh
+    assert configured.args == ["-lc", "first"]
+    let git = hooks_spawn_command(hooks_git_invocation("C:/repo/.githooks/pre-commit", "C:/repo"), [], sh, true)
+    assert git.program == sh
+    assert git.args == ["-c", "\"$$0\"", "C:/repo/.githooks/pre-commit"]
 }
 
 test "gitHooksPath overrides core.hooksPath discovery and false disables it" {
@@ -117,8 +124,13 @@ test "pre-commit is looked up in the hooks directory and must be executable" {
     assert owner_exec.path == "/repo/.githooks/pre-commit"
 
     let not_exec = hooks_pre_commit_file(.Some("/repo/.githooks"), true, 420)
-    assert not_exec.path == ""
-    assert not_exec.skipped == "/repo/.githooks/pre-commit"
+    if host_windows() {
+        // There is no executable bit to look at.
+        assert not_exec.path == "/repo/.githooks/pre-commit"
+    } else {
+        assert not_exec.path == ""
+        assert not_exec.skipped == "/repo/.githooks/pre-commit"
+    }
 
     let no_dir = hooks_pre_commit_file(.None, true, 493)
     assert no_dir.path == ""
@@ -253,12 +265,18 @@ test "a Git pre-commit hook is appended to the plan and a non-executable one is 
 """)
         let eff = config_repo_apply(cfg, base, "/", "/home/u")
         let plan = hooks_build_plan(eff, ["new"], base, base, "/home/u")
-        assert plan.invocations.len() == 1
         assert plan.invocations[0].command == "check"
-        // write_text creates a non-executable file, so the Git hook is skipped with a message.
-        assert plan.skipped.len() == 1
-        assert plan.skipped[0].contains("${base}/.githooks/pre-commit")
-        assert plan.skipped[0].contains("not executable")
+        if host_windows() {
+            // Windows has no executable bit, so the hook runs.
+            assert plan.invocations.len() == 2
+            assert plan.skipped.len() == 0
+        } else {
+            // write_text creates a non-executable file, so the Git hook is skipped with a message.
+            assert plan.invocations.len() == 1
+            assert plan.skipped.len() == 1
+            assert plan.skipped[0].contains("${base}/.githooks/pre-commit")
+            assert plan.skipped[0].contains("not executable")
+        }
 
         let _ = try {
             std.sys.Fs.remove_tree(base)?

@@ -639,24 +639,6 @@ priv fn structural_parent(path: str) -> str {
     }
 }
 
-priv fn structural_make_session() -> Option<str> needs { std.sys.Fs } {
-    let base = "/tmp"
-    let seed = std.sys.Fs.temp_seed(base)
-    let pid = seed.0
-    let nonce = seed.1
-    for n in 0..64u64 {
-        let name = std.os.temp_name(base, "kajji-structural", pid, nonce + n)
-        let made: bool = try {
-            std.sys.Fs.create_dir(name)?
-            true
-        } catch {
-            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { false } else { return .None },
-        }
-        if made { return .Some(name) }
-    }
-    .None
-}
-
 priv fn structural_cleanup(path: str) needs { std.sys.Fs } {
     let _ = try {
         std.sys.Fs.remove_tree(path)?
@@ -676,6 +658,22 @@ priv fn structural_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
     out
 }
 
+/// The hidden command jj runs to hand over the two sides of a diff.
+pub const structural_copy_command: str = "__copy-trees"
+
+/// `kajji __copy-trees LEFT RIGHT SESSION`: copies the folders into `SESSION/left` and
+/// `SESSION/right`.
+pub fn structural_copy_main(args: Vec<str>) -> u8 needs { std.sys.Fs } {
+    if args.len() != 4 { return 2 }
+    try {
+        host_copy_tree(host_slashes(args[1]), "${args[3]}/left")?
+        host_copy_tree(host_slashes(args[2]), "${args[3]}/right")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
 /// Runs the structural pipeline for a revision (or bookmark comparison) and maps the
 /// textual file list onto structural hunks, keeping each file's textual rendering when it
 /// cannot be represented structurally.
@@ -684,21 +682,13 @@ pub fn structural_diff_files(
     rev: str,
     from: str,
     files: Vec<DiffFile>,
+    host: HostInfo,
 ) -> StructuralRun needs { std.sys.Process, std.sys.Fs } {
-    let .Some(session) = structural_make_session() else { return StructuralRun.Failed }
+    let .Some(session) = host_make_temp(host.temp, "kajji-structural") else { return StructuralRun.Failed }
     defer structural_cleanup(session)
 
     let left = "${session}/left"
     let right = "${session}/right"
-    let script_path = "${session}/copy-trees.sh"
-    let script = "#!/bin/sh\ncp -R \"$$1\" \"${left}\"\ncp -R \"$$2\" \"${right}\"\n"
-    let wrote = try {
-        std.sys.write_text(script_path, script)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote { return StructuralRun.Failed }
 
     let target_args: Vec<str> = if from.is_empty() {
         ["-r", rev.clone()]
@@ -709,10 +699,12 @@ pub fn structural_diff_files(
     jj_args.push("diff")
     for a in target_args { jj_args.push(a.clone()) }
     jj_args.push("--ignore-working-copy")
+    // jj hands both sides to a program as folders that it deletes afterwards, so kajji names
+    // itself as that program and copies them (`structural_copy_main`).
     jj_args.push("--config")
-    jj_args.push("merge-tools.kajji-structural.program=\"/bin/sh\"")
+    jj_args.push("merge-tools.kajji-structural.program=${structural_quote(host.exe)}")
     jj_args.push("--config")
-    jj_args.push("merge-tools.kajji-structural.diff-args=[${structural_quote(script_path)}, \"$$left\", \"$$right\"]")
+    jj_args.push("merge-tools.kajji-structural.diff-args=[\"${structural_copy_command}\", \"$$left\", \"$$right\", ${structural_quote(session)}]")
     jj_args.push("--tool")
     jj_args.push("kajji-structural")
 
@@ -758,17 +750,18 @@ pub fn structural_diff_files(
         }
     }
 
-    // Run through `env` so DFT_UNSTABLE=yes is added while the rest of the environment is
-    // inherited; the worker cannot read `std.sys.Env` (it is not shareable across forks).
-    let cmd = std.sys.command("env")
-    cmd.args = ["DFT_UNSTABLE=yes", "difft", "--display", "json", left.clone(), right.clone()]
+    let cmd = std.sys.command("difft")
+    cmd.args = ["--display", "json", left.clone(), right.clone()]
+    cmd.env = .Some(host_env_with(host.env, ["DFT_UNSTABLE=yes"]))
     cmd.cwd = repo.clone()
     let out = try {
         std.sys.run_bytes(cmd, 0)?
     } catch {
-        std.sys.IoError { .. } => return StructuralRun.Failed,
+        std.sys.IoError { kind, .. } => return if kind == std.sys.IoKind.NotFound { StructuralRun.Missing } else { StructuralRun.Failed },
     }
-    if out.spawn is .Some(_) { return StructuralRun.Failed }
+    if out.spawn is .Some(err) {
+        return if err.kind == std.sys.IoKind.NotFound { StructuralRun.Missing } else { StructuralRun.Failed }
+    }
     let exit_code: u8 = if out.status is std.sys.Exit.Code { code } { code } else { 255 }
     if exit_code == 127 { return StructuralRun.Missing }
     if exit_code != 0 { return StructuralRun.Failed }
@@ -783,7 +776,7 @@ pub fn structural_diff_files(
         }
         let found: Option<StructuralFile> = .None
         for r in results {
-            if r.path == file.path { found = .Some(r.clone()) }
+            if host_slashes(r.path) == file.path { found = .Some(r.clone()) }
         }
         let .Some(result) = found else {
             upgraded.push(file.clone())
@@ -827,7 +820,7 @@ pub struct StructuralDetailArgs {
     from: str
 }
 
-priv fn structural_load_detail(args: StructuralDetailArgs, engine: ConfigDiffEngine) -> (Detail, str, bool) needs { std.sys.Process, std.sys.Fs } {
+priv fn structural_load_detail(args: StructuralDetailArgs, engine: ConfigDiffEngine, host: HostInfo) -> (Detail, str, bool) needs { std.sys.Process, std.sys.Fs } {
     let (detail, error) = if args.from.is_empty() {
         jj_load_detail(args.repo, args.rev, args.path)
     } else {
@@ -836,7 +829,7 @@ priv fn structural_load_detail(args: StructuralDetailArgs, engine: ConfigDiffEng
     if !error.is_empty() || engine != ConfigDiffEngine.Structural {
         return (detail, error, false)
     }
-    let outcome = structural_diff_files(args.repo, args.rev, args.from, detail.files)
+    let outcome = structural_diff_files(args.repo, args.rev, args.from, detail.files, host)
     match outcome {
         .Ok { files } => {
             detail.files = files

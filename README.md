@@ -22,6 +22,9 @@ mise use -g github:eliaskc/kajji
 # standalone binary installer, no package manager required
 curl -fsSL https://kajji.sh/install.sh | bash
 
+# Windows, in PowerShell (experimental, for versions after 0.21.0)
+irm https://kajji.sh/install.ps1 | iex
+
 # or via JavaScript package manager
 npm install -g kajji
 bun install -g kajji
@@ -69,7 +72,7 @@ See [AGENTS.md](./AGENTS.md) for details. Up to 0.20.1 kajji was a TypeScript ap
 
 ## Usage
 
-Kajji requires [jj / Jujutsu](https://github.com/martinvonz/jj) on your PATH. Optional tools: `gh` for the GitHub features, `difft` (Difftastic) for structural diffs, and an editor from `$VISUAL`, `$EDITOR`, or `vi` for opening files.
+Kajji requires [jj / Jujutsu](https://github.com/martinvonz/jj) on your PATH. Optional tools: `gh` for the GitHub features, `difft` (Difftastic) for structural diffs, and an editor from `$VISUAL` or `$EDITOR` for opening files (`vi` by default, `notepad` on Windows). On Windows, hooks run in the shell that comes with Git for Windows.
 
 Run `kajji` in any jj repository:
 

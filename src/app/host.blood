@@ -1,0 +1,122 @@
+/// The machine kajji runs on: home folder, temporary folder and environment, and the few places
+/// where Windows differs from macOS and Linux.
+///
+/// Inside kajji every path is written with `/`, on Windows too: Windows accepts it, and the rest
+/// of the code can then treat paths alike. Paths that come from outside go through
+/// `host_slashes` first.
+namespace kajji
+
+/// What the worker threads need to know. `main` reads it once, because the environment can't be
+/// read from another thread.
+pub struct HostInfo {
+    home: str = ""
+    /// The folder for temporary files.
+    temp: str = ""
+    /// The environment as `KEY=VALUE` lines.
+    env: Vec<str> = []
+    /// The path of the running kajji.
+    exe: str = ""
+    /// `$KAJJI_CHANGELOG`: a changelog to show instead of the built-in one.
+    changelog: str = ""
+}
+
+pub fn host_windows() -> bool {
+    std.os.target() is .Windows
+}
+
+/// `path` written with `/`. Only Windows separates folders with `\`: elsewhere it is an ordinary
+/// character in a file name.
+pub fn host_slashes(path: str) -> str {
+    if host_windows() { path.replace("\\", "/") } else { path.clone() }
+}
+
+/// `path` the way the system writes it, for handing to other programs.
+pub fn host_native_path(path: str) -> str {
+    if host_windows() { path.replace("/", "\\") } else { path.clone() }
+}
+
+/// The user's home folder: `$HOME`, or `%USERPROFILE%` on Windows, which rarely sets `HOME`.
+/// "" when neither is set.
+pub fn host_home() -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() && host_windows() { home = std.os.env("USERPROFILE") ?? "" }
+    host_slashes(home)
+}
+
+pub fn host_read() -> HostInfo needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        if !entry.0.is_empty() { env.push("${entry.0}=${entry.1}") }
+    }
+    HostInfo {
+        home: host_home(),
+        temp: host_slashes(std.sys.temp_dir()),
+        env,
+        exe: update_self_path(),
+        changelog: std.os.env("KAJJI_CHANGELOG") ?? "",
+    }
+}
+
+priv fn host_env_name(entry: str) -> str {
+    let eq = entry.find("=") ?? entry.len()
+    let name: view str = entry[0..eq]
+    // Windows treats `Path` and `PATH` as the same variable.
+    if host_windows() { std.text.lower(name.to_owned()) } else { name.to_owned() }
+}
+
+/// The environment `env` with the `KEY=VALUE` lines in `extra` set on top.
+pub fn host_env_with(env: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for e in extra { names.push(host_env_name(e)) }
+    let out: Vec<str> = []
+    for e in env {
+        if !names.contains(host_env_name(e)) { out.push(e.clone()) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+/// A failed file operation in words.
+pub fn host_io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .NotPermitted => "not permitted",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        .NotEmpty => "folder is not empty",
+        .Other { code } => "system error ${code}",
+        _ => "failed",
+    }
+}
+
+/// Makes a new empty folder for temporary files, or `.None` when that fails.
+pub fn host_make_temp(temp: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(temp)
+    for n in 0..64u64 {
+        let path = "${temp}/${name}-${pid}-${nonce % 1_000_000_000 + n}"
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { false } else { return .None },
+        }
+        if made { return .Some(path) }
+    }
+    .None
+}
+
+/// Copies everything in the folder `from` to a new folder `to`. Links are left out.
+pub fn host_copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let src = "${from}/${entry.name}"
+        let dst = "${to}/${entry.name}"
+        match std.sys.Fs.lstat(src)?.kind {
+            .Dir => host_copy_tree(src, dst)?,
+            .File => { let _ = std.sys.Fs.copy_file(src, dst)? },
+            _ => {},
+        }
+    }
+}

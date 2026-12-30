@@ -109,7 +109,7 @@ pub fn cli_lower_ascii(s: str) -> str {
 
 pub fn cli_exec_path() -> Option<str> needs { std.sys.Process } {
     try {
-        .Some(std.sys.Process.self_path()?)
+        .Some(host_slashes(std.sys.Process.self_path()?))
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -319,6 +319,18 @@ priv fn cli_clean_shell_config_file(file: str, bin_dir: str) needs { std.sys.Fs 
     }
 }
 
+/// Takes the folder that `install.ps1` added out of the user's `Path`.
+priv fn cli_clean_windows_path(bin_dir: str) needs { std.sys.Process, std.sys.Stdio } {
+    let dir = host_native_path(bin_dir).replace("'", "''")
+    let script = "$$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); $$old = [string]$$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $$new = ($$old -split ';' | Where-Object { $$_ -and $$_ -ne '${dir}' }) -join ';'; if ($$new -ne $$old) { $$k.SetValue('Path', $$new, $$k.GetValueKind('Path')) }"
+    let result = cli_run_capture("powershell", ["-NoProfile", "-Command", script])
+    if result.code == 0 {
+        cli_outln("Cleaned Path of your Windows account")
+    } else {
+        cli_errln("Could not remove ${host_native_path(bin_dir)} from Path")
+    }
+}
+
 priv fn cli_try_untap_homebrew() needs { std.sys.Process, std.sys.Stdio } {
     let taps = cli_run_capture("brew", ["tap"]).stdout
     let mut_found = for line in cli_split_keep(taps, '\n') {
@@ -389,14 +401,20 @@ priv fn cli_remove_if_empty(dir: str, home: str) needs { std.sys.Fs, std.sys.Std
     }
 }
 
-priv fn cli_remove_standalone_binary(binary_path: str, home: str, native_root: str) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cli_remove_standalone_binary(binary_path: str, home: str, native_root: str, temp: str) needs { std.sys.Fs, std.sys.Stdio } {
     let short = cli_uninstall_shorten(binary_path, home)
     let exists = try { std.sys.Fs.exists(binary_path)? } catch { std.sys.IoError { .. } => false }
     let removed_ok = if !exists {
         true
     } else {
         try {
-            std.sys.Fs.remove(binary_path)?
+            if host_windows() {
+                // A running program can't be deleted there, but it can be moved out of the way.
+                std.sys.Fs.rename(binary_path, "${temp}/kajji-uninstalled-${std.sys.Fs.temp_seed(temp).1 % 1_000_000_000}.exe")?
+                let _ = std.sys.Fs.remove("${binary_path}.old") ?? ()
+            } else {
+                std.sys.Fs.remove(binary_path)?
+            }
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -404,7 +422,8 @@ priv fn cli_remove_standalone_binary(binary_path: str, home: str, native_root: s
     }
     if !removed_ok {
         cli_errln("Failed to remove binary at ${short}: remove failed")
-        cli_errln("Run manually: rm \"${binary_path}\"")
+        let remove = if host_windows() { "del" } else { "rm" }
+        cli_errln("Run manually: ${remove} \"${host_native_path(binary_path)}\"")
         return
     }
     cli_outln("Removed binary: ${short}")
@@ -422,6 +441,8 @@ pub struct CliUninstallContext {
     shell_env: str = ""
     xdg_env: str = ""
     exec_path: str = ""
+    /// The folder for temporary files.
+    temp: str = ""
 }
 
 pub fn cli_uninstall_core(
@@ -532,7 +553,8 @@ pub fn cli_uninstall_core(
         }
         cli_run_package_uninstall(pm, command)
     } else if pm == CliPm.Curl {
-        cli_remove_standalone_binary(exec_path, home, native_root)
+        cli_remove_standalone_binary(exec_path, home, native_root, ctx.temp)
+        if host_windows() { cli_clean_windows_path(native_bin_dir) }
     } else {
         cli_outln("\nCould not detect package manager. Remove the binary manually if needed:")
         cli_outln("  ${exec_path}")
@@ -556,10 +578,10 @@ pub fn cli_uninstall_main(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys
         dry_run: cli_parsed_flag(parsed, "dry-run"),
         force: cli_parsed_flag(parsed, "force"),
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     let shell_env = std.sys.Env.var("SHELL") ?? ""
     let xdg_env = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     let exec_path = cli_exec_path() ?? ""
     let pm = cli_detect_pm_from(exec_path)
-    cli_uninstall_core(opts, CliUninstallContext { home, shell_env, xdg_env, exec_path }, pm)
+    cli_uninstall_core(opts, CliUninstallContext { home, shell_env, xdg_env, exec_path, temp: host_slashes(std.sys.temp_dir()) }, pm)
 }

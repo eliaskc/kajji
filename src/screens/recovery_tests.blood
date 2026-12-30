@@ -284,21 +284,15 @@ test "broken metadata with a healthy .git keeps git and offers only colocate" {
     assert app.contains("esc back • enter run")
     assert !app.contains("↑↓ choose")
 
-    // Running sends the script with the right mode and flag.
+    // Running sends the choices.
     s.outbox.clear()
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
     assert s.recovery.running
     assert s.outbox.len() == 1
-    if s.outbox[0] is Req.Run { tag, program, args } {
-        assert tag == "recovery.broken"
-        assert program == "/bin/sh"
-        assert args.len() == 7
-        assert args[0] == "-c"
-        assert args[2] == "sh"
-        assert args[3] == "backup"
-        assert args[4] == "1"
-        assert args[5] == "1"
-        assert args[6] == "0"
+    if s.outbox[0] is Req.Repair { plan } {
+        assert plan.path == "/work/repo"
+        assert !plan.remove && plan.colocate
+        assert plan.broken_jj && !plan.broken_git
     } else {
         assert false
     }
@@ -317,30 +311,12 @@ test "broken metadata choices send remove mode and the chosen init" {
     let _ = recovery_event(mut s, recovery_test_key('k'), b"")
     s.outbox.clear()
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
-    if s.outbox[0] is Req.Run { args, .. } {
-        assert args.len() == 7
-        assert args[3] == "remove"
-        assert args[4] == "0"
-        assert args[5] == "1"
-        assert args[6] == "1"
+    if s.outbox[0] is Req.Repair { plan } {
+        assert plan.remove && !plan.colocate
+        assert plan.broken_jj && plan.broken_git
     } else {
         assert false
     }
-}
-
-test "recovery output parses steps, info, raw output and errors" {
-    let out = "@@STEP Move .jj aside\tstep\tok\n@@STEP jj git init --colocate\tjj\tfail\nfatal: init broke\nmore\n@@INFO\tinfo\tRecovered repository\n@@ERR\tCould not move .jj\n@@ERR\tNothing was changed.\n@@RESULT fail\n"
-    let (entries, err) = recovery_parse_output(out)
-    assert entries.len() == 3
-    assert entries[0].label == "Move .jj aside"
-    assert entries[0].ok
-    assert entries[1].kind == "jj"
-    assert !entries[1].ok
-    assert entries[1].output == "fatal: init broke\nmore"
-    assert entries[2].kind == "info"
-    assert entries[2].label == "Recovered repository"
-    assert err == "Could not move .jj\nNothing was changed."
-    assert recovery_unreported_error(err, entries) == "Could not move .jj\nNothing was changed."
 }
 
 test "a successful broken recovery logs the steps and returns to the repository" {
@@ -350,10 +326,13 @@ test "a successful broken recovery logs the steps and returns to the repository"
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
     s.outbox.clear()
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
-    let out = "@@STEP Move .jj and .git aside\tstep\tok\n@@STEP jj git init --colocate\tjj\tok\n@@STEP Back up old metadata\tstep\tok\n.jj/kajji-backups/1/\n@@STEP Check new repository\tstep\tok\n@@INFO\tinfo\tRecovered repository. Old metadata is in .jj/kajji-backups/1\n@@RESULT ok\n"
-    recovery_ran(mut s, "recovery.broken", true, out, "")
+    let log: Vec<RecoveryLogEntry> = [
+        RecoveryLogEntry { label: "Move .jj and .git aside" },
+        RecoveryLogEntry { label: "Recovered repository", kind: "info" },
+    ]
+    recovery_repaired(mut s, RecoveryResult { ok: true, log })
     assert !s.recovery.running
-    assert s.recovery.log.len() == 5
+    assert s.recovery.log.len() == 2
     assert s.switch_repo == "/work/repo"
     assert s.quit
 }
@@ -365,8 +344,11 @@ test "a failed broken recovery shows the log and error, and esc goes back" {
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
     s.outbox.clear()
     let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
-    let out = "@@STEP jj git init --colocate\tjj\tfail\nCould not lock\n@@STEP Restore old metadata\tstep\tok\n@@ERR\tCould not lock\n@@ERR\tNothing was changed.\n@@RESULT fail\n"
-    recovery_ran(mut s, "recovery.broken", false, out, "")
+    let log: Vec<RecoveryLogEntry> = [
+        RecoveryLogEntry { label: "jj git init --colocate", kind: "jj", ok: false, output: "Could not lock" },
+        RecoveryLogEntry { label: "Restore old metadata" },
+    ]
+    recovery_repaired(mut s, RecoveryResult { log, error: "Could not lock\nNothing was changed." })
     assert !s.recovery.running
     assert !s.quit
     assert s.recovery.recovery_error == "Could not lock\nNothing was changed."
@@ -388,19 +370,13 @@ test "a failed broken recovery shows the log and error, and esc goes back" {
     assert s.recovery.focus == 1
     assert recovery_draw_contains(s, "Broken repository metadata")
 
-    // A failed run with no structured error falls back to stderr, then a generic message.
-    let s2 = recovery_test_state()
+    // A failure without a reason still says something.
     let info2 = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: false, has_git: true }
-    let _ = recovery_show_broken(mut s2, info2)
-    let _ = recovery_event(mut s2, recovery_test_key(terminal.KEY_ENTER), b"")
-    let _ = recovery_event(mut s2, recovery_test_key(terminal.KEY_ENTER), b"")
-    recovery_ran(mut s2, "recovery.broken", false, "", "raw failure\n")
-    assert s2.recovery.recovery_error == "raw failure"
     let s3 = recovery_test_state()
     let _ = recovery_show_broken(mut s3, info2)
     let _ = recovery_event(mut s3, recovery_test_key(terminal.KEY_ENTER), b"")
     let _ = recovery_event(mut s3, recovery_test_key(terminal.KEY_ENTER), b"")
-    recovery_ran(mut s3, "recovery.broken", false, "", "")
+    recovery_repaired(mut s3, RecoveryResult {})
     assert s3.recovery.recovery_error == "Repository recovery failed"
 }
 
@@ -452,11 +428,11 @@ test "broken metadata marker checks inspect .jj and .git directories" {
         assert recovery_git_healthy("${base}/healthy")
         assert !recovery_has_broken_git_marker("${base}/healthy")
 
-        let resolved = try {
+        let resolved = host_slashes(try {
             std.path.resolve(base)?
         } catch {
             std.sys.IoError { .. } => base.clone(),
-        }
+        })
         // With jj root failing, a parent directory holding .jj is inspected.
         let info = recovery_inspect_dir("${base}/broken", false, "")
         assert info.broken_jj
@@ -500,23 +476,48 @@ test "recovery_show_broken ignores healthy directories" {
     assert s.recovery.kind == RecoveryKind.None
 }
 
-test "the embedded recovery script has the expected steps and shell variables" {
-    // The script is embedded in the recovery request; check its key steps and escaping.
-    let s = recovery_test_state()
-    let info = RecoveryInspect { path: "/work/repo", broken_jj: true, broken_git: true, has_git: false }
-    let _ = recovery_show_broken(mut s, info)
-    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
-    let _ = recovery_event(mut s, recovery_test_key(terminal.KEY_ENTER), b"")
-    if s.outbox[0] is Req.Run { args, .. } {
-        let script = args[1].clone()
-        assert script.contains("jj git init --colocate")
-        assert script.contains("kajji-backups")
-        assert script.contains("Nothing was changed.")
-        assert script.contains("Delete old metadata")
-        assert script.contains("@@RESULT")
-        assert !script.contains("$$$$mode")
-        assert script.contains("$$mode")
-    } else {
-        assert false
+test "a repair replaces the broken metadata and keeps or deletes the old" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
+        let base = host_test_dir()
+        assert !base.is_empty()
+        for remove in [false, true] {
+            let path = "${base}/${remove}"
+            std.sys.Fs.make_dir_all("${path}/.jj/old")?
+            std.sys.Fs.make_dir_all("${path}/.git/old")?
+            std.sys.write_text("${path}/kept.txt", "mine")?
+            let result = recovery_repair(RecoveryPlan { path: path.clone(), remove, broken_jj: true, broken_git: true })
+            assert result.error == ""
+            assert result.ok
+            assert !recovery_has_broken_jj_marker(path)
+            assert recovery_git_healthy(path)
+            assert std.sys.Fs.read_text("${path}/kept.txt")? == "mine"
+            let backups = "${path}/.jj/kajji-backups"
+            assert std.sys.Fs.exists(backups)? == !remove
+            if !remove {
+                let kept = std.sys.Fs.list(backups)?
+                assert kept.len() == 1
+                assert std.sys.Fs.exists("${backups}/${kept[0].name}/jj/old")?
+                assert std.sys.Fs.exists("${backups}/${kept[0].name}/git/old")?
+            }
+            // Nothing is left beside the new repository.
+            assert std.sys.Fs.list(path)?.len() == 3
+        }
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "a failed repair puts the old metadata back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
+        let path = host_test_dir()
+        assert !path.is_empty()
+        std.sys.Fs.make_dir_all("${path}/.jj/old")?
+        // jj can't make a colocated repository where `.git` is a file that says nothing.
+        std.sys.write_text("${path}/.git", "nonsense")?
+        let result = recovery_repair(RecoveryPlan { path: path.clone(), broken_jj: true })
+        assert !result.ok
+        assert result.error.ends_with("Nothing was changed.")
+        assert std.sys.Fs.exists("${path}/.jj/old")?
+        assert std.sys.Fs.list(path)?.len() == 2
+        std.sys.Fs.remove_tree(path)?
     }
 }

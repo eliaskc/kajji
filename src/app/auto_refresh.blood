@@ -22,9 +22,9 @@ pub fn auto_refresh_op_heads(repo: str) -> str needs { std.sys.Fs } {
 
 /// `auto_refresh_op_heads` for a workspace whose `.jj/repo` file holds `target`.
 pub fn auto_refresh_store_path(repo: str, target: str) -> str {
-    let t = target.trim()
+    let t = host_slashes(target.trim())
     if t.is_empty() { return "" }
-    if t.starts_with("/") { return "${t}/op_heads" }
+    if std.path.is_abs(t) { return "${t}/op_heads" }
     "${repo}/.jj/${t}/op_heads"
 }
 
@@ -61,7 +61,7 @@ pub fn auto_refresh_loop(
         let changed = w.take_overflow(mut over) > 0
         over.clear()
         for e in batch {
-            if auto_refresh_relevant(e.path) { changed = true }
+            if auto_refresh_relevant(host_slashes(e.path)) { changed = true }
         }
         batch.clear()
         if changed {
@@ -96,14 +96,25 @@ pub fn auto_refresh_answer(mut s: State, state: str) {
     s.repo_checking = false
     if !state.is_empty() {
         // With no baseline (at startup, and after kajji's own command, which reloads by
-        // itself) the answer only becomes the baseline.
-        if !s.repo_state.is_empty() && s.repo_state != state && s.busy == 0 { s.request_refresh() }
+        // itself) the answer becomes the baseline, and only a log that is already behind it
+        // reloads: a file may have been saved between the two.
+        let changed = if s.repo_state.is_empty() { auto_refresh_log_behind(s, state) } else { s.repo_state != state }
+        if changed && s.busy == 0 { s.request_refresh() }
         s.repo_state = state.clone()
     }
     if s.repo_check_again {
         s.repo_check_again = false
         auto_refresh_check(mut s)
     }
+}
+
+/// Whether the log on screen shows another working copy commit than `state` names.
+priv fn auto_refresh_log_behind(s: State, state: str) -> bool {
+    if s.log_loading { return false }
+    for c in s.commits {
+        if c.is_working_copy { return !state.starts_with(c.commit_id) }
+    }
+    false
 }
 
 /// kajji ran a command itself and reloads anyway: take the state after it as the new baseline.

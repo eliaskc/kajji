@@ -49,6 +49,10 @@ function findBinary(startDir) {
 }
 
 const resolved = findBinary(scriptDir)
+if (!resolved && platform === "win32") {
+  console.error("On Windows, install kajji with: irm https://kajji.sh/install.ps1 | iex")
+  process.exit(1)
+}
 if (!resolved) {
   console.error(
     `Could not find kajji binary for your platform (${platform}-${arch}).\n` +

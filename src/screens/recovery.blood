@@ -278,7 +278,7 @@ pub fn recovery_inspect_dir(
     root_path: str,
 ) -> RecoveryInspect needs { std.sys.Fs } {
     let base = if start.is_empty() { "." } else { start.clone() }
-    let inspected = try { std.path.resolve(base)? } catch { std.sys.IoError { .. } => base.clone() }
+    let inspected = host_slashes(try { std.path.resolve(base)? } catch { std.sys.IoError { .. } => base.clone() })
     let repo_path = if jj_root_ok {
         if root_path.is_empty() { inspected.clone() } else { root_path.clone() }
     } else {
@@ -748,14 +748,14 @@ priv fn recovery_run_broken(mut s: State) {
     s.recovery.running = true
     s.recovery.recovery_error = ""
     s.recovery.log = []
-    let keeps = recovery_keeps_git(s)
-    let colocate = keeps || s.recovery.colocate
-    let mode = if s.recovery.mode_remove { "remove" } else { "backup" }
-    let bjj = if s.recovery.broken_jj { "1" } else { "0" }
-    let bgit = if s.recovery.broken_git { "1" } else { "0" }
-    let col = if colocate { "1" } else { "0" }
-    let args: Vec<str> = ["-c", recovery_script(), "sh", mode, col, bjj, bgit]
-    s.outbox.push(Req.Run { tag: "recovery.broken", program: "/bin/sh", args })
+    let plan = RecoveryPlan {
+        path: s.recovery.path.clone(),
+        remove: s.recovery.mode_remove,
+        colocate: recovery_keeps_git(s) || s.recovery.colocate,
+        broken_jj: s.recovery.broken_jj,
+        broken_git: s.recovery.broken_git,
+    }
+    s.outbox.push(Req.Repair { plan })
 }
 
 /// Handles a key on the recovery screen.
@@ -831,49 +831,6 @@ pub fn recovery_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Acti
     tui.Action.None
 }
 
-/// Parses the recovery script's stdout into its log entries and final error.
-pub fn recovery_parse_output(stdout: str) -> (Vec<RecoveryLogEntry>, str) {
-    let entries: Vec<RecoveryLogEntry> = []
-    let err_lines: Vec<str> = []
-    for raw_line in stdout.lines() {
-        let line = raw_line.clone()
-        if line.starts_with("@@STEP ") {
-            let rest = line[7..].clone()
-            let parts = rest.split("\t")
-            if parts.len() >= 3 {
-                entries.push(RecoveryLogEntry {
-                    label: parts[0].clone(),
-                    kind: parts[1].clone(),
-                    ok: parts[2].trim() == "ok",
-                    output: "",
-                })
-            }
-        } else if line.starts_with("@@INFO\t") {
-            let rest = line[7..].clone()
-            let parts = rest.split("\t")
-            if parts.len() >= 2 {
-                entries.push(RecoveryLogEntry {
-                    label: parts[1].clone(),
-                    kind: "info",
-                    ok: true,
-                    output: "",
-                })
-            }
-        } else if line.starts_with("@@ERR\t") {
-            err_lines.push(line[6..].clone())
-        } else if line.starts_with("@@RESULT") {
-            // The exit status carries the result.
-        } else if entries.len() > 0 {
-            let last = entries.len() - 1
-            if !entries[last].output.is_empty() { entries[last].output.push("\n") }
-            entries[last].output.push(line)
-        }
-    }
-    // Add newline after any step output lines? Keep each output's own line breaks.
-    let err = std.text.join(err_lines, "\n").trim()
-    (entries, err)
-}
-
 /// The answer to a `Req.Run` whose tag starts with "recovery.".
 pub fn recovery_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
     if tag == "recovery.fix" {
@@ -900,25 +857,16 @@ pub fn recovery_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) 
         s.recovery.screen_error = message
         return
     }
-    if tag == "recovery.broken" {
-        s.recovery.running = false
-        let (entries, err) = recovery_parse_output(stdout)
-        s.recovery.log = entries
-        if ok {
-            let target = s.recovery.path.clone()
-            if !target.is_empty() { s.switch_repo = target } else { s.switch_repo = s.repo.clone() }
-            s.quit = true
-            return
-        }
-        let message = err
-        if message.is_empty() {
-            let e = stderr.trim()
-            message = if e.is_empty() { "Repository recovery failed" } else { e }
-        }
-        s.recovery.recovery_error = message
-    }
 }
 
-priv fn recovery_script() -> str {
-    "mode=$$1\ncolocate=$$2\nbjj=$$3\nbgit=$$4\nid=\"$$(date -u +%Y%m%d-%H%M%S 2>/dev/null)\"\nrnd=\"$$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\nif [ -z \"$$rnd\" ]; then rnd=\"$$$$\"; fi\nif [ -z \"$$id\" ]; then id=\"recovery\"; fi\nid=\"$$id-$$rnd\"\n\nemit_step() {\n    printf '@@STEP %s\\t%s\\t%s\\n' \"$$1\" \"$$2\" \"$$3\"\n    if [ -n \"$$4\" ]; then printf '%s\\n' \"$$4\"; fi\n}\nemit_info() {\n    printf '@@INFO\\t%s\\t%s\\n' \"$$1\" \"$$2\"\n}\nemit_err() {\n    printf '%s\\n' \"$$1\" | while IFS= read -r line; do printf '@@ERR\\t%s\\n' \"$$line\"; done\n}\nfinish_fail() {\n    emit_err \"$$1\"\n    printf '@@RESULT fail\\n'\n    exit 1\n}\n\nmarkers=\"\"\nif [ \"$$bjj\" = \"1\" ]; then markers=\".jj\"; fi\nif [ \"$$bgit\" = \"1\" ]; then\n    if [ -n \"$$markers\" ]; then markers=\"$$markers and .git\"; else markers=\".git\"; fi\nfi\nif [ -z \"$$markers\" ]; then finish_fail \"No broken repository metadata was found\"; fi\n\nstage_jj=\"\"\nstage_git=\"\"\nif [ \"$$bjj\" = \"1\" ]; then stage_jj=\".jj.kajji-recovery-$$id\"; fi\nif [ \"$$bgit\" = \"1\" ]; then stage_git=\".git.kajji-recovery-$$id\"; fi\n\n# 1. Move markers aside\nmoverr=\"\"\nmoved_jj=0\nmoved_git=0\nif [ \"$$bjj\" = \"1\" ]; then\n    if err=$$(mv .jj \"$$stage_jj\" 2>&1); then moved_jj=1; else moverr=\"$$err\"; fi\nfi\nif [ -z \"$$moverr\" ] && [ \"$$bgit\" = \"1\" ]; then\n    if err=$$(mv .git \"$$stage_git\" 2>&1); then moved_git=1; else moverr=\"$$err\"; fi\nfi\nif [ -n \"$$moverr\" ]; then\n    if [ \"$$moved_git\" = \"1\" ]; then mv \"$$stage_git\" .git 2>/dev/null; fi\n    if [ \"$$moved_jj\" = \"1\" ]; then mv \"$$stage_jj\" .jj 2>/dev/null; fi\n    emit_step \"Move $$markers aside\" step fail \"$$moverr\"\n    finish_fail \"Could not move $$markers: $$moverr\nNothing was changed.\"\nfi\nemit_step \"Move $$markers aside\" step ok \"\"\n\nrestore_original() {\n    # move new markers out of the way, restore staged old markers\n    restore_err=\"\"\n    for name in jj git; do\n        case \"$$name\" in\n            jj) orig=\".jj\"; stage=\"$$stage_jj\"; active=\"$$bjj\" ;;\n            git) orig=\".git\"; stage=\"$$stage_git\"; active=\"$$bgit\" ;;\n        esac\n        if [ \"$$active\" != \"1\" ]; then continue; fi\n        temp=\"$$orig.kajji-new-$$id\"\n        if [ -e \"$$orig\" ] || [ -L \"$$orig\" ]; then\n            if ! err=$$(mv \"$$orig\" \"$$temp\" 2>&1); then\n                restore_err=\"$$err\"\n                break\n            fi\n        fi\n        if [ -e \"$$stage\" ] || [ -L \"$$stage\" ]; then\n            if ! err=$$(mv \"$$stage\" \"$$orig\" 2>&1); then\n                restore_err=\"$$err\"\n                break\n            fi\n        fi\n    done\n    for name in jj git; do\n        case \"$$name\" in\n            jj) orig=\".jj\" ;;\n            git) orig=\".git\" ;;\n        esac\n        rm -rf \"$$orig.kajji-new-$$id\" 2>/dev/null\n    done\n    if [ -n \"$$restore_err\" ]; then\n        emit_step \"Restore old metadata\" step fail \"$$restore_err\"\n        return 1\n    fi\n    emit_step \"Restore old metadata\" step ok \"\"\n    return 0\n}\n\n# 2. jj git init\nif [ \"$$colocate\" = \"1\" ]; then\n    init_cmd=\"jj git init --colocate\"\n    init_out=\"$$(jj git init --colocate 2>&1)\"\n    init_rc=$$?\nelse\n    init_cmd=\"jj git init\"\n    init_out=\"$$(jj git init 2>&1)\"\n    init_rc=$$?\nfi\nif [ \"$$init_rc\" != \"0\" ]; then\n    emit_step \"$$init_cmd\" jj fail \"$$init_out\"\n    cause=\"$$(printf '%s' \"$$init_out\" | sed -e 's/[[:space:]]*$$//')\"\n    if [ -z \"$$cause\" ]; then cause=\"jj git init failed\"; fi\n    resterr=\"\"\n    if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n    if [ -n \"$$resterr\" ]; then\n        finish_fail \"$$cause\n$$resterr\"\n    else\n        finish_fail \"$$cause\nNothing was changed.\"\n    fi\nfi\nemit_step \"$$init_cmd\" jj ok \"$$init_out\"\n\n# 3. Archive old metadata inside new .jj\nif [ \"$$mode\" = \"remove\" ]; then\n    archive_label=\"Keep old metadata until the check passes\"\nelse\n    archive_label=\"Back up old metadata\"\nfi\narchive_dir=\".jj/kajji-backups/$$id\"\narchive_err=\"\"\nif ! mkdir -p \"$$archive_dir\" 2>/dev/null; then\n    archive_err=\"could not create $$archive_dir\"\nfi\narchived_jj=0\narchived_git=0\nif [ -z \"$$archive_err\" ] && [ \"$$bjj\" = \"1\" ]; then\n    if err=$$(mv \"$$stage_jj\" \"$$archive_dir/jj\" 2>&1); then archived_jj=1; else archive_err=\"$$err\"; fi\nfi\nif [ -z \"$$archive_err\" ] && [ \"$$bgit\" = \"1\" ]; then\n    if err=$$(mv \"$$stage_git\" \"$$archive_dir/git\" 2>&1); then archived_git=1; else archive_err=\"$$err\"; fi\nfi\nif [ -n \"$$archive_err\" ]; then\n    if [ \"$$archived_git\" = \"1\" ]; then mv \"$$archive_dir/git\" \"$$stage_git\" 2>/dev/null; fi\n    if [ \"$$archived_jj\" = \"1\" ]; then mv \"$$archive_dir/jj\" \"$$stage_jj\" 2>/dev/null; fi\n    emit_step \"$$archive_label\" step fail \"$$archive_err\"\n    resterr=\"\"\n    if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n    if [ -n \"$$resterr\" ]; then\n        finish_fail \"Could not move the old metadata into .jj: $$archive_err\n$$resterr\"\n    else\n        finish_fail \"Could not move the old metadata into .jj: $$archive_err\nNothing was changed.\"\n    fi\nfi\nemit_step \"$$archive_label\" step ok \"$$archive_dir/\"\n\n# 4. Validate\nval_out=\"\"\nval_ok=0\nif val_root=\"$$(jj root 2>&1)\"; then\n    if val_log=\"$$(jj log --no-graph -r @ -T commit_id 2>&1)\"; then\n        val_ok=1\n        val_out=\"$$val_root\n$$val_log\"\n    else\n        val_out=\"$$val_log\"\n    fi\nelse\n    val_out=\"$$val_root\"\nfi\nif [ \"$$val_ok\" != \"1\" ]; then\n    emit_step \"Check new repository\" step fail \"$$val_out\"\n    val_err=\"$$(printf '%s' \"$$val_out\" | sed -e 's/[[:space:]]*$$//')\"\n    if [ -z \"$$val_err\" ]; then val_err=\"jj cannot open the new repository\"; fi\n    unarchive_err=\"\"\n    if [ \"$$archived_git\" = \"1\" ]; then\n        if ! err=$$(mv \"$$archive_dir/git\" \"$$stage_git\" 2>&1); then unarchive_err=\"$$err\"; fi\n    fi\n    if [ -z \"$$unarchive_err\" ] && [ \"$$archived_jj\" = \"1\" ]; then\n        if ! err=$$(mv \"$$archive_dir/jj\" \"$$stage_jj\" 2>&1); then unarchive_err=\"$$err\"; fi\n    fi\n    if [ -n \"$$unarchive_err\" ]; then\n        finish_fail \"$$val_err\nCould not restore the old metadata: $$unarchive_err\nThe old metadata is in $$archive_dir\"\n    else\n        rm -rf \"$$archive_dir\" 2>/dev/null\n        rmdir \".jj/kajji-backups\" 2>/dev/null\n        resterr=\"\"\n        if ! restore_original; then resterr=\"Could not restore the old metadata.\"; fi\n        if [ -n \"$$resterr\" ]; then\n            finish_fail \"$$val_err\n$$resterr\"\n        else\n            finish_fail \"$$val_err\nNothing was changed.\"\n        fi\n    fi\nfi\nemit_step \"Check new repository\" step ok \"\"\n\n# Success\nif [ \"$$mode\" = \"remove\" ]; then\n    rm_err=\"$$(rm -rf \".jj/kajji-backups/$$id\" 2>&1)\"\n    rmdir \".jj/kajji-backups\" 2>/dev/null\n    if [ -n \"$$rm_err\" ]; then\n        emit_step \"Delete old metadata\" step fail \"$$rm_err\"\n        emit_info info \"Warning: The new repository was created, but some old metadata could not be removed:\n$$rm_err\"\n    else\n        emit_step \"Delete old metadata\" step ok \"\"\n    fi\n    emit_info info \"Recovered repository\"\nelse\n    emit_info info \"Recovered repository. Old metadata is in .jj/kajji-backups/$$id\"\nfi\nprintf '@@RESULT ok\\n'\nexit 0\n"
+/// The answer to `Req.Repair`: opens the new repository, or shows what went wrong.
+pub fn recovery_repaired(mut s: State, result: RecoveryResult) {
+    s.recovery.running = false
+    s.recovery.log = result.log.clone()
+    if result.ok {
+        s.switch_repo = if s.recovery.path.is_empty() { s.repo.clone() } else { s.recovery.path.clone() }
+        s.quit = true
+        return
+    }
+    s.recovery.recovery_error = if result.error.is_empty() { "Repository recovery failed" } else { result.error.clone() }
 }

@@ -27,12 +27,16 @@ if (!skipBuild) {
     await import("./build.ts")
 }
 
-const platforms = [
+const npmPlatforms = [
     { os: "darwin", arch: "arm64" },
     { os: "darwin", arch: "x64" },
     { os: "linux", arch: "x64" },
     { os: "linux", arch: "arm64" },
 ]
+// Windows is a download only. On npm it needs a package of its own, `kajji-windows-x64`,
+// which has to exist there before a workflow may publish to it, and the wrapper in
+// scripts/npm has to look for `kajji.exe`.
+const platforms = [...npmPlatforms, { os: "windows", arch: "x64" }]
 
 const failures: string[] = []
 
@@ -88,7 +92,7 @@ const publishWithRetry = async (name: string, tgz: string, cwd: string) => {
     return false
 }
 
-for (const { os, arch } of platforms) {
+for (const { os, arch } of npmPlatforms) {
     const name = `kajji-${os}-${arch}`
     const distDir = `dist/${name}`
 
@@ -129,7 +133,7 @@ cpSync("README.md", `${wrapperDir}/README.md`)
 cpSync("LICENSE", `${wrapperDir}/LICENSE`)
 
 const optionalDeps: Record<string, string> = {}
-for (const { os, arch } of platforms) {
+for (const { os, arch } of npmPlatforms) {
     optionalDeps[`kajji-${os}-${arch}`] = version
 }
 
@@ -176,7 +180,9 @@ for (const { os, arch } of platforms) {
         await $`tar -czf ../../${archiveName}.tar.gz kajji`.cwd(distDir)
         console.log(`  -> dist/${archiveName}.tar.gz`)
     } else {
-        await $`zip -q ../../${archiveName}.zip kajji`.cwd(distDir)
+        await $`zip -q ../../${archiveName}.zip ${os === "windows" ? "kajji.exe" : "kajji"}`.cwd(
+            distDir,
+        )
         console.log(`  -> dist/${archiveName}.zip`)
     }
 }

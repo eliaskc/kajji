@@ -285,53 +285,15 @@ pub fn whats_new_evaluate(
 
 /// Asks the worker for the state file and CHANGELOG.md, so the UI starts before either is read.
 pub fn whats_new_request(mut s: State) {
-    let script = whats_new_load_script()
-    let args: Vec<str> = ["-c", script]
-    s.outbox.push(Req.Run { tag: "whatsnew.load", program: "/bin/sh", args })
+    s.outbox.push(Req.LocalState { wanted: LocalStateFor.WhatsNew })
 }
 
-/// Splits the load script's output into home, state-file text and changelog text.
-pub fn whats_new_unwrap(stdout: str) -> (str, str, str) {
-    let lines = stdout.split("\n")
-    let home = if lines.len() > 0 { lines[0].trim() } else { "" }
-    let state = ""
-    let changelog = ""
-    let mode: u8 = 0
-    let state_first = true
-    let log_first = true
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line == "BEGIN_STATE" { mode = 1; continue }
-        if line == "END_STATE" { mode = 0; continue }
-        if line == "BEGIN_CHANGELOG" { mode = 2; continue }
-        if line == "END_CHANGELOG" { mode = 0; continue }
-        if mode == 1 {
-            if !state_first { state.push("\n") }
-            state.push(line)
-            state_first = false
-        } else if mode == 2 {
-            if !log_first { changelog.push("\n") }
-            changelog.push(line)
-            log_first = false
-        }
-    }
-    (home, state, changelog)
-}
-
-/// The answer to a `Req.Run` whose tag starts with "whatsnew.".
-pub fn whats_new_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
-    let _ = ok
-    let _ = stderr
-    if tag != "whatsnew.load" { return }
-    let (home, state_text, loaded_changelog) = whats_new_unwrap(stdout)
-    let changelog = if loaded_changelog.is_empty() {
-        release_changelog()
-    } else {
-        loaded_changelog
-    }
-    if !home.is_empty() { s.start.home = home }
+/// The answer to `whats_new_request`.
+pub fn whats_new_loaded(mut s: State, local: LocalState) {
+    let changelog = if local.changelog.is_empty() { release_changelog() } else { local.changelog.clone() }
+    if !local.home.is_empty() { s.start.home = local.home.clone() }
     s.whats.loaded = true
-    let eval = whats_new_evaluate(changelog, state_text, s.whats.disabled, s.version)
+    let eval = whats_new_evaluate(changelog, local.state, s.whats.disabled, s.version)
     let WhatsNewEval { show, mark_seen, changes } = eval
     if show && s.screen == AppScreen.Main {
         s.whats.changes = changes
@@ -382,7 +344,7 @@ pub fn whats_new_flush(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     if !s.whats.save_state && !s.whats.disable_whats_new && !s.whats.disable_auto_updates {
         return
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     if !home.is_empty() {
         if s.whats.save_state {
             let path = repos_state_path(home)
@@ -741,9 +703,4 @@ pub fn whats_new_event(mut s: State, ev: terminal.Event, bytes: [u8]) -> tui.Act
         return tui.Action.Redraw
     }
     tui.Action.None
-}
-
-
-priv fn whats_new_load_script() -> str {
-    "printf '%s\\n' \"$$HOME\"\nprintf 'BEGIN_STATE\\n'\nif [ -f \"$$HOME/.local/state/kajji/state.json\" ]; then\n    cat \"$$HOME/.local/state/kajji/state.json\"\nelif [ -f \"$$HOME/.config/kajji/state.json\" ]; then\n    cat \"$$HOME/.config/kajji/state.json\"\nfi\nprintf '\\nEND_STATE\\n'\nprintf 'BEGIN_CHANGELOG\\n'\nif [ -n \"$$KAJJI_CHANGELOG\" ] && [ -f \"$$KAJJI_CHANGELOG\" ]; then\n    cat \"$$KAJJI_CHANGELOG\"\nfi\nprintf '\\nEND_CHANGELOG\\n'\n"
 }

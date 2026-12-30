@@ -56,3 +56,16 @@ test "kajji's own command does not reload twice" {
     assert s.outbox.len() == 0
     assert s.repo_state == "c2 o2"
 }
+
+test "a file saved between the first log and the baseline still reloads" {
+    let s = test_state()
+    s.log_loading = false
+    s.commits = [Commit { commit_id: "abc123", is_working_copy: true }]
+    s.outbox.clear()
+    auto_refresh_answer(mut s, "abc123 op1")
+    assert s.outbox.len() == 0
+    s.repo_state = ""
+    auto_refresh_answer(mut s, "def456 op2")
+    assert s.outbox.len() > 0
+    assert s.repo_state == "def456 op2"
+}

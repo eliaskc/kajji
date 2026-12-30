@@ -142,9 +142,8 @@ test "browses virtual bookmarks and all files in a large summary" {
         f.jj(create)
         f.jj(["git", "remote", "add", "origin", "file:///nonexistent-kajji-e2e-remote"])
         let commit = f.jj(["log", "-r", "@-", "--no-graph", "-T", "commit_id"])
-        let refs = lines(100) { i => "create refs/remotes/origin/remote-${three(i)} ${commit}" }
-        std.sys.write_text("${f.root}/refs", refs)?
-        run(["sh", "-c", "git update-ref --stdin < ../refs"], f.repo, f.root)
+        let refs = lines(100) { i => "${commit} refs/remotes/origin/remote-${three(i)}" }
+        std.sys.write_text("${f.repo}/.git/packed-refs", refs)?
         f.jj(["git", "import"])
         open(f, "row-000.txt") { mut k =>
             let down = "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj"
@@ -172,7 +171,7 @@ test "browses virtual bookmarks and all files in a large summary" {
             k.settle(100)
             k.keys("1")
             k.keys(ctrl_x)
-            k.see(["1 Files ("])
+            k.see(["1 Files (", "row-000.txt"])
             k.settle(100)
             k.keys("1")
             k.keys("-")
@@ -241,6 +240,7 @@ test "creates and deletes a bookmark" {
             k.keys(enter)
             k.eventually("the bookmark") { => f.has_bookmark("e2e-bookmark") }
             k.keys(ctrl_r)
+            k.see_only(["e2e-bookmark"], ["No bookmarks"])
             k.settle(250)
             k.keys("2")
             k.keys("d")

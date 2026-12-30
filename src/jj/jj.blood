@@ -47,7 +47,7 @@ pub fn jj_root(dir: str) -> JjOutput needs { std.sys.Process } {
         std.sys.IoError { .. } => return JjOutput { ok: false, stdout: "", stderr: "kajji: could not run jj. Is it installed?" }
     }
     let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
-    JjOutput { ok, stdout: std.text.from_utf8_lossy(out.stdout).trim(), stderr: std.text.from_utf8_lossy(out.stderr) }
+    JjOutput { ok, stdout: host_slashes(std.text.from_utf8_lossy(out.stdout).trim()), stderr: std.text.from_utf8_lossy(out.stderr) }
 }
 
 priv const jj_log_marker: str = "__LJ__"
@@ -311,7 +311,8 @@ pub fn jj_parse_files(out: str) -> Vec<FileChange> {
     for line in out.lines() {
         let trimmed = ansi_strip(line).trim()
         if trimmed.len() < 2 { continue }
-        let raw = jj_slice_str(trimmed, 2, trimmed.len())
+        // jj prints these with `\` on Windows.
+        let raw = host_slashes(jj_slice_str(trimmed, 2, trimmed.len()))
         let status: Option<FileStatus> = match trimmed.byte(0) {
             'A' => .Some(FileStatus.Added),
             'M' => .Some(FileStatus.Modified),
@@ -495,7 +496,7 @@ pub fn jj_load_detail_from(repo: str, from: str, to: str) -> (Detail, str) needs
 
 /// Loads the detail for the jj-formatter engine: the commit header, and the diff as `jj diff`
 /// prints it for a terminal `cols` wide. The error is "" on success.
-pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64) -> (Detail, str) needs { std.sys.Process } {
+pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64, env: Vec<str>) -> (Detail, str) needs { std.sys.Process } {
     let detail = Detail { rev: rev.clone() }
     if from.is_empty() {
         let (header, error) = jj_load_header(repo, rev)
@@ -510,10 +511,7 @@ pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64) -> (Detail,
     let cmd = jj_command(repo, args, true)
     if cols > 0 {
         // jj reads the width from COLUMNS when it doesn't print to a terminal.
-        let full: Vec<str> = ["COLUMNS=${cols}", "jj"]
-        for a in cmd.args { full.push(a.clone()) }
-        cmd.program = "env"
-        cmd.args = full
+        cmd.env = .Some(host_env_with(env, ["COLUMNS=${cols}"]))
     }
     let out = jj_run_command(cmd)
     if !out.ok { return (detail, out.stderr.clone()) }

@@ -17,7 +17,7 @@ pub fn config_file_path_in(home: str) -> str {
 
 /// The config file path, from `$HOME`. "" when HOME is unset.
 pub fn config_file_path() -> str needs { std.sys.Env } {
-    config_file_path_in(std.os.env("HOME") ?? "")
+    config_file_path_in(host_home())
 }
 
 /// Creates `path` with `content` unless something already exists there, creating its parent
@@ -72,11 +72,10 @@ pub fn config_file_open(mut s: State) {
         s.set_notice("config: HOME is not set", true)
         return
     }
-    let editor = if s.editor.trim().is_empty() { "vi" } else { s.editor.trim().clone() }
+    let editor = files_editor_or_default(s.editor)
     let paths: Vec<str> = [path]
-    // An empty repo keeps the absolute config path as it is (`files_join_path` joins relative ones).
-    let script = files_editor_script(editor, "", "", true, paths, 0)
     let display = files_display_command(editor, paths, 0)
     s.config_file_pending = true
-    s.run_interactive_program("sh", ["-lc", script], display)
+    // An empty repo keeps the absolute config path as it is (`files_join_path` joins relative ones).
+    s.run_editor(FilesEditorRun { editor, working: true, paths, display })
 }

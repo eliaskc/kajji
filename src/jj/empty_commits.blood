@@ -8,8 +8,9 @@ namespace kajji
 /// Above this many commits the file drops those that no listed bookmark points to.
 priv const empty_commits_max: u64 = 20_000
 
-/// The most commits to ask `jj` about at once, which keeps its command line short enough.
-priv const empty_commits_batch: u64 = 1000
+/// The most commits to ask `jj` about at once, which keeps its command line short enough:
+/// Windows allows 32,767 characters.
+priv const empty_commits_batch: u64 = 500
 
 pub fn empty_commits_path(home: str, repo: str) -> str {
     "${cli_repo_state_dir(home, repo)}/empty-commits.txt"
@@ -84,11 +85,7 @@ pub fn empty_commits_fill(repo: str, home: str, mut bookmarks: Vec<Bookmark>, qu
     let path = empty_commits_path(home, repo)
     let known: Map<str, bool> = Map.new()
     if !home.is_empty() {
-        let text: str = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
-        }
-        empty_commits_read(mut known, text)
+        empty_commits_read(mut known, std.sys.Fs.read_text(path) ?? "")
     }
     if !quick {
         let unknown = empty_commits_unknown(bookmarks, known)

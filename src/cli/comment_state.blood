@@ -373,7 +373,7 @@ pub fn cli_comments_read_from(home: str, repo_root: str) -> CliCommentsState nee
 }
 
 pub fn cli_comments_read(repo_root: str) -> CliCommentsState needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     cli_comments_read_from(home, repo_root)
 }
 
@@ -402,7 +402,7 @@ pub fn cli_comments_write_from(home: str, repo_root: str, state: CliCommentsStat
 }
 
 pub fn cli_comments_write(repo_root: str, state: CliCommentsState) needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = host_home()
     cli_comments_write_from(home, repo_root, state)
 }
 

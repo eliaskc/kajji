@@ -18,6 +18,8 @@ pub const update_interval_ns: i64 = 1_800_000_000_000i64
 pub const update_github_url: str = "https://api.github.com/repos/eliaskc/kajji/releases/latest"
 /// The curl installer's URL.
 pub const update_install_url: str = "https://kajji.sh/install.sh"
+/// The same for Windows.
+pub const update_install_ps1_url: str = "https://kajji.sh/install.ps1"
 /// The mise tool spec the TypeScript app upgrades.
 pub const update_mise_tool: str = "github:eliaskc/kajji"
 /// The version the mock run pretends to install.
@@ -283,6 +285,11 @@ pub fn update_command_for(pm: update_Pm, version: str) -> Option<update_Command>
                 args,
             })
         },
+        .Curl if host_windows() => {
+            let script = "$$env:VERSION='${version}'; irm ${update_install_ps1_url} | iex"
+            let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+            .Some(update_Command { display: "irm ${update_install_ps1_url} | iex", program: "powershell", args })
+        },
         .Curl => {
             let script = "export VERSION=${version}; curl -fsSL ${update_install_url} | bash"
             let args: Vec<str> = ["-c", script]
@@ -408,7 +415,7 @@ priv fn update_read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// The shared state file's text: the current location, or the legacy one when migrating.
 pub fn update_read_state_text() -> str needs { std.sys.Fs, std.sys.Env } {
-    let home = std.os.env("HOME") ?? ""
+    let home = host_home()
     if home.is_empty() { return "" }
     match update_read_text_file(repos_state_path(home)) {
         .Some(t) => return t,
@@ -442,7 +449,7 @@ pub fn update_write_text_file(dir: str, path: str, text: str) needs { std.sys.Fs
 pub fn update_flush(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !s.update_save_check { return }
     s.update_save_check = false
-    let home = std.os.env("HOME") ?? ""
+    let home = host_home()
     if home.is_empty() { return }
     let path = repos_state_path(home)
     let existing = match update_read_text_file(path) {
@@ -465,7 +472,7 @@ pub fn update_self_path() -> str needs { std.sys.Process } {
         std.sys.IoError { .. } => .None,
     }
     match got {
-        .Some(path) => path,
+        .Some(path) => host_slashes(path),
         .None => "",
     }
 }
@@ -709,6 +716,12 @@ pub fn update_ran(mut s: State, tag: str, ok: bool, stdout: str, stderr: str) {
         update_log_info(mut s, release_version, version)
         if update_pm_from_path(s.update_exec_path) is .Some(pm) {
             update_begin_install(mut s, pm, version)
+            return
+        }
+        if host_windows() {
+            // No package manager offers kajji there, so whoever put it here updates it.
+            s.update_status = update_Status.Idle
+            s.update_version = ""
             return
         }
         s.update_listing_index = 0

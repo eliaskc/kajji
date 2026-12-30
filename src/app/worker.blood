@@ -1,8 +1,8 @@
 /// The worker threads: everything that runs `jj`, `gh` or another program for the UI.
 namespace kajji
 
-/// Serves one request. `home` is the user's home folder, which only `main` can look up. Runs on the worker thread, so `jj` never blocks the screen.
-priv fn worker_serve(repo: str, home: str, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
+/// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
+priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     match move req {
         .Log { gen, revset, limit } => {
             // One revision past the limit tells whether there are more.
@@ -19,7 +19,7 @@ priv fn worker_serve(repo: str, home: str, move req: Req) -> Msg needs { std.sys
         .Bookmarks { all, quick, seq } => {
             let out = jj_run(repo, jj_bookmark_args_for(all, quick), true)
             let bookmarks: Vec<Bookmark> = if out.ok { jj_parse_bookmarks(out.stdout) } else { [] }
-            empty_commits_fill(repo, home, mut bookmarks, quick, seq)
+            empty_commits_fill(repo, host.home, mut bookmarks, quick, seq)
             Msg.BookmarksLoaded { all, quick, seq, bookmarks }
         }
         .Oplog { limit } => {
@@ -39,10 +39,10 @@ priv fn worker_serve(repo: str, home: str, move req: Req) -> Msg needs { std.sys
         }
         .Detail { gen, rev, path, from, engine, cols } => {
             if engine == ConfigDiffEngine.JjFormatter {
-                let (detail, error) = jj_load_detail_raw(repo, rev, from, cols)
+                let (detail, error) = jj_load_detail_raw(repo, rev, from, cols, host.env)
                 return Msg.DetailLoaded { gen, detail, error }
             }
-            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine)
+            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine, host)
             Msg.DetailLoaded { gen, detail, error, difft_missing }
         }
         .Run { tag, program, args } => {
@@ -56,6 +56,8 @@ priv fn worker_serve(repo: str, home: str, move req: Req) -> Msg needs { std.sys
             let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
             Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
         }
+        .LocalState { wanted } => Msg.LocalStateLoaded { wanted, local: local_state_read(repo, host) },
+        .Repair { plan } => Msg.Repaired { result: recovery_repair(plan) },
         .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
         // Served by `worker_run_op`, which needs the inbox to report output as it comes.
         .Op { command, .. } => Msg.OpDone { entry: CmdEntry { command, ok: false, output: [] } },
@@ -72,6 +74,7 @@ priv fn worker_run_op(
     hooks: config_repo_Effective,
     home: str,
     verify: bool,
+    host: HostInfo,
     inbox: std.sync.Channel<Msg>,
     waker: terminal.Waker,
 ) -> Msg needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
@@ -80,7 +83,7 @@ priv fn worker_run_op(
             let _ = inbox.send(Msg.HookSkipped { message: "pre-hooks for ${hooks_operation_id(op)} skipped (--no-verify)" })
             let _ = waker.wake()
         }
-    } else if hooks_run_for_op(hooks, args, repo, home, inbox, waker) is false {
+    } else if hooks_run_for_op(hooks, args, repo, home, host.env, inbox, waker) is false {
         return Msg.HookFailed { command: command.clone(), message: "jj new skipped because pre-hook failed" }
     }
     let failed = "kajji: could not run jj. Is it installed?"
@@ -124,12 +127,12 @@ priv fn worker_run_op(
     Msg.OpDone { entry: CmdEntry { command: command.clone(), ok, output: ansi_parse_lines(all) } }
 }
 
-priv fn worker(repo: str, home: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn worker(repo: str, host: HostInfo, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
         let msg = if req is Req.Op { command, args, hooks, home, verify } {
-            worker_run_op(repo, command, args, hooks, home, verify, inbox, waker)
+            worker_run_op(repo, command, args, hooks, home, verify, host, inbox, waker)
         } else {
-            worker_serve(repo, home, move req)
+            worker_serve(repo, host, move req)
         }
         if inbox.send(move msg).is_err() { return }
         let _ = waker.wake()
