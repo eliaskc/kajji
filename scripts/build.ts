@@ -166,9 +166,8 @@ for (const targetName of targets) {
             os: [target.os],
             // Windows on ARM runs x64 programs.
             cpu: windows ? ["x64", "arm64"] : [target.arch],
-            bin: {
-                kajji: `./bin/${binary}`,
-            },
+            // No `bin`: only the kajji package may declare the command. npm on Windows deletes
+            // it together with the platform packages that it skips.
             repository: info.repository,
             license: info.license,
             author: info.author,
