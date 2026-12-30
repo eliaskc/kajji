@@ -39,10 +39,10 @@ priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { st
         }
         .Detail { gen, rev, path, from, engine, cols } => {
             if engine == ConfigDiffEngine.JjFormatter {
-                let (detail, error) = jj_load_detail_raw(repo, rev, from, cols)
+                let (detail, error) = jj_load_detail_raw(repo, rev, from, cols, host.env)
                 return Msg.DetailLoaded { gen, detail, error }
             }
-            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine)
+            let (detail, error, difft_missing) = structural_load_detail(StructuralDetailArgs { repo: repo.clone(), rev, path, from }, engine, host)
             Msg.DetailLoaded { gen, detail, error, difft_missing }
         }
         .Run { tag, program, args } => {
