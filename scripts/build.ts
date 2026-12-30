@@ -166,9 +166,6 @@ for (const targetName of targets) {
             os: [target.os],
             // Windows on ARM runs x64 programs.
             cpu: windows ? ["x64", "arm64"] : [target.arch],
-            bin: {
-                kajji: `./bin/${binary}`,
-            },
             repository: info.repository,
             license: info.license,
             author: info.author,
