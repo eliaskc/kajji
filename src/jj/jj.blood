@@ -496,7 +496,7 @@ pub fn jj_load_detail_from(repo: str, from: str, to: str) -> (Detail, str) needs
 
 /// Loads the detail for the jj-formatter engine: the commit header, and the diff as `jj diff`
 /// prints it for a terminal `cols` wide. The error is "" on success.
-pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64) -> (Detail, str) needs { std.sys.Process } {
+pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64, env: Vec<str>) -> (Detail, str) needs { std.sys.Process } {
     let detail = Detail { rev: rev.clone() }
     if from.is_empty() {
         let (header, error) = jj_load_header(repo, rev)
@@ -511,10 +511,7 @@ pub fn jj_load_detail_raw(repo: str, rev: str, from: str, cols: u64) -> (Detail,
     let cmd = jj_command(repo, args, true)
     if cols > 0 {
         // jj reads the width from COLUMNS when it doesn't print to a terminal.
-        let full: Vec<str> = ["COLUMNS=${cols}", "jj"]
-        for a in cmd.args { full.push(a.clone()) }
-        cmd.program = "env"
-        cmd.args = full
+        cmd.env = .Some(host_env_with(env, ["COLUMNS=${cols}"]))
     }
     let out = jj_run_command(cmd)
     if !out.ok { return (detail, out.stderr.clone()) }

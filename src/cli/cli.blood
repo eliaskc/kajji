@@ -13,6 +13,7 @@ pub fn cli_version() -> str {
 pub fn cli_wants(args: Vec<str>) -> bool needs { std.sys.Fs } {
     if args.len() == 0 { return false }
     let first = args[0].clone()
+    if first == structural_copy_command { return true }
     if first == "changes" || first == "comment" || first == "uninstall" || first == "help"
         || first == "--help" || first == "-h" || first == "--version" || first == "-V" {
         return true
@@ -74,6 +75,7 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
     let version = cli_version()
     let first = args[0].clone()
+    if first == structural_copy_command { return structural_copy_main(args) }
     let is_cli = first == "changes" || first == "comment" || first == "uninstall" || first == "help"
         || first == "--help" || first == "-h" || first == "--version" || first == "-V"
     if !is_cli {

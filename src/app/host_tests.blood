@@ -8,6 +8,25 @@ pub fn host_test_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     host_make_temp(host_slashes(base), "k") ?? ""
 }
 
+test "variables set for a command replace the inherited ones" {
+    assert host_env_with(["A=1", "B=2"], ["B=3", "C=4"]) == ["A=1", "B=3", "C=4"]
+}
+
+test "copying a tree brings every file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.test.with_temp_dir("kajji-copy") { base =>
+            let dir = host_slashes(base)
+            std.sys.Fs.make_dir_all("${dir}/from/a/b")?
+            std.sys.write_text("${dir}/from/a/b/c.txt", "deep")?
+            std.sys.write_text("${dir}/from/top.txt", "top")?
+            assert structural_copy_main([structural_copy_command.clone(), "${dir}/from", "${dir}/from/a", dir.clone()]) == 0
+            assert std.sys.Fs.read_text("${dir}/left/a/b/c.txt")? == "deep"
+            assert std.sys.Fs.read_text("${dir}/left/top.txt")? == "top"
+            assert std.sys.Fs.read_text("${dir}/right/b/c.txt")? == "deep"
+        }?
+    }
+}
+
 test "the worker reads the state file, or the old one" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
         std.test.with_temp_dir("kajji-state") { base =>
