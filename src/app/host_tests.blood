@@ -12,6 +12,18 @@ test "variables set for a command replace the inherited ones" {
     assert host_env_with(["A=1", "B=2"], ["B=3", "C=4"]) == ["A=1", "B=3", "C=4"]
 }
 
+test "package managers go through cmd.exe on Windows" {
+    let npm = host_command("npm", ["install", "-g", "kajji@1.2.3"])
+    if host_windows() {
+        assert npm.program == "cmd.exe"
+        assert npm.raw_win_args is .Some(line) && line.contains("npm install -g kajji@1.2.3")
+    } else {
+        assert npm.program == "npm"
+        assert npm.args == ["install", "-g", "kajji@1.2.3"]
+    }
+    assert host_command("gh", ["pr"]).program == "gh"
+}
+
 test "copying a tree brings every file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
         std.test.with_temp_dir("kajji-copy") { base =>

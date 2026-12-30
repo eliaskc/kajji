@@ -76,6 +76,18 @@ pub fn host_env_with(env: Vec<str>, extra: Vec<str>) -> Vec<str> {
     out
 }
 
+/// The command that runs `program`. On Windows the JavaScript package managers are command files,
+/// which only `cmd.exe` can start.
+pub fn host_command(program: str, args: Vec<str>) -> std.sys.Command {
+    let managers: Vec<str> = ["npm", "pnpm", "yarn", "bun"]
+    if host_windows() && managers.contains(program) {
+        return std.sys.Command.win_shell("cmd.exe", "${program} ${std.text.join(args, " ")}")
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd
+}
+
 /// A failed file operation in words.
 pub fn host_io_reason(kind: std.sys.IoKind) -> str {
     match kind {

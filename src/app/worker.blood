@@ -46,8 +46,7 @@ priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { st
             Msg.DetailLoaded { gen, detail, error, difft_missing }
         }
         .Run { tag, program, args } => {
-            let cmd = std.sys.command(program)
-            cmd.args = args.clone()
+            let cmd = host_command(program, args)
             cmd.cwd = repo.clone()
             let out = try { std.sys.run_bytes(cmd, 0)? } catch {
                 std.sys.IoError { .. } => return Msg.Ran { tag, ok: false, stdout: "", stderr: "could not run ${program}" }

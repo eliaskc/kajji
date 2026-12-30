@@ -18,6 +18,8 @@ pub const update_interval_ns: i64 = 1_800_000_000_000i64
 pub const update_github_url: str = "https://api.github.com/repos/eliaskc/kajji/releases/latest"
 /// The curl installer's URL.
 pub const update_install_url: str = "https://kajji.sh/install.sh"
+/// The same for Windows.
+pub const update_install_ps1_url: str = "https://kajji.sh/install.ps1"
 /// The mise tool spec the TypeScript app upgrades.
 pub const update_mise_tool: str = "github:eliaskc/kajji"
 /// The version the mock run pretends to install.
@@ -282,6 +284,11 @@ pub fn update_command_for(pm: update_Pm, version: str) -> Option<update_Command>
                 program: "mise",
                 args,
             })
+        },
+        .Curl if host_windows() => {
+            let script = "$$env:VERSION='${version}'; irm ${update_install_ps1_url} | iex"
+            let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+            .Some(update_Command { display: "irm ${update_install_ps1_url} | iex", program: "powershell", args })
         },
         .Curl => {
             let script = "export VERSION=${version}; curl -fsSL ${update_install_url} | bash"

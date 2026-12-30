@@ -233,6 +233,21 @@ test "update_listing_checks follows the TypeScript order and path hint" {
     assert yarn_path[1].pm == update_Pm.Brew
 }
 
+/// Checks the command that runs the installer from kajji.sh for `version`.
+priv fn update_test_installer(program: str, args: Vec<str>, version: str) needs { std.test.Asserts } {
+    let script = args[args.len() - 1].clone()
+    if host_windows() {
+        assert program == "powershell"
+        assert script == "$$env:VERSION='${version}'; irm https://kajji.sh/install.ps1 | iex"
+    } else {
+        assert program == "/bin/sh"
+        assert args.len() == 2
+        assert args[0] == "-c"
+        assert script.contains("export VERSION=${version};")
+        assert script.contains("curl -fsSL https://kajji.sh/install.sh | bash")
+    }
+}
+
 test "update_command_for builds the update command for every install method" {
     if update_command_for(update_Pm.Npm, "0.21.0") is .Some(c) {
         assert c.display == "npm install -g kajji@0.21.0"
@@ -287,12 +302,8 @@ test "update_command_for builds the update command for every install method" {
         assert false
     }
     if update_command_for(update_Pm.Curl, "0.21.0") is .Some(c) {
-        assert c.display == "curl -fsSL https://kajji.sh/install.sh | bash"
-        assert c.program == "/bin/sh"
-        assert c.args.len() == 2
-        assert c.args[0] == "-c"
-        assert c.args[1].contains("export VERSION=0.21.0;")
-        assert c.args[1].contains("curl -fsSL https://kajji.sh/install.sh | bash")
+        update_test_installer(c.program, c.args, "0.21.0")
+        assert c.args[c.args.len() - 1].contains(c.display)
     } else {
         assert false
     }
@@ -468,11 +479,7 @@ test "update_ran records a failed install with the manual install hint" {
     assert s.update_pm == update_Pm.Curl
     if s.outbox[0] is Req.Run { tag, program, args } {
         assert tag == "update.run"
-        assert program == "/bin/sh"
-        assert args.len() == 2
-        assert args[0] == "-c"
-        assert args[1].contains("export VERSION=${latest};")
-        assert args[1].contains("curl -fsSL https://kajji.sh/install.sh | bash")
+        update_test_installer(program, args, latest)
     } else {
         assert false
     }
@@ -486,7 +493,7 @@ test "update_ran records a failed install with the manual install hint" {
     assert s.command_log[1].output[0].s == "Failed to update kajji to v${latest}."
     let joined = update_test_text_of(s.command_log[1].output)
     assert joined.contains("To install manually, run:")
-    assert joined.contains("curl -fsSL https://kajji.sh/install.sh | bash")
+    assert joined.contains(if host_windows() { "irm https://kajji.sh/install.ps1 | iex" } else { "curl -fsSL https://kajji.sh/install.sh | bash" })
     assert s.notice == ""
 
     // The command's own stderr is shown when there is one.
