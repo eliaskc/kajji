@@ -1,6 +1,6 @@
 Package {
     name: "kajji"
-    version: "0.21.0"
+    version: "0.22.0"
     entry: "kajji.main"
     src: "src"
     ffi: Ffi {}

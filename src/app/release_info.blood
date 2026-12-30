@@ -2,11 +2,25 @@
 /// writes this file from `package.blood` and `CHANGELOG.md`; do not edit it by hand.
 namespace kajji
 
-pub const release_version: str = "0.21.0"
+pub const release_version: str = "0.22.0"
 
 /// The full text of `CHANGELOG.md` at build time.
 pub fn release_changelog() -> str {
     r#"# Changelog
+
+## 0.22.0
+
+### new
+- windows support: `kajji-windows-x64` builds on npm and github releases, hooks run in git for windows' shell, and the editor defaults to notepad ([#154](../../pull/154), [#152](../../pull/152), [#149](../../pull/149), [#147](../../pull/147), [#148](../../pull/148), [#150](../../pull/150), [#151](../../pull/151), [#146](../../pull/146))
+- `install.ps1` installer that adds kajji to path, with update and uninstall working on windows ([#153](../../pull/153))
+
+### improved
+- perf: last known pr numbers show at startup ([`9fff759`](../../commit/9fff759))
+
+### fixed
+- ux: a file saved while kajji starts now updates the log ([#145](../../pull/145))
+- pr numbers show in repos with many bookmarks ([`8efc38b`](../../commit/8efc38b))
+- perf: kajji remembers which bookmarked commits are empty instead of checking again ([`79e8ea0`](../../commit/79e8ea0))
 
 ## 0.21.0
 
