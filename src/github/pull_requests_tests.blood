@@ -531,6 +531,34 @@ test "github PR refresh enqueues the remote, repo and GraphQL commands" {
     assert github_test_last_run(s).tag == "github.prs.data"
 }
 
+test "github PR refresh lists the open pull requests when there are many bookmarks" {
+    let s = github_test_state()
+    s.github_prs_enabled = true
+    s.github_prs_repo = "acme/repo"
+    s.bookmarks = []
+    for i in 0..GITHUB_PRS_MAX_HEADS { s.bookmarks.push(Bookmark { name: "b${i}", change_id: "c${i}" }) }
+    s.outbox.clear()
+    github_prs_refresh(mut s)
+    assert github_test_last_run(s).tag == "github.prs.data"
+    s.github_prs_loading = false
+
+    s.bookmarks.push(Bookmark { name: "feature", change_id: "abc" })
+    github_prs_refresh(mut s)
+    let run = github_test_last_run(s)
+    assert run.tag == "github.prs.list" && run.program == "gh"
+    assert run.args.contains("--paginate") && run.args.contains("owner=acme") && run.args.contains("name=repo")
+    // The size of the query does not depend on the number of bookmarks.
+    assert run.args[run.args.len() - 1] == "query=${github_prs_list_query()}"
+
+    let first = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[{\"number\":42,\"headRefName\":\"feature\",\"state\":\"OPEN\"}],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"x\"}}}}}"
+    let second = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[{\"number\":7,\"headRefName\":\"b1\",\"state\":\"OPEN\"}],\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null}}}}}"
+    github_ran(mut s, "github.prs.list", true, "${first}\n${second}\n", "")
+    assert !s.github_prs_loading
+    assert github_pr_number(s.github_prs, "feature") == .Some(42)
+    assert github_pr_number(s.github_prs, "b1") == .Some(7)
+    assert github_parse_pr_pages(false, first).len() == 0
+}
+
 test "github PR refresh falls back to gh repo view and fails silently" {
     let s = github_test_state()
     s.github_prs_enabled = true

@@ -1,7 +1,12 @@
 /// Pull request metadata fetched in the background from GitHub, and the bookmarks row marker.
-/// The fetch mirrors the TypeScript app: one GraphQL query for the local bookmarks, keyed by
-/// branch name. It fails silently when `gh` is missing or the repository is not on GitHub.
+/// With few local bookmarks one GraphQL query asks about each of them. With many, that query is
+/// too big for GitHub (it answers 502), so all open pull requests are listed instead. The result
+/// is keyed by branch name. It fails silently when `gh` is missing or the repository is not on
+/// GitHub.
 namespace kajji
+
+/// The most bookmarks to ask about one by one. Above this, the open pull requests are listed.
+pub const GITHUB_PRS_MAX_HEADS: u64 = 50
 
 /// One open pull request from the GitHub GraphQL answer.
 @derive(Eq, Show)
@@ -51,6 +56,18 @@ pub fn github_prs_query(heads: Vec<str>) -> str {
     query.push(body)
     query.push("  }\n")
     query.push("}")
+    query
+}
+
+/// Lists every open pull request, a page at a time: `gh api graphql --paginate` fills in
+/// `endCursor` from the `pageInfo` of the page before.
+pub fn github_prs_list_query() -> str {
+    let query = "query OpenPullRequests($$owner: String!, $$name: String!, $$endCursor: String) {\n"
+    query.push("  repository(owner: $$owner, name: $$name) {\n")
+    query.push("    pullRequests(first: 100, after: $$endCursor, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {\n")
+    query.push("      pageInfo { hasNextPage endCursor }\n")
+    query.push("      nodes { number url headRefName baseRefName state merged updatedAt createdAt }\n")
+    query.push("    }\n  }\n}")
     query
 }
 
@@ -192,6 +209,16 @@ pub fn github_parse_prs(ok: bool, stdout: str) -> Vec<GithubPr> {
     out
 }
 
+/// Parse the answer to `github_prs_list_query`: one JSON document per line, one line per page.
+pub fn github_parse_pr_pages(ok: bool, stdout: str) -> Vec<GithubPr> {
+    let out: Vec<GithubPr> = []
+    if !ok { return out }
+    for page in stdout.lines() {
+        for pr in github_parse_prs(true, page) { github_pr_add(mut out, pr.clone()) }
+    }
+    out
+}
+
 /// The pull request for a branch name.
 pub fn github_pr_for_branch(prs: Vec<GithubPr>, branch: str) -> Option<GithubPr> {
     for i in 0..prs.len() {
@@ -227,6 +254,12 @@ priv fn github_pr_start_query(mut s: State, heads: Vec<str>) {
     if parts.len() != 2 {
         s.github_prs_loading = false
         s.github_prs = []
+        return
+    }
+    if heads.len() > GITHUB_PRS_MAX_HEADS {
+        // `--jq .` prints each page on a line of its own.
+        let args: Vec<str> = ["api", "graphql", "--paginate", "--jq", ".", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "-f", "query=${github_prs_list_query()}"]
+        github_pr_enqueue(mut s, "github.prs.list", "gh", args)
         return
     }
     let query = github_prs_query(heads)
@@ -304,6 +337,11 @@ pub fn github_prs_ran(mut s: State, tag: str, ok: bool, stdout: str) {
     if tag == "github.prs.data" {
         s.github_prs_loading = false
         s.github_prs = github_parse_prs(ok, stdout)
+        return
+    }
+    if tag == "github.prs.list" {
+        s.github_prs_loading = false
+        s.github_prs = github_parse_pr_pages(ok, stdout)
         return
     }
 }
