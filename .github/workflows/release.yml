@@ -364,7 +364,13 @@ jobs:
             runner: ubuntu-22.04
           - target: linux-arm64
             runner: ubuntu-22.04-arm
+          - target: windows-x64
+            runner: windows-latest
     steps:
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.source.outputs.sha }}
@@ -425,6 +431,8 @@ jobs:
             runner: ubuntu-22.04
           - target: linux-arm64
             runner: ubuntu-22.04-arm
+          - target: windows-x64
+            runner: windows-latest
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -432,11 +440,13 @@ jobs:
           path: dist/kajji-${{ matrix.target }}
 
       - name: Smoke-test binary
+        shell: bash
         env:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -euo pipefail
           BIN="dist/kajji-${{ matrix.target }}/bin/kajji"
+          if [[ "$RUNNER_OS" == Windows ]]; then BIN="$BIN.exe"; fi
           chmod +x "$BIN"
           OUTPUT=$("$BIN" --version)
           echo "$OUTPUT"
@@ -494,7 +504,7 @@ jobs:
             target=$(basename "$dir")
             mkdir -p "dist/$target"
             cp -r "$dir"/. "dist/$target"/
-            chmod +x "dist/$target/bin/kajji"
+            chmod +x "dist/$target"/bin/kajji*
           done
           ls -la dist/
 
@@ -548,6 +558,7 @@ jobs:
             dist/kajji-darwin-x64.zip
             dist/kajji-linux-x64.tar.gz
             dist/kajji-linux-arm64.tar.gz
+            dist/kajji-windows-x64.zip
 
       # Push the tap update only after the GitHub release exists so brew users
       # never see a formula whose download URLs 404.

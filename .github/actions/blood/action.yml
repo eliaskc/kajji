@@ -1,5 +1,5 @@
 name: Install Blood
-description: The Blood version that package.blood asks for, with its packages cached and Clang on Linux.
+description: The Blood version that package.blood asks for, with its packages cached and Clang on Linux. On Windows, Clang comes with the runner.
 runs:
   using: composite
   steps:
@@ -15,6 +15,7 @@ runs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
     - name: Cache Blood toolchain
+      if: runner.os != 'Windows'
       uses: actions/cache@v4
       with:
         path: ~/.blood/toolchains/v${{ steps.blood.outputs.version }}
@@ -23,7 +24,9 @@ runs:
     - name: Cache Blood packages
       uses: actions/cache@v4
       with:
-        path: ~/.cache/blood
+        path: |
+          ~/.cache/blood
+          ~/AppData/Local/blood/cache/v1/pkgs
         key: blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-${{ hashFiles('package.lock', 'tests/package.lock') }}
         restore-keys: |
           blood-packages-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-
@@ -65,6 +68,7 @@ runs:
         [ "$(clang -dumpversion | cut -d. -f1)" -ge 16 ] || { echo "::error::Clang 16+ is required"; exit 1; }
 
     - name: Install Blood
+      if: runner.os != 'Windows'
       shell: bash
       run: |
         set -euo pipefail
@@ -73,3 +77,16 @@ runs:
           | sh -s -- --root "$HOME/.blood" --version "$VERSION" --repo anomalyco/blood
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
         "$HOME/.blood/bin/blood" --version
+
+    - name: Install Blood on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $version = "${{ steps.blood.outputs.version }}"
+        $script = Join-Path $env:RUNNER_TEMP install.ps1
+        Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
+        $root = Join-Path $env:RUNNER_TEMP blood
+        & $script -Version $version -InstallRoot $root -NoPathUpdate
+        Join-Path $root bin | Out-File -FilePath $env:GITHUB_PATH -Append
+        & (Join-Path $root bin\blood.exe) --version
+        clang --version

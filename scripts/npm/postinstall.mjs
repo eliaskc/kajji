@@ -7,11 +7,12 @@ import { fileURLToPath } from "node:url"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-const platformMap = { darwin: "darwin", linux: "linux" }
+const platformMap = { darwin: "darwin", linux: "linux", win32: "windows" }
 const archMap = { x64: "x64", arm64: "arm64" }
 
 const platform = platformMap[os.platform()]
-const arch = archMap[os.arch()]
+// Windows on ARM runs x64 programs.
+const arch = platform === "windows" ? "x64" : archMap[os.arch()]
 
 if (!platform || !arch) {
     console.log(`Unsupported platform: ${os.platform()}-${os.arch()}`)
@@ -31,7 +32,7 @@ try {
     process.exit(0)
 }
 
-const binaryPath = path.join(packageDir, "bin", "kajji")
+const binaryPath = path.join(packageDir, "bin", platform === "windows" ? "kajji.exe" : "kajji")
 const targetPath = path.join(__dirname, "..", "bin", "kajji-binary")
 
 if (!fs.existsSync(binaryPath)) {

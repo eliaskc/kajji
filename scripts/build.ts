@@ -2,15 +2,16 @@
  * Build script for kajji - compiles native binaries with Blood.
  *
  * Usage: bun scripts/build.ts [--target <platform>]
- * Platforms: darwin-arm64, darwin-x64, linux-x64, linux-arm64
+ * Platforms: darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64
  *
  * Without --target, builds every target the host can build: on an Apple
  * Silicon Mac both macOS targets (the x64 one is cross-compiled), and on
- * Linux the host's own target. Linux binaries must be built on Linux.
+ * Linux and Windows the host's own target. Linux binaries must be built on
+ * Linux, and Windows ones on Windows.
  */
 
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { info } from "./npm/info"
 import { readVersion } from "./stamp"
@@ -24,6 +25,7 @@ const allTargets = {
     "darwin-x64": { os: "darwin", arch: "x64", blood: "macos-x64" },
     "linux-x64": { os: "linux", arch: "x64", blood: "linux-x64" },
     "linux-arm64": { os: "linux", arch: "arm64", blood: "linux-arm64" },
+    "windows-x64": { os: "win32", arch: "x64", blood: "windows-x64" },
 } as const
 
 type TargetName = keyof typeof allTargets
@@ -34,6 +36,7 @@ const hostTargets: Record<string, TargetName[]> = {
     "darwin-arm64": ["darwin-arm64", "darwin-x64"],
     "linux-x64": ["linux-x64"],
     "linux-arm64": ["linux-arm64"],
+    "win32-x64": ["windows-x64"],
 }
 
 const where = {
@@ -41,7 +44,19 @@ const where = {
     "darwin-x64": "on an Apple Silicon Mac (Blood cross-compiles it for Intel)",
     "linux-x64": "on Linux x64",
     "linux-arm64": "on Linux arm64",
+    "windows-x64": "on Windows x64",
 }
+
+/**
+ * Extra options for the Windows linker, which reads them from `LINK`. Blood links
+ * Microsoft's runtime as DLLs, and one of them, VCRUNTIME140.dll, doesn't come with
+ * Windows. This links that part into the program instead. Can go when Blood does it
+ * itself: https://github.com/anomalyco/blood/issues/1470
+ */
+const windowsLink = [
+    "libcmt.lib libvcruntime.lib ucrt.lib",
+    "/NODEFAULTLIB:msvcrt /NODEFAULTLIB:vcruntime /NODEFAULTLIB:libucrt",
+].join(" ")
 
 const host = `${process.platform}-${process.arch}`
 
@@ -98,7 +113,7 @@ if (targets.length === 0) {
     fail(
         process.platform === "darwin" && process.arch === "x64"
             ? `Cannot build on ${host}: Blood publishes no compiler toolchain for Intel Macs; build on an Apple Silicon Mac.`
-            : `Cannot build on ${host}: supported build hosts are darwin-arm64, linux-x64 and linux-arm64.`,
+            : `Cannot build on ${host}: supported build hosts are darwin-arm64, linux-x64, linux-arm64 and windows-x64.`,
     )
 }
 
@@ -124,7 +139,9 @@ for (const targetName of targets) {
     const target = allTargets[targetName]
     const name = `kajji-${targetName}`
     const outdir = join(root, "dist", name)
-    const outfile = join(outdir, "bin", "kajji")
+    const windows = targetName === "windows-x64"
+    const binary = windows ? "kajji.exe" : "kajji"
+    const outfile = join(outdir, "bin", binary)
 
     console.log(`Building ${name} (${target.blood})...`)
     // Only this target's folder: a second run for another target keeps the first one's output.
@@ -135,7 +152,11 @@ for (const targetName of targets) {
         execFileSync("blood", ["build", "--release", "--target", target.blood, "-o", outfile], {
             cwd: root,
             stdio: "inherit",
+            env: windows ? { ...process.env, LINK: windowsLink } : process.env,
         })
+        if (windows && readFileSync(outfile).includes("VCRUNTIME140")) {
+            throw new Error("kajji.exe still needs VCRUNTIME140.dll, which Windows does not have")
+        }
         chmodSync(outfile, 0o755)
 
         const platformPkg = {
@@ -143,9 +164,10 @@ for (const targetName of targets) {
             version,
             description: `kajji binary for ${target.os} ${target.arch}`,
             os: [target.os],
-            cpu: [target.arch],
+            // Windows on ARM runs x64 programs.
+            cpu: windows ? ["x64", "arm64"] : [target.arch],
             bin: {
-                kajji: "./bin/kajji",
+                kajji: `./bin/${binary}`,
             },
             repository: info.repository,
             license: info.license,
