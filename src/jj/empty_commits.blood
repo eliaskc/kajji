@@ -84,11 +84,7 @@ pub fn empty_commits_fill(repo: str, home: str, mut bookmarks: Vec<Bookmark>, qu
     let path = empty_commits_path(home, repo)
     let known: Map<str, bool> = Map.new()
     if !home.is_empty() {
-        let text: str = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
-        }
-        empty_commits_read(mut known, text)
+        empty_commits_read(mut known, std.sys.Fs.read_text(path) ?? "")
     }
     if !quick {
         let unknown = empty_commits_unknown(bookmarks, known)

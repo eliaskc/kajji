@@ -564,7 +564,7 @@ test "saved pull requests read back the same and stay until GitHub answers" {
         branch: "fix/a\"b", number: 42, url: "https://github.com/acme/repo/pull/42", state: "OPEN",
         base: "main", updated_at: "2026-01-02T00:00:00Z", created_at: "2026-01-01T00:00:00Z",
     }
-    let prs: Vec<GithubPr> = [pr.clone(), GithubPr { branch: "feature", number: 7, state: "OPEN" }]
+    let prs: Vec<GithubPr> = [pr, GithubPr { branch: "feature", number: 7, state: "OPEN" }]
     assert github_parse_prs(true, github_prs_cache_text(prs)) == prs
     assert github_parse_prs(true, github_prs_cache_text([])).len() == 0
 
