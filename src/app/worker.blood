@@ -57,6 +57,7 @@ priv fn worker_serve(repo: str, host: HostInfo, move req: Req) -> Msg needs { st
             Msg.Ran { tag, ok, stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr) }
         }
         .LocalState { wanted } => Msg.LocalStateLoaded { wanted, local: local_state_read(repo, host) },
+        .Repair { plan } => Msg.Repaired { result: recovery_repair(plan) },
         .RepoState => Msg.RepoState { state: auto_refresh_read(repo) },
         // Served by `worker_run_op`, which needs the inbox to report output as it comes.
         .Op { command, .. } => Msg.OpDone { entry: CmdEntry { command, ok: false, output: [] } },

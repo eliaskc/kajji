@@ -575,6 +575,8 @@ pub enum Msg {
     Ran { tag: str, ok: bool, stdout: str, stderr: str }
     /// The answer to `Req.LocalState`.
     LocalStateLoaded { wanted: LocalStateFor, local: LocalState }
+    /// The answer to `Req.Repair`.
+    Repaired { result: RecoveryResult }
     /// The animation ticker's monotonic clock reading: draw the next animation frame if visible.
     Tick { now_ns: u64 }
     /// The watcher saw files change (see `app/auto_refresh.blood`).
@@ -622,6 +624,8 @@ pub enum Req {
     Run { tag: str, program: str, args: Vec<str> }
     /// Read kajji's own files. Answers `Msg.LocalStateLoaded` for the same part of the app.
     LocalState { wanted: LocalStateFor }
+    /// Replace broken repository metadata. Answers `Msg.Repaired`.
+    Repair { plan: RecoveryPlan }
 }
 
 /// Leaves the screen to `jj` run with `args`, for commands that ask the user things themselves.

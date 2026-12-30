@@ -1,0 +1,221 @@
+/// Replaces broken repository metadata with a new jj repository. Runs on a worker thread.
+///
+/// The old metadata is moved aside first and moved back when any later step fails, so a failed
+/// repair leaves the folder as it was.
+namespace kajji
+
+/// What to repair and how, as chosen on the recovery screen.
+pub struct RecoveryPlan {
+    /// The folder holding the broken metadata.
+    path: str = ""
+    /// Delete the old metadata at the end instead of keeping a backup.
+    remove: bool = false
+    colocate: bool = true
+    broken_jj: bool = false
+    broken_git: bool = false
+}
+
+pub struct RecoveryResult {
+    ok: bool = false
+    log: Vec<RecoveryLogEntry> = []
+    /// Why it failed.
+    error: str = ""
+}
+
+/// One piece of old metadata on its way: `.jj` or `.git`.
+priv struct RepairItem {
+    /// Where it belongs.
+    home: str = ""
+    /// Where it waits while the new repository is made.
+    stage: str = ""
+    /// Its place among the backups in the new `.jj`.
+    archive: str = ""
+    archived: bool = false
+}
+
+priv struct Repair {
+    id: str = ""
+    items: Vec<RepairItem> = []
+    log: Vec<RecoveryLogEntry> = []
+}
+
+priv fn Repair.step(mut r: Repair, label: str, ok: bool, output: str) {
+    r.log.push(RecoveryLogEntry { label: label.clone(), ok, output: output.clone() })
+}
+
+/// Moves a file or folder. Returns why it could not, or "".
+priv fn repair_move(from: str, to: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "${from}: ${host_io_reason(kind)}",
+    }
+}
+
+priv fn repair_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Deletes a file or folder. Returns why it could not, or "".
+priv fn repair_delete(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: at } => "${at}: ${host_io_reason(kind)}",
+    }
+}
+
+/// Runs jj in `path` and returns whether it worked and everything it printed.
+priv fn repair_jj(path: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("jj")
+    cmd.args = args.clone()
+    cmd.cwd = path.clone()
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { .. } => return (false, "kajji: could not run jj. Is it installed?")
+    }
+    if out.spawn is .Some(_) { return (false, "kajji: could not run jj. Is it installed?") }
+    let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    text.push(std.text.from_utf8_lossy(out.stderr))
+    (ok, text.trim())
+}
+
+/// Puts the old metadata back where it was and drops what replaced it. Returns whether it worked.
+priv fn repair_restore(mut r: Repair) -> bool needs { std.sys.Fs } {
+    let error = ""
+    for i in 0..r.items.len() {
+        let item = r.items[i].clone()
+        // Without the old metadata at hand, what stands in its place is all there is.
+        if !repair_exists(item.stage) { continue }
+        let fresh = "${item.home}.kajji-new-${r.id}"
+        if repair_exists(item.home) { error = repair_move(item.home, fresh) }
+        if !error.is_empty() { break }
+        error = repair_move(item.stage, item.home)
+        if !error.is_empty() { break }
+        let _ = repair_delete(fresh)
+    }
+    r.step("Restore old metadata", error.is_empty(), error)
+    error.is_empty()
+}
+
+/// Ends a repair that failed because of `cause`, after putting the old metadata back.
+priv fn repair_give_up(move r: Repair, cause: str) -> RecoveryResult needs { std.sys.Fs } {
+    let restored = repair_restore(mut r)
+    let note = if restored { "Nothing was changed." } else { "Could not restore the old metadata." }
+    RecoveryResult { ok: false, log: r.log.clone(), error: "${cause}\n${note}" }
+}
+
+/// Takes the archived metadata out of the new `.jj` again. Returns why it could not, or "".
+priv fn repair_unarchive(mut r: Repair) -> str needs { std.sys.Fs } {
+    for i in 0..r.items.len() {
+        if !r.items[i].archived { continue }
+        let error = repair_move(r.items[i].archive, r.items[i].stage)
+        if !error.is_empty() { return error }
+        r.items[i].archived = false
+    }
+    ""
+}
+
+/// `now` as `20261230-101500`, in UTC.
+priv fn repair_stamp(now: i64) -> str {
+    let iso = repos_iso_time(now)
+    let part: view str = iso[0..19]
+    part.to_owned().replace("-", "").replace(":", "").replace("T", "-")
+}
+
+pub fn recovery_repair(plan: RecoveryPlan) -> RecoveryResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let r = Repair {}
+    let nonce = std.sys.Fs.temp_seed(plan.path).1 % 1_000_000
+    r.id = "${repair_stamp(std.time.wall_ns())}-${nonce}"
+    let backups = "${plan.path}/.jj/kajji-backups"
+    let archive = "${backups}/${r.id}"
+    let names: Vec<str> = []
+    if plan.broken_jj { names.push(".jj") }
+    if plan.broken_git { names.push(".git") }
+    if names.len() == 0 {
+        return RecoveryResult { error: "No broken repository metadata was found" }
+    }
+    for name in names {
+        let bare: view str = name[1..name.len()]
+        r.items.push(RepairItem {
+            home: "${plan.path}/${name}",
+            stage: "${plan.path}/${name}.kajji-recovery-${r.id}",
+            archive: "${archive}/${bare}",
+        })
+    }
+    let what = std.text.join(names, " and ")
+
+    // 1. Out of the way.
+    let error = ""
+    for item in r.items {
+        if error.is_empty() { error = repair_move(item.home, item.stage) }
+    }
+    if !error.is_empty() {
+        // Only what was moved is moved back.
+        for item in r.items {
+            if repair_exists(item.stage) && !repair_exists(item.home) {
+                let _ = repair_move(item.stage, item.home)
+            }
+        }
+        r.step("Move ${what} aside", false, error)
+        return RecoveryResult { log: r.log.clone(), error: "Could not move ${what}: ${error}\nNothing was changed." }
+    }
+    r.step("Move ${what} aside", true, "")
+
+    // 2. A new repository.
+    let init: Vec<str> = if plan.colocate { ["git", "init", "--colocate"] } else { ["git", "init"] }
+    let (made, printed) = repair_jj(plan.path, init)
+    r.log.push(RecoveryLogEntry { label: "jj ${std.text.join(init, " ")}", kind: "jj", ok: made, output: printed.clone() })
+    if !made {
+        return repair_give_up(move r, if printed.is_empty() { "jj git init failed" } else { printed })
+    }
+
+    // 3. The old metadata goes into the new `.jj`, where neither jj nor git looks at it.
+    let keep = if plan.remove { "Keep old metadata until the check passes" } else { "Back up old metadata" }
+    try { std.sys.Fs.make_dir_all(archive)? } catch {
+        std.sys.IoError { kind, .. } => { error = "${archive}: ${host_io_reason(kind)}" }
+    }
+    for i in 0..r.items.len() {
+        if !error.is_empty() { break }
+        error = repair_move(r.items[i].stage, r.items[i].archive)
+        r.items[i].archived = error.is_empty()
+    }
+    if !error.is_empty() {
+        r.step(keep, false, error)
+        let _ = repair_unarchive(mut r)
+        return repair_give_up(move r, "Could not move the old metadata into .jj: ${error}")
+    }
+    r.step(keep, true, ".jj/kajji-backups/${r.id}/")
+
+    // 4. Can jj work with it?
+    let (works, answer) = repair_jj(plan.path, ["log", "--no-graph", "-r", "@", "-T", "commit_id"])
+    if !works {
+        r.step("Check new repository", false, answer)
+        let cause = if answer.is_empty() { "jj cannot open the new repository" } else { answer }
+        let stuck = repair_unarchive(mut r)
+        if !stuck.is_empty() {
+            return RecoveryResult {
+                log: r.log.clone(),
+                error: "${cause}\nCould not restore the old metadata: ${stuck}\nThe old metadata is in ${archive}",
+            }
+        }
+        return repair_give_up(move r, cause)
+    }
+    r.step("Check new repository", true, "")
+
+    let summary = "Recovered repository. Old metadata is in .jj/kajji-backups/${r.id}"
+    if plan.remove {
+        let left = repair_delete(archive)
+        r.step("Delete old metadata", left.is_empty(), left)
+        if left.is_empty() {
+            let _ = std.sys.Fs.remove(backups) ?? ()
+            summary = "Recovered repository"
+        } else {
+            summary = "Recovered repository, but some old metadata could not be deleted"
+        }
+    }
+    r.log.push(RecoveryLogEntry { label: summary, kind: "info" })
+    RecoveryResult { ok: true, log: r.log.clone() }
+}
