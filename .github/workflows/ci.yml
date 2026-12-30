@@ -216,61 +216,82 @@ jobs:
         run: blood test
 
   # ---------------------------------------------------------------------------
-  # Windows is not released. This job only shows how far the app is from
-  # building and running there, and never fails the run.
+  # Everything for Windows in one job: checks, the release build, unit tests and
+  # the terminal tests against that build.
   # ---------------------------------------------------------------------------
   windows:
-    name: Windows (experiment)
+    name: Windows
     runs-on: windows-latest
     timeout-minutes: 30
-    continue-on-error: true
-    defaults:
-      run:
-        shell: pwsh
+    env:
+      JJ_USER: kajji-ci
+      JJ_EMAIL: kajji-ci@users.noreply.github.com
     steps:
+      # Tests compare files byte for byte.
       - name: Keep LF line endings
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
+        run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
-      - name: Install Blood
-        run: |
-          $version = (Select-String -Path package.blood -Pattern 'toolchain:\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $script = Join-Path $env:RUNNER_TEMP install.ps1
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
-          $root = Join-Path $env:RUNNER_TEMP blood
-          & $script -Version $version -InstallRoot $root -NoPathUpdate
-          Join-Path $root bin | Out-File -FilePath $env:GITHUB_PATH -Append
-          & (Join-Path $root bin\blood.exe) --version
-          clang --version
-
-      - name: Check
-        if: always()
-        run: blood check
-
-      - name: Build
-        if: always()
-        run: blood build -o kajji.exe
-
-      - name: Run --version and --help
-        if: always()
-        run: |
-          .\kajji.exe --version
-          .\kajji.exe --help
-
-      - name: Upload the binary to try on a real machine
-        if: always()
-        uses: actions/upload-artifact@v6
+      - uses: oven-sh/setup-bun@v2
         with:
-          name: kajji-windows-x64-experiment
-          path: kajji.exe
-          if-no-files-found: ignore
-          retention-days: 7
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: ./.github/actions/blood
+
+      - name: Install jj
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/jj"
+          cd "$RUNNER_TEMP/jj"
+          gh release download "v$JJ_VERSION" --repo jj-vcs/jj \
+            --pattern "jj-v$JJ_VERSION-x86_64-pc-windows-msvc.zip" --output jj.zip
+          /c/Windows/System32/tar.exe -xf jj.zip
+          cygpath -w "$PWD" >> "$GITHUB_PATH"
+          ./jj.exe --version
+
+      - run: blood check
+      - run: bun install --frozen-lockfile --cwd scripts
+
+      - name: Build binary
+        run: bun run scripts/build.ts --target windows-x64
 
       - name: Unit tests
-        if: always()
+        if: "!cancelled()"
         run: blood test
+
+      - name: Terminal tests
+        if: "!cancelled()"
+        working-directory: tests
+        env:
+          KAJJI_E2E_BIN: ${{ github.workspace }}/dist/kajji-windows-x64/bin/kajji.exe
+          BLOOD_JOBS: "2"
+        run: blood test workflows_tests.blood machine_tests.blood --timeout=120
+
+      # The archive only stands in for the one a release has.
+      - name: Install with install.ps1 and uninstall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive dist/kajji-windows-x64/bin/kajji.exe kajji.zip
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1' -PassThru
+          Start-Sleep 3
+          $env:KAJJI_INSTALL_FROM = 'http://127.0.0.1:8123/kajji.zip'
+          foreach ($run in 1..2) { Get-Content -Raw site/public/install.ps1 | Invoke-Expression }
+          Stop-Process $server
+          kajji --version
+          if ($LASTEXITCODE) { exit 1 }
+          kajji uninstall --force
+          if (Test-Path "$HOME\.kajji") { throw 'something is left in .kajji' }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kajji-windows-x64
+          path: dist/kajji-windows-x64
+          if-no-files-found: error
+          retention-days: 7
