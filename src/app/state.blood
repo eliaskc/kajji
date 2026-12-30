@@ -599,7 +599,7 @@ pub enum Req {
     /// The first `limit` revisions of `revset`.
     Log { gen: u64, revset: str, limit: u64 }
     /// `all` adds the bookmarks on remotes, which is slow in repositories with many.
-    /// `quick` skips the slow part of the list (see `jj_bookmark_args_for`). `seq` comes back
+    /// `quick` skips the slow part of the list (see `empty_commits_fill`). `seq` comes back
     /// in the answer.
     Bookmarks { all: bool, quick: bool, seq: u64 }
     /// Answers `Msg.RepoState`.

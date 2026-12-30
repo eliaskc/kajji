@@ -1,8 +1,8 @@
 /// The worker threads: everything that runs `jj`, `gh` or another program for the UI.
 namespace kajji
 
-/// Serves one request. Runs on the worker thread, so `jj` never blocks the screen.
-priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
+/// Serves one request. `home` is the user's home folder, which only `main` can look up. Runs on the worker thread, so `jj` never blocks the screen.
+priv fn worker_serve(repo: str, home: str, move req: Req) -> Msg needs { std.sys.Process, std.sys.Fs } {
     match move req {
         .Log { gen, revset, limit } => {
             // One revision past the limit tells whether there are more.
@@ -18,7 +18,9 @@ priv fn worker_serve(repo: str, move req: Req) -> Msg needs { std.sys.Process, s
         }
         .Bookmarks { all, quick, seq } => {
             let out = jj_run(repo, jj_bookmark_args_for(all, quick), true)
-            Msg.BookmarksLoaded { all, quick, seq, bookmarks: if out.ok { jj_parse_bookmarks(out.stdout) } else { [] } }
+            let bookmarks: Vec<Bookmark> = if out.ok { jj_parse_bookmarks(out.stdout) } else { [] }
+            empty_commits_fill(repo, home, mut bookmarks, quick, seq)
+            Msg.BookmarksLoaded { all, quick, seq, bookmarks }
         }
         .Oplog { limit } => {
             let out = jj_run(repo, jj_oplog_args_limit(limit + 1), true)
@@ -122,12 +124,12 @@ priv fn worker_run_op(
     Msg.OpDone { entry: CmdEntry { command: command.clone(), ok, output: ansi_parse_lines(all) } }
 }
 
-priv fn worker(repo: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+priv fn worker(repo: str, home: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
     while (try reqs.recv()).ok() is .Some(req) {
         let msg = if req is Req.Op { command, args, hooks, home, verify } {
             worker_run_op(repo, command, args, hooks, home, verify, inbox, waker)
         } else {
-            worker_serve(repo, move req)
+            worker_serve(repo, home, move req)
         }
         if inbox.send(move msg).is_err() { return }
         let _ = waker.wake()

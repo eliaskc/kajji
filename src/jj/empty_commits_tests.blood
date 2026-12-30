@@ -1,0 +1,52 @@
+namespace kajji
+
+priv fn empty_commits_test_id(c: str) -> str {
+    let id = ""
+    for _ in 0..40 { id.push(c) }
+    id
+}
+
+priv fn empty_commits_test_bookmark(name: str, commit_id: str) -> Bookmark {
+    Bookmark { name: name.clone(), commit_id: commit_id.clone(), description: "work", description_display: "work", empty_label: "\u{1b}[38;5;2m(empty) \u{1b}[39m" }
+}
+
+test "only commits that are not known yet are asked about, each once" {
+    let a = empty_commits_test_id("a")
+    let b = empty_commits_test_id("b")
+    let c = empty_commits_test_id("c")
+    let list: Vec<Bookmark> = [
+        empty_commits_test_bookmark("one", a),
+        empty_commits_test_bookmark("two", b),
+        empty_commits_test_bookmark("also-two", b),
+        empty_commits_test_bookmark("three", c),
+        empty_commits_test_bookmark("deleted", ""),
+        empty_commits_test_bookmark("conflicted", "${a},${c}"),
+    ]
+    let known: Map<str, bool> = Map.new()
+    // A cut-off line and noise are no answers.
+    empty_commits_read(mut known, "${a} true\nbbbb true\n${b} tr\nnoise\n")
+    assert known.len() == 1
+    let unknown = empty_commits_unknown(list, known)
+    assert unknown.len() == 2 && unknown[0] == b && unknown[1] == c
+    let args = empty_commits_args(unknown, 0, 2)
+    assert args.contains("${b}|${c}") && args.contains("--ignore-working-copy")
+
+    empty_commits_read(mut known, "${b} false\n")
+    empty_commits_label(mut list, known)
+    assert list[0].description == "(empty) work"
+    assert list[0].description_display == "\u{1b}[38;5;2m(empty) \u{1b}[39mwork"
+    for i in 1..list.len() { assert list[i].description == "work" }
+}
+
+test "the saved commits read back, and too many are cut to those in use" {
+    let a = empty_commits_test_id("a")
+    let b = empty_commits_test_id("b")
+    let known: Map<str, bool> = Map.new()
+    known.insert(a.clone(), true)
+    known.insert(b.clone(), false)
+    let list: Vec<Bookmark> = [empty_commits_test_bookmark("two", b)]
+    let back: Map<str, bool> = Map.new()
+    empty_commits_read(mut back, empty_commits_text(known, list, 2))
+    assert back.len() == 2 && back.get_cloned(a) == .Some(true) && back.get_cloned(b) == .Some(false)
+    assert empty_commits_text(known, list, 1) == "${b} false\n"
+}

@@ -116,12 +116,13 @@ pub fn main() -> u8 {
             let watch_stop = std.sync.Channel.new<u8>(1)
             defer std.sync.Channel.release(watch_stop)
             let waker = wake.waker()
+            let home = state.start.home.clone()
             let watched = if state.screen != AppScreen.Main { "" } else { repo.clone() }
             scope {
                 // A few workers, so a slow read (bookmarks in a big repository) doesn't hold up the rest.
-                let task = fork { worker(repo, reqs, inbox, waker) }
-                let task2 = fork { worker(repo, reqs, inbox, waker) }
-                let task3 = fork { worker(repo, reqs, inbox, waker) }
+                let task = fork { worker(repo, home, reqs, inbox, waker) }
+                let task2 = fork { worker(repo, home, reqs, inbox, waker) }
+                let task3 = fork { worker(repo, home, reqs, inbox, waker) }
                 let tick_task = fork { start_screen_ticker_loop(tick_ctl, inbox, waker) }
                 let watch_task = fork { auto_refresh_loop(watched, watch_stop, inbox, waker) }
                 state.repo_checking = false

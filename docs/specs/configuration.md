@@ -10,6 +10,7 @@
 - **State:** `~/.local/state/kajji/state.json`
 - **Comments:** `~/.local/state/kajji/repos/<repo-hash>/comments.json`
 - **Pull requests:** `~/.local/state/kajji/repos/<repo-hash>/pull-requests.json`, the last known PR numbers, shown until GitHub answers
+- **Empty commits:** `~/.local/state/kajji/repos/<repo-hash>/empty-commits.txt`, which bookmarked commits are empty. Safe to delete, like the pull requests
 
 Config is user-editable JSONC (comments and trailing commas are supported). State is runtime-managed. The config path comes from `$HOME` (it does not use `XDG_CONFIG_HOME`).
 

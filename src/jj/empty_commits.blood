@@ -1,0 +1,116 @@
+/// Which commits are empty, remembered on disk for the "(empty)" labels of the bookmarks.
+///
+/// jj has to diff a commit to know, which takes a second per thousand. The answer never changes
+/// for a commit id, so each commit is asked about once. The file holds what `jj` printed for
+/// `empty_commits_args`: a commit id and "true" or "false" per line.
+namespace kajji
+
+/// Above this many commits the file drops those that no listed bookmark points to.
+priv const empty_commits_max: u64 = 20_000
+
+/// The most commits to ask `jj` about at once, which keeps its command line short enough.
+priv const empty_commits_batch: u64 = 1000
+
+pub fn empty_commits_path(home: str, repo: str) -> str {
+    "${cli_repo_state_dir(home, repo)}/empty-commits.txt"
+}
+
+/// Asks `jj` whether each of the commits `ids[from..to]` is empty.
+pub fn empty_commits_args(ids: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let revset = ""
+    for i in from..to {
+        if !revset.is_empty() { revset.push("|") }
+        revset.push(ids[i])
+    }
+    ["--ignore-working-copy", "log", "--no-graph", "-r", revset, "-T", "commit_id ++ \" \" ++ empty ++ \"\\n\""]
+}
+
+/// Adds the lines of `text` to `known`. Skips lines that are not a whole answer.
+pub fn empty_commits_read(mut known: Map<str, bool>, text: str) {
+    for l in text.lines() {
+        let parts = l.split(" ")
+        if parts.len() != 2 || parts[0].len() < 40 { continue }
+        if parts[1] == "true" { known.insert(parts[0].clone(), true) }
+        if parts[1] == "false" { known.insert(parts[0].clone(), false) }
+    }
+}
+
+/// The text of the file for `known`. When that is too much, only for what `bookmarks` point to.
+pub fn empty_commits_text(known: Map<str, bool>, bookmarks: Vec<Bookmark>, max: u64) -> str {
+    let ids = known.keys()
+    if ids.len() > max { ids = empty_commits_targets(bookmarks) }
+    let out = ""
+    for id in ids {
+        if known.get_cloned(id) is .Some(empty) { out.push("${id} ${empty}\n") }
+    }
+    out
+}
+
+/// The commits `bookmarks` point to, each once. Conflicted bookmarks have several targets and
+/// come from `jj` with their labels, so they are left out.
+pub fn empty_commits_targets(bookmarks: Vec<Bookmark>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for b in bookmarks {
+        if b.commit_id.is_empty() || b.commit_id.contains(",") || seen.contains(b.commit_id) { continue }
+        seen.insert(b.commit_id.clone(), true)
+        out.push(b.commit_id.clone())
+    }
+    out
+}
+
+/// The commits `bookmarks` point to that `known` says nothing about.
+pub fn empty_commits_unknown(bookmarks: Vec<Bookmark>, known: Map<str, bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in empty_commits_targets(bookmarks) {
+        if !known.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Puts jj's "(empty)" label in front of the description of each bookmark on an empty commit.
+pub fn empty_commits_label(mut bookmarks: Vec<Bookmark>, known: Map<str, bool>) {
+    for i in 0..bookmarks.len() {
+        if !(known.get_cloned(bookmarks[i].commit_id) ?? false) { continue }
+        let display = "${bookmarks[i].empty_label}${bookmarks[i].description_display}"
+        bookmarks[i].description = ansi_strip(display).trim()
+        bookmarks[i].description_display = display
+    }
+}
+
+/// Labels the bookmarks on empty commits. `quick` uses only what is known already. Otherwise
+/// this asks `jj` about the rest and remembers the answers; `seq` tells apart two writers.
+pub fn empty_commits_fill(repo: str, home: str, mut bookmarks: Vec<Bookmark>, quick: bool, seq: u64) needs { std.sys.Process, std.sys.Fs } {
+    let path = empty_commits_path(home, repo)
+    let known: Map<str, bool> = Map.new()
+    if !home.is_empty() {
+        let text: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        empty_commits_read(mut known, text)
+    }
+    if !quick {
+        let unknown = empty_commits_unknown(bookmarks, known)
+        let before = known.len()
+        let from: u64 = 0
+        while from < unknown.len() {
+            let to = std.num.min<u64>(from + empty_commits_batch, unknown.len())
+            let out = jj_run(repo, empty_commits_args(unknown, from, to), false)
+            if out.ok { empty_commits_read(mut known, out.stdout) }
+            from = to
+        }
+        if known.len() > before && !home.is_empty() {
+            // Written beside the file and moved, so a reader never sees half of it.
+            let part = "${path}.${seq}.part"
+            update_write_text_file(cli_repo_state_dir(home, repo), part, empty_commits_text(known, bookmarks, empty_commits_max))
+            let _ = try {
+                std.sys.Fs.rename(part, path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    empty_commits_label(mut bookmarks, known)
+}

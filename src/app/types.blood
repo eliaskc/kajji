@@ -77,6 +77,8 @@ pub struct Bookmark {
     description: str = ""
     /// The description as jj styles it (ANSI included), with its `(empty) ` and placeholders.
     description_display: str = ""
+    /// jj's "(empty) " label (ANSI included), for `empty_commits_label`.
+    empty_label: str = ""
 }
 
 @derive(Copy, Eq, Show)

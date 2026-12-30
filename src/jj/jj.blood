@@ -60,7 +60,7 @@ priv fn jj_log_template() -> str {
 }
 
 priv fn jj_bookmark_template() -> str {
-    r#""__BJ__" ++ name ++ "__BJ__" ++ label("bookmark name", name) ++ "__BJ__" ++ if(remote, remote, "") ++ "__BJ__" ++ pad_end(8, truncate_end(8, coalesce(if(normal_target, format_short_change_id(normal_target.change_id()), ""), if(conflict, self.added_targets().map(|c| format_short_change_id(c.change_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_change_id(c.change_id())).join(","))))) ++ "__BJ__" ++ coalesce(if(normal_target, format_short_commit_id(normal_target.commit_id()), ""), if(conflict, self.added_targets().map(|c| format_short_commit_id(c.commit_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_commit_id(c.commit_id())).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.change_id(), ""), if(conflict, self.added_targets().map(|c| c.change_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.change_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.commit_id(), ""), if(conflict, self.added_targets().map(|c| c.commit_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.commit_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, if(normal_target.empty(), label("empty", "(empty) "), "") ++ if(normal_target.description().first_line(), normal_target.description().first_line(), label("description placeholder", "(no description set)")), ""), if(conflict, self.added_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", ")), if(conflict, self.removed_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", "))) ++ "\n""#
+    r#""__BJ__" ++ name ++ "__BJ__" ++ label("bookmark name", name) ++ "__BJ__" ++ if(remote, remote, "") ++ "__BJ__" ++ pad_end(8, truncate_end(8, coalesce(if(normal_target, format_short_change_id(normal_target.change_id()), ""), if(conflict, self.added_targets().map(|c| format_short_change_id(c.change_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_change_id(c.change_id())).join(","))))) ++ "__BJ__" ++ coalesce(if(normal_target, format_short_commit_id(normal_target.commit_id()), ""), if(conflict, self.added_targets().map(|c| format_short_commit_id(c.commit_id())).join(",")), if(conflict, self.removed_targets().map(|c| format_short_commit_id(c.commit_id())).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.change_id(), ""), if(conflict, self.added_targets().map(|c| c.change_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.change_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, normal_target.commit_id(), ""), if(conflict, self.added_targets().map(|c| c.commit_id()).join(",")), if(conflict, self.removed_targets().map(|c| c.commit_id()).join(","))) ++ "__BJ__" ++ coalesce(if(normal_target, if(normal_target.description().first_line(), normal_target.description().first_line(), label("description placeholder", "(no description set)")), ""), if(conflict, self.added_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", ")), if(conflict, self.removed_targets().map(|c| if(c.empty(), label("empty", "(empty) "), "") ++ if(c.description().first_line(), c.description().first_line(), label("description placeholder", "(no description set)"))).join(", "))) ++ "__BJ__" ++ label("empty", "(empty) ") ++ "\n""#
 }
 
 priv fn jj_detail_template() -> str {
@@ -129,16 +129,16 @@ pub fn jj_parse_log(out: str) -> Vec<Commit> {
 }
 
 /// The arguments for the bookmark list, newest first. `all` adds the bookmarks on remotes.
+/// The list does not say which targets are empty: `empty_commits_fill` adds that.
 pub fn jj_bookmark_args(all: bool) -> Vec<str> {
-    jj_bookmark_args_for(all, false)
+    jj_bookmark_args_for(all, true)
 }
 
-/// `jj_bookmark_args`, where `quick` leaves out whether each target is empty. jj has to diff a
-/// revision to know that, which takes a second per thousand bookmarks; the rest is instant.
+/// `jj_bookmark_args`, where `quick: false` does say it for the targets of conflicted bookmarks.
 pub fn jj_bookmark_args_for(all: bool, quick: bool) -> Vec<str> {
     let template = jj_bookmark_template()
     if quick {
-        template = template.replace("normal_target.empty()", "false").replace("c.empty()", "false")
+        template = template.replace("c.empty()", "false")
     }
     let args: Vec<str> = ["--ignore-working-copy", "bookmark", "list", "--sort", "committer-date-", "-T", template]
     if all { args.push("--all-remotes") }
@@ -165,6 +165,7 @@ pub fn jj_parse_bookmarks(out: str) -> Vec<Bookmark> {
             change_display: parts[4].clone(),
             description: ansi_strip(description_display).trim(),
             description_display,
+            empty_label: if parts.len() > 9 { parts[9].clone() } else { "" },
         })
     }
     list
