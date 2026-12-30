@@ -21,26 +21,44 @@ pub fn files_left_width(cols: u16) -> u16 {
     ((inner * files_w + total / 2) / total).to_u16()
 }
 
-/// The editor command from `$VISUAL`, then `$EDITOR`, then "vi".
+/// The editor when the user has not chosen one.
+pub fn files_default_editor() -> str {
+    if host_windows() { "notepad" } else { "vi" }
+}
+
+pub fn files_editor_or_default(editor: str) -> str {
+    if editor.trim().is_empty() { files_default_editor() } else { editor.trim().clone() }
+}
+
+/// The editor command from `$VISUAL`, then `$EDITOR`, then the default.
 pub fn files_editor_from_env() -> str needs { std.sys.Env } {
     let visual = std.os.env("VISUAL") ?? ""
     if !visual.is_empty() { return visual }
     let editor = std.os.env("EDITOR") ?? ""
-    if !editor.is_empty() { return editor }
-    "vi"
+    files_editor_or_default(editor)
 }
 
-/// The basename of the first word of an editor command, lowercased.
+/// The name of the program in an editor command, in lower case and without its folder or a
+/// Windows extension: `code` for `"C:\\Program Files\\VS Code\\bin\\code.cmd" --wait`.
 pub fn files_editor_name(editor: str) -> str {
-    let words = std.text.split_whitespace(editor.trim())
-    if words.len() == 0 { return "" }
-    let first = words[0].clone()
-    let slash = first.rfind("/") ?? first.len()
-    let base: str = if slash < first.len() {
-        let part: view str = first[slash + 1..first.len()]
-        part.to_owned()
-    } else { first.clone() }
-    std.text.lower(base)
+    let rest = editor.trim()
+    if rest.is_empty() { return "" }
+    let quoted = rest.byte(0) == '"'
+    let program: str = if quoted {
+        let parts = rest.split("\"")
+        parts[1].clone()
+    } else {
+        std.text.split_whitespace(rest)[0].clone()
+    }
+    let parts = host_slashes(program).split("/")
+    let name = std.text.lower(parts[parts.len() - 1])
+    for ext in [".exe", ".cmd", ".bat"] {
+        if name.ends_with(ext) {
+            let stem: view str = name[0..name.len() - ext.len()]
+            return stem.to_owned()
+        }
+    }
+    name
 }
 
 /// How an editor takes a line number: "goto", "colon", "plus", "idea" or "none".
@@ -85,14 +103,6 @@ pub fn files_shell_quote(arg: str) -> str {
     "'${escaped}'"
 }
 
-/// Escapes text for use inside double quotes in `sh`.
-pub fn files_shell_double_quote(s: str) -> str {
-    let out = s.replace("\\", "\\\\")
-    let out = out.replace("\"", "\\\"")
-    let out = out.replace("$", "\\$")
-    out.replace("`", "\\`")
-}
-
 pub fn files_parent_path(path: str) -> str {
     let found = -1i64
     for i in 0..path.len() {
@@ -121,78 +131,78 @@ pub fn files_display_command(editor: str, paths: Vec<str>, line: u64) -> str {
     out
 }
 
-/// The `sh -lc` script that opens `paths` in `editor`. A historical revision's files are
-/// materialised with `jj file show` under a temporary directory, as the TypeScript app does;
-/// working-copy files open in place.
-pub fn files_editor_script(editor: str, repo: str, rev: str, working: bool, paths: Vec<str>, line: u64) -> str {
-    let ed = if editor.trim().is_empty() { "vi" } else { editor.trim().clone() }
-    let mode = files_editor_line_mode(ed, paths.len(), line)
-    let script = ""
-    if !working {
-        script.push("set -e\n")
-        script.push("base=$${TMPDIR:-/tmp}\n")
-        script.push("base=$${base%/}\n")
-        script.push("d=$$(mktemp -d \"$$base/kajji-revisions-XXXXXX\")\n")
-        script.push("trap 'rm -rf \"$$d\"' EXIT\n")
-        for p in paths {
-            let path = p.clone()
-            let parent = files_parent_path(path)
-            if !parent.is_empty() {
-                let parent_dq = files_shell_double_quote(parent)
-                script.push("mkdir -p \"$$d/0/${parent_dq}\"\n")
-            } else {
-                script.push("mkdir -p \"$$d/0\"\n")
-            }
-            let path_dq = files_shell_double_quote(path)
-            script.push("jj file show -r ")
-            script.push(files_shell_quote(rev))
-            script.push(" ")
-            script.push(files_shell_quote(path))
-            script.push(" > \"$$d/0/${path_dq}\"\n")
+/// An editor launch, for `main` to run once the screen is free.
+pub struct FilesEditorRun {
+    editor: str = ""
+    repo: str = ""
+    /// The revision the files come from when they aren't the working copy's.
+    rev: str = ""
+    /// The files are opened where they are. Otherwise they are written to a temporary folder first.
+    working: bool = true
+    paths: Vec<str> = []
+    line: u64 = 0
+    /// What the command log calls it.
+    display: str = ""
+}
+
+/// The command that opens `args` in `editor`. The user's setting is a command line that may hold
+/// options and quotes, so the shell reads it.
+pub fn files_editor_command(editor: str, args: Vec<str>, windows: bool) -> (Vec<str>, Option<str>) {
+    if !windows {
+        let argv: Vec<str> = ["sh", "-lc", "${editor} \"$$@\"", "sh"]
+        for a in args { argv.push(a.clone()) }
+        return (argv, .None)
+    }
+    let line = editor.clone()
+    // A Windows file name can't hold a quote.
+    for a in args { line.push(" \"${a}\"") }
+    let cmd = std.sys.Command.win_shell("cmd.exe", line)
+    ([cmd.program.clone()], cmd.raw_win_args.clone())
+}
+
+/// Writes the files as they are in `rev` under `dir`. Returns why it could not, or "".
+priv fn files_write_revision(run: FilesEditorRun, dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    for p in run.paths {
+        let quoted = p.replace("\\", "\\\\").replace("\"", "\\\"")
+        let cmd = jj_command(run.repo, ["file", "show", "-r", run.rev.clone(), "root-file:\"${quoted}\""], false)
+        let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+            std.sys.IoError { .. } => return "kajji: could not run jj. Is it installed?"
+        }
+        let ok = if out.status is std.sys.Exit.Code { code } { code == 0 } else { false }
+        if !ok { return std.text.from_utf8_lossy(out.stderr).trim() }
+        let path = "${dir}/${p}"
+        try {
+            std.sys.Fs.make_dir_all(files_parent_path(path))?
+            std.sys.Fs.write(path, out.stdout)?
+        } catch {
+            std.sys.IoError { kind, .. } => return "${p}: ${host_io_reason(kind)}",
         }
     }
-    let open_exprs: Vec<str> = []
-    for p in paths {
-        if working {
-            let abs = files_join_path(repo, p)
-            open_exprs.push(files_shell_quote(abs))
-        } else {
-            let path_dq = files_shell_double_quote(p)
-            open_exprs.push("\"$$d/0/${path_dq}\"".clone())
+    ""
+}
+
+/// Runs the editor on the terminal and waits for it. Files from an older revision are copies that
+/// are deleted afterwards.
+pub fn files_run_editor(run: FilesEditorRun, temp: str) -> CmdEntry needs { std.sys.Process, std.sys.Fs } {
+    let command = run.display.clone()
+    let dir = run.repo.clone()
+    if !run.working {
+        let .Some(made) = host_make_temp(temp, "kajji-revision") else {
+            return CmdEntry { command, ok: false, output: [text_plain("kajji: could not create a temporary folder")] }
+        }
+        dir = made
+        let error = files_write_revision(run, dir)
+        if !error.is_empty() {
+            let _ = std.sys.Fs.remove_tree(dir) ?? ()
+            return CmdEntry { command, ok: false, output: ansi_parse_lines(error) }
         }
     }
-    let line_mode = mode != "none" && open_exprs.len() == 1
-    if line_mode {
-        script.push("p=")
-        script.push(open_exprs[0].clone())
-        script.push("\n")
-    }
-    let call = "${ed}"
-    if line_mode {
-        if mode == "goto" {
-            call.push(" --goto \"$$p:${line}\"")
-        } else if mode == "colon" {
-            call.push(" \"$$p:${line}\"")
-        } else if mode == "plus" {
-            call.push(" \"+${line}\" \"$$p\"")
-        } else {
-            call.push(" --line \"${line}\" \"$$p\"")
-        }
-    } else {
-        for e in open_exprs { call.push(" "); call.push(e) }
-    }
-    if working {
-        script.push("exec ")
-        script.push(call)
-        script.push("\n")
-    } else {
-        script.push("set +e\n")
-        script.push(call)
-        script.push("\n")
-        script.push("code=$$?\n")
-        script.push("exit $$code\n")
-    }
-    script
+    let paths: Vec<str> = []
+    for p in run.paths { paths.push(host_native_path(files_join_path(dir, p))) }
+    let (argv, raw) = files_editor_command(run.editor, files_editor_args(run.editor, paths, run.line), host_windows())
+    let ok = run_inherit(argv, raw, run.repo)
+    if !run.working { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+    CmdEntry { command, ok, output: [] }
 }
 
 fn files_diff_is_binary(files: Vec<DiffFile>, path: str) -> bool {
@@ -296,7 +306,7 @@ priv fn files_open_shown(mut s: State, all: bool) {
 
 /// Hands the terminal to the editor with `paths` as they are in the revision on screen.
 priv fn files_launch_editor(mut s: State, paths: Vec<str>, line: u64) {
-    let editor = if s.editor.trim().is_empty() { "vi" } else { s.editor.trim().clone() }
+    let editor = files_editor_or_default(s.editor)
     let rev = if !s.files_open && s.marked.len() < 2 {
         s.selected_rev()
     } else if s.files_open && files_rev_is_single(s) {
@@ -308,9 +318,8 @@ priv fn files_launch_editor(mut s: State, paths: Vec<str>, line: u64) {
     }
     let working = files_rev_is_working(s, rev)
     let target = if working { rev.clone() } else { files_rev_commit_id(s, rev) }
-    let script = files_editor_script(editor, s.repo, target, working, paths, line)
     let display = files_display_command(editor, paths, line)
-    s.run_interactive_program("sh", ["-lc", script], display)
+    s.run_editor(FilesEditorRun { editor, repo: s.repo.clone(), rev: target, working, paths: paths.clone(), line, display })
 }
 
 /// Orders the diff's files like the files list does (tree or flat order), in both layouts, as

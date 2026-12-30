@@ -1,5 +1,13 @@
 namespace kajji
 
+/// A temporary folder with a short path: jj on Windows can't make a repository where its own
+/// files would get paths of 260 characters, and `blood test` sets a long temporary folder.
+/// The caller deletes it.
+pub fn host_test_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = if host_windows() { "${std.sys.Env.var("LOCALAPPDATA") ?? "C:"}/Temp" } else { std.sys.temp_dir() }
+    host_make_temp(host_slashes(base), "k") ?? ""
+}
+
 test "the worker reads the state file, or the old one" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc } {
         std.test.with_temp_dir("kajji-state") { base =>

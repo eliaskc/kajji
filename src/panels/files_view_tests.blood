@@ -207,6 +207,8 @@ test "files status bar says DIFF and lists the files hints" {
 test "editor names and line arguments follow the TypeScript app" {
     assert files_editor_name("code --wait") == "code"
     assert files_editor_name("/usr/bin/nvim") == "nvim"
+    assert files_editor_name("\"/opt/My Editors/Zed.exe\" --wait") == "zed"
+    assert files_editor_name("code.cmd") == "code"
     assert files_editor_name("  /opt/vscode/bin/code-insiders  ") == "code-insiders"
     let paths: Vec<str> = ["a b/c.txt"]
     assert files_editor_args("code", paths, 31) == ["--goto", "a b/c.txt:31"]
@@ -222,23 +224,39 @@ test "editor names and line arguments follow the TypeScript app" {
     assert files_editor_args("code", two, 4) == two
 }
 
-test "editor script quotes paths, materialises history and cleans up" {
+test "the editor command goes through the shell of the system" {
     assert files_shell_quote("src/guide.md") == "src/guide.md"
     assert files_shell_quote("it's here") == "'it'\\''s here'"
     assert files_shell_quote("") == "''"
-    assert files_shell_double_quote("a\"b$$c") == "a\\\"b\\$$c"
-    let work = files_editor_script("code", "/repo", "abc", true, ["docs/a b.md"], 12)
-    assert work.contains("exec code --goto \"$$p:12\"")
-    assert work.contains("'/repo/docs/a b.md'")
-    assert !work.contains("jj file show")
-    let hist = files_editor_script("vi", "/repo", "deadbeef", false, ["docs/a b.md", "README.md"], 0)
-    assert hist.contains("kajji-revisions-XXXXXX")
-    assert hist.contains("trap 'rm -rf \"$$d\"' EXIT")
-    assert hist.contains("jj file show -r deadbeef 'docs/a b.md' > \"$$d/0/docs/a b.md\"")
-    assert hist.contains("jj file show -r deadbeef README.md > \"$$d/0/README.md\"")
-    assert hist.contains("vi \"$$d/0/docs/a b.md\" \"$$d/0/README.md\"")
-    assert hist.contains("code=")
-    assert hist.contains("exit $$code")
+    let (argv, raw) = files_editor_command("code --wait", ["--goto", "/repo/a b.md:12"], false)
+    assert argv == ["sh", "-lc", "code --wait \"$$@\"", "sh", "--goto", "/repo/a b.md:12"]
+    assert raw is .None
+    let (_, windows) = files_editor_command("code --wait", ["--goto", "C:\\repo\\a b.md:12"], true)
+    assert windows is .Some(line) && line.contains("code --wait \"--goto\" \"C:\\repo\\a b.md:12\"")
+}
+
+test "files from an older revision open as copies that are gone afterwards" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.os.Libc } {
+        let dir = host_test_dir()
+        assert !dir.is_empty()
+        let repo = "${dir}/repo"
+        std.sys.Fs.make_dir_all("${repo}/docs")?
+        assert jj_run("", ["git", "init", repo.clone()], false).ok
+        std.sys.write_text("${repo}/docs/a b.md", "old")?
+        assert jj_run(repo, ["new"], false).ok
+        std.sys.write_text("${repo}/docs/a b.md", "new")?
+        // An "editor" that keeps what it was given, next to the repository.
+        let editor = if host_windows() { "type nul > \"${host_native_path(dir)}\\ran\" && type" } else { "touch '${dir}/ran' && cat" }
+        let run = FilesEditorRun { editor, repo: repo.clone(), rev: "@-", working: false, paths: ["docs/a b.md"] }
+        let done = files_run_editor(run, dir)
+        assert done.output.len() == 0
+        assert done.ok
+        assert std.sys.Fs.exists("${dir}/ran")?
+        for entry in std.sys.Fs.list(dir)? { assert !entry.name.starts_with("kajji-revision") }
+        let missing = FilesEditorRun { editor: "cat", repo: repo.clone(), rev: "@-", working: false, paths: ["nope.md"] }
+        assert !files_run_editor(missing, dir).ok
+        std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 test "e opens the selected file with the repo path or a historical file" {
@@ -249,15 +267,11 @@ test "e opens the selected file with the repo path or a historical file" {
     detail_scroll_to_file(mut s, "docs/b.md")
     perform(mut s, Act.OpenEditor)
     assert s.quit
-    assert s.interactive_program == "sh"
-    assert s.interactive.len() == 2
-    assert s.interactive[0] == "-lc"
-    let script = s.interactive[1].clone()
-    assert script.contains("jj file show -r 1111 docs/b.md")
-    assert script.contains("/kajji-revisions-")
-    assert script.contains("code --goto \"$$p:1\"")
-    assert s.interactive_command == "code --goto docs/b.md:1"
-    // Working copy files use absolute paths and no jj materialisation.
+    let .Some(run) = s.editor_run.clone() else { assert false; return }
+    assert run.rev == "1111" && !run.working
+    assert run.paths == ["docs/b.md"] && run.line == 1
+    assert run.display == "code --goto docs/b.md:1"
+    // Working copy files use the files where they are.
     let w = files_test_state()
     w.editor = "code"
     w.files_rev = "bbbb"
@@ -266,11 +280,9 @@ test "e opens the selected file with the repo path or a historical file" {
     w.file_sel = 1
     detail_scroll_to_file(mut w, "docs/b.md")
     perform(mut w, Act.OpenEditor)
-    assert w.interactive.len() == 2
-    let wscript = w.interactive[1].clone()
-    assert !wscript.contains("jj file show")
-    assert wscript.contains("exec code --goto \"$$p:1\"")
-    assert wscript.contains("p=/tmp/repo/docs/b.md")
+    let .Some(open) = w.editor_run.clone() else { assert false; return }
+    assert open.working && open.repo == "/tmp/repo"
+    assert open.paths == ["docs/b.md"]
 }
 
 test "e and E refuse deleted and binary files and skip them in open all" {
@@ -294,10 +306,10 @@ test "e and E refuse deleted and binary files and skip them in open all" {
     s.notice = ""
     perform(mut s, Act.OpenEditorAll)
     assert s.quit
-    let script = s.interactive[1].clone()
-    assert script.contains("docs/a.md")
-    assert !script.contains("docs/b.md")
-    assert !script.contains("src/c.rs")
+    let .Some(all) = s.editor_run.clone() else { assert false; return }
+    assert all.paths.contains("docs/a.md")
+    assert !all.paths.contains("docs/b.md")
+    assert !all.paths.contains("src/c.rs")
 
     let empty = test_state()
     empty.files_open = true
