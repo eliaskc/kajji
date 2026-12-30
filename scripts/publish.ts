@@ -122,10 +122,8 @@ console.log("\nCreating wrapper package...")
 const wrapperDir = "dist/kajji"
 mkdirSync(wrapperDir, { recursive: true })
 mkdirSync(`${wrapperDir}/bin`, { recursive: true })
-mkdirSync(`${wrapperDir}/scripts`, { recursive: true })
 
 cpSync("scripts/npm/bin/kajji", `${wrapperDir}/bin/kajji`)
-cpSync("scripts/npm/postinstall.mjs", `${wrapperDir}/scripts/postinstall.mjs`)
 cpSync("README.md", `${wrapperDir}/README.md`)
 cpSync("LICENSE", `${wrapperDir}/LICENSE`)
 
@@ -138,7 +136,6 @@ const wrapperPkg = {
     name: "kajji",
     version,
     bin: { kajji: "./bin/kajji" },
-    scripts: { postinstall: "node ./scripts/postinstall.mjs" },
     optionalDependencies: optionalDeps,
     ...info,
 }
